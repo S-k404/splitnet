@@ -18,13 +18,14 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-06-sophos-proton-v9"
+SPLITNET_BUILD = "2026-12-07-live-switch-v10"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -545,15 +546,45 @@ def plan_routes(cell_up: bool, proton_dev: str | None) -> dict:
     return {"steam": steam, "blocked": blocked}
 
 
+OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out"}
+# Kept outside the tunnel and pinned to Wi-Fi, so starting, stopping or reloading SplitNet (or
+# connecting Proton) never cuts their connections: Anthropic (Claude apps, claude.ai, the API).
+DEFAULT_WIFI_PINNED_CIDRS = ["160.79.104.0/23"]
+# proton-out needs some interface name before Proton has ever connected; it is never selected then.
+PROTON_PLACEHOLDER = "utun250"
+
+
+def pinned_cidrs(settings: dict) -> list[str]:
+    return list(dict.fromkeys(DEFAULT_WIFI_PINNED_CIDRS + settings.get("wifi_pinned_cidrs", [])))
+
+
+def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_path: str) -> dict:
+    """What each selector outbound should point at. Changing these needs no reload: the watcher
+    switches them live through the Clash API, so connections on other routes are left alone."""
+    routes = plan_routes(cell_up, proton_dev)
+    dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
+    sel = {
+        "steam-via": OUT_FOR[routes["steam"]],
+        "blocked-via": OUT_FOR[routes["blocked"]],
+        "dns-via": OUT_FOR[dns_link],
+    }
+    if settings.get("proton_scope", "blocked") == "all":
+        sel["general-via"] = "proton-out" if proton_dev else "wifi-out"
+    return sel
+
+
 def build_config(
     settings: dict | None = None,
     use_phone_local: bool = False,
     cell_up: bool | None = None,
     proton_dev: str | None | bool = True,
     dns_path: str = "wifi",
+    proton_iface: str | None = None,
 ) -> tuple[dict, dict]:
     """proton_dev=True means detect it now; pass a name or None to force. dns_path picks where
-    general DNS goes: "wifi" (NextDNS over Wi-Fi), or a fallback the watcher chose when that broke."""
+    general DNS goes: "wifi" (NextDNS over Wi-Fi), or a fallback the watcher chose when that broke.
+    proton_iface is the Proton interface seen last time, kept bound while Proton is off so that
+    reconnecting it needs no reload. use_phone_local is accepted for old callers and ignored."""
     if settings is None:
         settings = load_settings()
     wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
@@ -570,8 +601,6 @@ def build_config(
     nextdns_ips = resolve_nextdns_ips()
     phone_dns_list = get_scoped_dns(cell_dev) if cell_up else []
     phone_dns = phone_dns_list[0] if phone_dns_list else None
-    mode = settings.get("cellular_dns_mode", "auto")
-    active_phone_local = bool(phone_dns and (use_phone_local or mode == "phone"))
     routes = plan_routes(cell_up, proton_dev)
 
     local_suffixes = list(LOCAL_DOMAINS)
@@ -607,44 +636,40 @@ def build_config(
     blocked_sets = [r["tag"] for r in rule_sets]
     blocked_paths = [p for c in cats for p in CATEGORY_APP_PATHS.get(c, [])]
 
-    def doh(tag: str, dev: str) -> dict:
-        return {
-            "tag": tag,
+    # One NextDNS server; which link it uses is the dns-via selector, so a DNS fallback needs no reload.
+    # Steam and blocked sites resolve through it too (the answers don't depend on the link, and
+    # NextDNS over Wi-Fi is much faster and steadier than over the phone).
+    dns_servers = [
+        {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53, "bind_interface": wifi_dev},
+        {"tag": "nextdns-hosts", "type": "hosts", "predefined": {"dns.nextdns.io": nextdns_ips}},
+        {
+            "tag": "nextdns",
             "type": "https",
             "server": "dns.nextdns.io",
             "server_port": 443,
             "path": f"/{nextdns_id}",
             "domain_resolver": "nextdns-hosts",
-            "bind_interface": dev,
-        }
-
-    dns_servers = [
-        {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53, "bind_interface": wifi_dev},
-        {"tag": "nextdns-hosts", "type": "hosts", "predefined": {"dns.nextdns.io": nextdns_ips}},
-        doh("nextdns-wifi", wifi_dev),
+            "detour": "dns-via",
+        },
     ]
-    outbounds = [{"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev}]
-    if cell_up:
-        dns_servers.append(doh("nextdns-cellular", cell_dev))
-        if phone_dns:
-            dns_servers.append(
-                {"tag": "phone-local", "type": "udp", "server": phone_dns, "server_port": 53, "bind_interface": cell_dev}
-            )
-        outbounds.append({"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev})
-    if proton_dev:
-        dns_servers.append(doh("nextdns-proton", proton_dev))
-        outbounds.append({"type": "direct", "tag": "proton-out", "bind_interface": proton_dev})
+    general_dns = "wifi-dhcp" if dns_path == "dhcp" else "nextdns"
+    proton_bind = proton_dev or proton_iface or PROTON_PLACEHOLDER
+    selectors = plan_selectors(settings, cell_up, proton_dev, dns_path)
 
-    cell_dns_tag = "phone-local" if active_phone_local else "nextdns-cellular"
-    dns_for = {"wifi": "nextdns-wifi", "cellular": cell_dns_tag, "proton": "nextdns-proton"}
-    out_for = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out"}
+    def selector(tag: str, order: list[str]) -> dict:
+        return {"type": "selector", "tag": tag, "outbounds": order, "default": selectors[tag],
+                "interrupt_exist_connections": True}
 
-    general_dns = {
-        "wifi": "nextdns-wifi",
-        "cellular": "nextdns-cellular" if cell_up else "nextdns-wifi",
-        "proton": "nextdns-proton" if proton_dev else "nextdns-wifi",
-        "dhcp": "wifi-dhcp",
-    }.get(dns_path, "nextdns-wifi")
+    outbounds = [
+        {"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev},
+        {"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev},
+        {"type": "direct", "tag": "proton-out", "bind_interface": proton_bind},
+        selector("steam-via", ["cellular-out", "proton-out", "wifi-out"]),
+        selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),
+        selector("dns-via", ["wifi-out", "cellular-out", "proton-out"]),
+    ]
+    if "general-via" in selectors:
+        outbounds.append(selector("general-via", ["proton-out", "wifi-out"]))
 
     dns_rules: list[dict] = [
         {"domain_regex": [r"(^|\.)pc-printer-discovery\."], "action": "predefined", "rcode": "NXDOMAIN"},
@@ -661,23 +686,19 @@ def build_config(
         dns_rules.append({"domain_suffix": wifi_forced, "server": general_dns})
         route_rules.append({"domain_suffix": wifi_forced, "outbound": "wifi-out"})
 
-    steam_out = out_for[routes["steam"]]
-    dns_rules.append({"domain_suffix": steam_domains, "server": dns_for[routes["steam"]]})
+    dns_rules.append({"domain_suffix": steam_domains, "server": "nextdns"})
     route_rules += [
-        {"process_name": steam_procs, "outbound": steam_out},
-        {"process_path_regex": steam_paths, "outbound": steam_out},
-        {"domain_suffix": steam_domains, "outbound": steam_out},
+        {"process_name": steam_procs, "outbound": "steam-via"},
+        {"process_path_regex": steam_paths, "outbound": "steam-via"},
+        {"domain_suffix": steam_domains, "outbound": "steam-via"},
     ]
 
-    blocked_out = out_for[routes["blocked"]]
-    dns_rules.append({"rule_set": blocked_sets, "server": dns_for[routes["blocked"]]})
+    dns_rules.append({"rule_set": blocked_sets, "server": "nextdns"})
     if blocked_paths:
-        route_rules.append({"process_path_regex": blocked_paths, "outbound": blocked_out})
-    route_rules.append({"rule_set": blocked_sets, "outbound": blocked_out})
+        route_rules.append({"process_path_regex": blocked_paths, "outbound": "blocked-via"})
+    route_rules.append({"rule_set": blocked_sets, "outbound": "blocked-via"})
 
-    final_out = "wifi-out"
-    if proton_dev and settings.get("proton_scope", "blocked") == "all":
-        final_out = "proton-out"
+    final_out = "general-via" if "general-via" in selectors else "wifi-out"
 
     cfg = {
         "log": {"level": "info", "output": str(LOG_PATH), "timestamp": True},
@@ -696,6 +717,7 @@ def build_config(
                 "mtu": 1500,
                 "auto_route": True,
                 "strict_route": False,
+                "route_exclude_address": pinned_cidrs(settings),
                 "stack": "gvisor",
             }
         ],
@@ -721,7 +743,11 @@ def build_config(
         "cell_label": cell_label,
         "wifi_dns": wifi_dns_ip,
         "wifi_domain": dhcp_domain,
-        "cell_dns_server": cell_dns_tag,
+        "cell_dns_server": "nextdns",
+        "proton_bind": proton_bind,
+        "selectors": selectors,
+        # Anything here differs -> sing-box must reload; everything else is switched live.
+        "shape": f"wifi={wifi_dev} cell={cell_dev} proton={proton_bind} dns={general_dns}",
         "phone_dns": phone_dns,
         "cell_up": cell_up,
         "proton_dev": proton_dev,
@@ -739,12 +765,14 @@ def write_and_check_config(
     cell_up: bool | None = None,
     proton_dev: str | None | bool = True,
     dns_path: str = "wifi",
+    proton_iface: str | None = None,
 ) -> tuple[bool, str, dict]:
     """Writes the config only if sing-box accepts it, so a reload never picks up a broken file."""
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     if not IS_ROOT_HELPER:
         chown_to_owner(RUNTIME_DIR)
-    cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path)
+    cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev,
+                             dns_path=dns_path, proton_iface=proton_iface)
     tmp = CONFIG_PATH.with_name(".config.json.tmp")
     tmp.write_text(json.dumps(cfg, indent=2) + "\n")
     tmp.chmod(0o600)
@@ -824,6 +852,68 @@ def clash_get(path: str, port: int = 9090, timeout: float = 1.5) -> dict | None:
             return json.loads(resp.read().decode())
     except Exception:
         return None
+
+
+def clash_select(selector: str, outbound: str, port: int = 9090, timeout: float = 2.0) -> bool:
+    """Points a selector outbound at another outbound, live (no reload)."""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/proxies/{urllib.parse.quote(selector)}",
+        data=json.dumps({"name": outbound}).encode(),
+        method="PUT",
+        headers={"Authorization": f"Bearer {get_secret()}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status in (200, 204)
+    except Exception:
+        return False
+
+
+def apply_selectors(selectors: dict, port: int = 9090) -> bool:
+    """Brings every selector in line with `selectors`; True if all of them now match."""
+    ok = True
+    for sel, out in selectors.items():
+        now = (clash_get(f"/proxies/{urllib.parse.quote(sel)}", port=port) or {}).get("now")
+        if now == out:
+            continue
+        if not clash_select(sel, out, port=port):
+            ok = False
+    return ok
+
+
+def wifi_gateway(dev: str) -> str | None:
+    res = run(["/sbin/route", "-n", "get", "-ifscope", dev, "default"], timeout=2.0)
+    m = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", res.stdout or "")
+    return m.group(1) if m else None
+
+
+def pin_wifi_routes(settings: dict, wifi_dev: str) -> None:
+    """Routes the pinned ranges (Anthropic by default) straight to the Wi-Fi gateway, ahead of the
+    tunnel and of Proton, so they keep working through SplitNet or Proton connecting and disconnecting.
+    Re-pins when the Wi-Fi gateway changes. Root only."""
+    gw = wifi_gateway(wifi_dev)
+    for cidr in pinned_cidrs(settings):
+        net, _, bits = cidr.partition("/")
+        cur = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
+        dest = re.search(r"destination:\s*(\S+)", cur)
+        cur_gw = re.search(r"gateway:\s*(\S+)", cur)
+        pinned = bool(dest and dest.group(1) == net)
+        if gw and pinned and cur_gw and cur_gw.group(1) == gw:
+            continue
+        if pinned:
+            run(["/sbin/route", "-n", "delete", "-net", net + "/" + bits], timeout=2.0)
+        if gw:
+            res = run(["/sbin/route", "-n", "add", "-net", net + "/" + bits, gw], timeout=2.0)
+            if res.returncode == 0:
+                append_splitnet_log(f"{cidr} pinned to Wi-Fi ({wifi_dev} via {gw})")
+
+
+def unpin_wifi_routes(settings: dict) -> None:
+    for cidr in pinned_cidrs(settings):
+        net = cidr.partition("/")[0]
+        cur = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
+        if re.search(r"destination:\s*" + re.escape(net) + r"\b", cur):
+            run(["/sbin/route", "-n", "delete", "-net", cidr], timeout=2.0)
 
 
 def net_bytes() -> dict[str, tuple[int, int]]:
@@ -1024,20 +1114,6 @@ def require_sudo(args: list[str]) -> None:
         if args and args[0] in ("start", "stop", "restart") and helper_passwordless_ready() and helper_is_current():
             os.execvp("sudo", ["sudo", "-n", str(HELPER_CTL_PATH)] + args)
         os.execvp("sudo", ["sudo", str(Path(__file__).resolve())] + args)
-
-
-def needs_phone_local_dns(settings: dict, cell_dev: str, phone_dns: str | None) -> bool:
-    """In auto mode, use the phone's own resolver when NextDNS DoH doesn't work over cellular."""
-    if settings.get("cellular_dns_mode", "auto") != "auto" or not phone_dns:
-        return False
-    doh_ok, _ = curl_check(
-        f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
-        iface=cell_dev,
-        timeout=3.5,
-    )
-    if not doh_ok:
-        append_splitnet_log(f"nextdns-cellular DoH check failed on {cell_dev}; falling back to phone-local ({phone_dns})")
-    return not doh_ok
 
 
 def write_mode(mode: dict | str) -> None:
@@ -1350,34 +1426,101 @@ def wifi_doh_ok(settings: dict, wifi_dev: str) -> bool:
     return res.returncode == 0 and res.stdout.strip() == "200"
 
 
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def dns_through_tunnel_ok() -> bool:
+    """Does a fresh (uncached) lookup through sing-box's own DNS work? Catches a stuck DoH link."""
+    name = f"sn{secrets.token_hex(4)}.test.nextdns.io"
+    res = run(["/usr/bin/dig", "+short", "+time=4", "+tries=1", "@172.19.0.1", name, "A"], timeout=6.0)
+    return res.returncode == 0 and bool(re.search(r"\d+\.\d+\.\d+\.\d+", res.stdout or ""))
+
+
+def reload_singbox(pid: int, port: int) -> bool:
+    """SIGHUP, then wait for the API to answer again. False if sing-box died doing it (sing-box 1.14
+    can exit with "bind: address already in use" on its own API port when it reloads)."""
+    try:
+        os.kill(pid, signal.SIGHUP)
+    except ProcessLookupError:
+        return False
+    time.sleep(0.5)
+    for _ in range(40):
+        if not pid_alive(pid):
+            return False
+        if clash_get("/version", port=port, timeout=0.5) is not None:
+            return True
+        time.sleep(0.25)
+    return pid_alive(pid)
+
+
+def supervise_restart(reason: str) -> None:
+    """sing-box died or hung while nobody asked it to stop (`stop` ends this watcher first): clean up
+    and start SplitNet again, retrying for a while (Wi-Fi may be down right now)."""
+    append_splitnet_log(f"sing-box {reason}; restarting SplitNet")
+    for attempt in range(40):
+        try:
+            if WATCH_PID_PATH.read_text().strip() not in ("", str(os.getpid())):
+                return  # someone else started SplitNet meanwhile
+        except FileNotFoundError:
+            if attempt:
+                return  # `stop` ran meanwhile
+        WATCH_PID_PATH.unlink(missing_ok=True)  # so the cleanup doesn't SIGTERM this process
+        try:
+            _stop_internal(keep_pins=True)
+        except Exception as e:
+            append_splitnet_log(f"watch: cleanup before restart failed: {e}")
+        WATCH_PID_PATH.write_text(f"{os.getpid()}\n")
+        res = run([sys.executable, str(_SCRIPT_PATH), "start"], timeout=120)
+        if res.returncode == 0 and singbox_pid() is not None:
+            append_splitnet_log("restarted after sing-box stopped unexpectedly")
+            return
+        append_splitnet_log(f"restart attempt {attempt + 1} failed: {(res.stdout or res.stderr or '').strip()[-300:]}")
+        time.sleep(15)
+    WATCH_PID_PATH.unlink(missing_ok=True)
+    append_splitnet_log("gave up restarting SplitNet; start it from the menu bar")
+
+
 def cmd_cell_watch(args: argparse.Namespace) -> int:
     """Runs next to sing-box with the same privileges and keeps the routing in step with reality:
       - phone plugged in / unplugged      -> Steam moves between cellular and its fallback
       - Proton VPN connected/disconnected  -> blocked sites move between Proton and cellular
       - NextDNS unreachable over Wi-Fi     -> general DNS uses NextDNS over cellular/Proton until it's back
       - new sites blocked by Sophos        -> learned and sent the unblocked way (no restart)
-      - phone shared by Internet Sharing   -> taken out of it, so the phone keeps its internet
-    A change of link state rewrites the config and sends SIGHUP (sing-box reloads, same process).
-    Exits when sing-box exits."""
+      - phone shared by Internet Sharing   -> taken out of it, so the phone keeps its own internet
+      - Anthropic's range stays pinned to the Wi-Fi gateway (re-pinned when the gateway changes)
+    Route changes switch selector outbounds live through the Clash API, so connections on other
+    routes (Claude, browsers, Mail) are left alone. sing-box only reloads when an interface name
+    changes. If sing-box dies or stops answering, SplitNet is restarted."""
     pid = int(args.pid)
     current = read_mode() or {}
     applied = current.get("sig", "")
+    shape = current.get("shape", "")
+    proton_bind = current.get("proton_bind")
     pending, seen = None, 0
     dns_path = current.get("dns", "wifi")
     doh_fail = doh_ok_n = 0
+    api_fail = tunnel_dns_fail = 0
     learner = None
     tick = 0
+    port = 9090
     while True:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        except PermissionError:
-            pass
+        if not pid_alive(pid):
+            supervise_restart("stopped unexpectedly")
+            if learner is not None:
+                _save_json(PROBE_CACHE, learner.cache)
+            return 0
         tick += 1
         rotate_log_if_big()
         try:
             settings = load_settings()
+            port = int(settings.get("clash_api_port", 9090))
             wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
             cell_up = cell_link_up(cell_dev)
             proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
@@ -1391,8 +1534,37 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 fix_tether_sharing()
             except Exception as e:
                 append_splitnet_log(f"watch: Internet Sharing fix failed: {e}")
+        if tick % 5 == 1:
+            try:
+                pin_wifi_routes(settings, wifi_dev)
+            except Exception as e:
+                append_splitnet_log(f"watch: pinning Wi-Fi routes failed: {e}")
         if tick % 7200 == 0:
             refresh_rulesets()  # every ~6 h; sing-box reloads changed rule files itself
+
+        # Health, every ~30 s: the API must answer and a fresh lookup through the tunnel must work.
+        if tick % 10 == 5:
+            if clash_get("/version", port=port, timeout=2.0) is None:
+                api_fail += 1
+            else:
+                api_fail = 0
+            if api_fail >= 3:
+                append_splitnet_log("sing-box stopped answering; killing it")
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                time.sleep(1)
+                continue  # the next pass sees it gone and restarts
+            if dns_through_tunnel_ok():
+                tunnel_dns_fail = 0
+            else:
+                tunnel_dns_fail += 1
+            if tunnel_dns_fail >= 3:
+                append_splitnet_log("DNS through SplitNet stopped working; reloading sing-box")
+                tunnel_dns_fail = 0
+                if not reload_singbox(pid, port):
+                    continue
 
         # NextDNS over Wi-Fi: two failures in a row switch general DNS to another link, two
         # successes switch it back. Checked every ~15 s.
@@ -1424,18 +1596,19 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             pending, seen = None, 0
             time.sleep(3)
             continue
+        # A link that went away is acted on at once (its connections are failing right now);
+        # a link that appeared must look the same twice and pass an internet check first.
+        lost = (not cell_up and "cell=-" not in applied) or (not proton_dev and "proton=-" not in applied)
         if want != pending:
             pending, seen = want, 1
+        else:
+            seen += 1
+        if seen < 2 and not lost:
             time.sleep(3)
             continue
-        seen += 1
-        if seen < 2:
-            time.sleep(3)
-            continue
-        use_phone_local = False
         c_ip = "-"
-        if cell_up:
-            c_ok, c_ip = curl_check("https://api.ipify.org", iface=cell_dev, timeout=4)
+        if cell_up and f"cell={cell_dev}" not in applied:
+            c_ok, c_ip = curl_check("https://api.ipify.org", iface=cell_dev, timeout=6)
             if not c_ok:
                 # Link is up but no internet yet (hotspot still coming up); try again shortly.
                 cell_up = False
@@ -1444,34 +1617,29 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     pending, seen = None, 0
                     time.sleep(5)
                     continue
-            else:
-                use_phone_local = needs_phone_local_dns(settings, cell_dev, (get_scoped_dns(cell_dev) or [None])[0])
+        if proton_dev:
+            proton_bind = proton_dev
         ok, msg, meta = write_and_check_config(
-            settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path
+            settings, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path, proton_iface=proton_bind
         )
         if not ok:
             append_splitnet_log(f"watch: config for [{want}] failed check: {msg}")
             pending, seen = None, 0
             time.sleep(10)
             continue
-        try:
-            os.kill(pid, signal.SIGHUP)
-        except ProcessLookupError:
-            break
+        how = "switched live"
+        if meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
+            how = "reloaded"
+            if not reload_singbox(pid, port):
+                continue  # died while reloading; the next pass restarts it
+        shape = meta["shape"]
         write_mode(state_record(meta, want))
         append_splitnet_log(
-            f"links changed [{want}]: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
-            + (f" (cellular IP {c_ip})" if cell_up else "")
+            f"links changed [{want}], {how}: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
+            + (f" (cellular IP {c_ip})" if c_ip != "-" else "")
         )
         applied, pending, seen = want, None, 0
         time.sleep(3)
-    for path in (WATCH_PID_PATH, MODE_PATH):
-        try:
-            path.unlink()
-        except Exception:
-            pass
-    if learner is not None:
-        _save_json(PROBE_CACHE, learner.cache)
     return 0
 
 
@@ -1485,6 +1653,9 @@ def state_record(meta: dict, sig: str) -> dict:
         "steam": meta["routes"]["steam"],
         "blocked": meta["routes"]["blocked"],
         "categories": meta.get("categories", []),
+        "shape": meta.get("shape", ""),
+        "proton_bind": meta.get("proton_bind"),
+        "selectors": meta.get("selectors", {}),
     }
 
 
@@ -1540,9 +1711,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         append_splitnet_log(f"Internet Sharing check failed: {e}")
     refresh_rulesets()
 
-    # If auto cellular DNS mode cannot reach NextDNS DoH over cellular, fall back cleanly to the phone's local resolver
-    use_local = bool(meta.get("cell_up") and needs_phone_local_dns(settings, cell_dev, meta.get("phone_dns")))
-    ok, msg, meta = write_and_check_config(settings, use_phone_local=use_local, cell_up=bool(meta.get("cell_up")))
+    ok, msg, meta = write_and_check_config(settings, cell_up=bool(meta.get("cell_up")))
     if not ok:
         print(c(f"Config check failed: {msg}", RED))
         return 1
@@ -1594,6 +1763,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         for line in recent_log_issues(10):
             print(" ", line)
         return 1
+
+    try:
+        pin_wifi_routes(settings, wifi_dev)
+    except Exception as e:
+        append_splitnet_log(f"pinning Wi-Fi routes failed: {e}")
 
     # Register session-scoped macOS DNS resolver (172.19.0.2 -> utun19 -> sing-box hijack-dns).
     # Because splitnet-dns opens SCDynamicStore with kSCDynamicStoreUseSessionKeys, macOS configd
@@ -1667,7 +1841,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         _stop_internal()
         return 1
 
-    steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=6)
+    steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=12)
     append_splitnet_log(
         f"Started cleanly (wifi={w_ip}, cell={c_ip if meta.get('cell_up') else 'down: ' + cell_note}, steam={steam_code})"
     )
@@ -1688,7 +1862,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
-def _stop_internal() -> bool:
+def _stop_internal(keep_pins: bool = False) -> bool:
     for wpath in (HELPER_STATE_DIR / "cell-watch.pid", CONFIG_DIR / "cell-watch.pid"):
         if wpath.exists():
             try:
@@ -1762,6 +1936,11 @@ def _stop_internal() -> bool:
                 rpath.unlink()
             except Exception:
                 pass
+    if not keep_pins:
+        try:
+            unpin_wifi_routes(load_settings())
+        except Exception:
+            pass
     if need_restore:
         run_as_owner(["/usr/sbin/scutil", "--nc", "start", "NextDNS"])
     run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)

@@ -57,7 +57,7 @@ To run `watch` at sign-in, add a Task Scheduler task:
 - **Proton VPN:** use WireGuard. If Proton's *kill switch* or *Split tunneling* is on, it may block
   traffic that SplitNet sends over Wi-Fi or the phone. Turn those off when SplitNet is on.
 - On Windows, a change of links restarts sing-box, which takes about two seconds. The Mac version
-  reloads in place.
+  switches without a restart.
 - The lists come from `config.template.json`, which is generated on a Mac with
   `make rules` from the same lists the Mac uses. To add a site, add it to `CATEGORY_DOMAINS` in
   `cli/splitnet` and run `make rules`. Or edit the `curated` rule set in `config.template.json` directly.

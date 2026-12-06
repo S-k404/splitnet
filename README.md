@@ -19,7 +19,12 @@ except your own traffic on your own links.
 | Everything else, plus LAN, printers and the captive portal | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
 
 Plugging the phone in or out, or turning Proton on or off, switches the routes within a few seconds
-without dropping your other connections. SplitNet reloads its config in place instead of restarting.
+without a reload, so your other connections stay up. If sing-box ever stops, SplitNet starts it again
+by itself.
+
+Some addresses always stay on Wi-Fi, outside the tunnel, so they survive SplitNet starting, stopping
+and switching: Anthropic's API (`160.79.104.0/23`, so Claude sessions don't drop), plus anything you
+add to `wifi_pinned_cidrs`.
 
 To send *everything* through Proton when it's connected (Steam still stays on the phone), set
 `"proton_scope": "all"` in your settings.
@@ -127,6 +132,7 @@ See `config/custom-apps.example.json`. Main keys:
 | `proton_scope` | `"blocked"` | `"all"` sends all non-Steam traffic through Proton when it's connected. |
 | `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |
 | `wifi_domain_suffixes` | `[]` | Sites that always stay on Wi-Fi. |
+| `wifi_pinned_cidrs` | `[]` | IP ranges kept on Wi-Fi and outside the tunnel entirely. |
 
 ## Windows
 

@@ -114,33 +114,72 @@ class BuildConfig(Sandbox):
                 return r["outbound"]
         return None
 
+    def selected(self, cfg, tag):
+        """Where an outbound tag really goes: a selector resolves to its default."""
+        for o in cfg["outbounds"]:
+            if o["tag"] == tag and o["type"] == "selector":
+                return o["default"]
+        return tag
+
     def test_outbounds_follow_links(self):
         for cell in (True, False):
             for proton in (True, False):
                 cfg, meta = self.build(cell, proton)
-                tags = {o["tag"] for o in cfg["outbounds"]}
-                self.assertEqual("cellular-out" in tags, cell)
-                self.assertEqual("proton-out" in tags, proton)
-                # Nothing may point at an outbound or DNS server that isn't defined.
+                outs = {o["tag"]: o for o in cfg["outbounds"]}
+                # Every link's outbound always exists, so a link coming or going needs no reload.
+                for tag in ("wifi-out", "cellular-out", "proton-out", "steam-via", "blocked-via", "dns-via"):
+                    self.assertIn(tag, outs)
+                for o in outs.values():
+                    if o["type"] == "selector":
+                        self.assertIn(o["default"], o["outbounds"])
+                        for t in o["outbounds"]:
+                            self.assertIn(t, outs)
+                self.assertEqual(self.selected(cfg, "steam-via"), sn.OUT_FOR[meta["routes"]["steam"]])
+                self.assertEqual(self.selected(cfg, "blocked-via"), sn.OUT_FOR[meta["routes"]["blocked"]])
                 dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
                 for r in cfg["route"]["rules"]:
                     if "outbound" in r:
-                        self.assertIn(r["outbound"], tags)
+                        self.assertIn(r["outbound"], outs)
                 for r in cfg["dns"]["rules"]:
                     if "server" in r:
                         self.assertIn(r["server"], dns_tags)
                 self.assertIn(cfg["dns"]["final"], dns_tags)
+                for srv in cfg["dns"]["servers"]:
+                    if "detour" in srv:
+                        self.assertIn(srv["detour"], outs)
+
+    def test_link_changes_switch_live(self):
+        # Phone and Proton coming and going only move selectors; the reload-needing shape stays.
+        shapes = set()
+        for cell in (True, False):
+            for proton in (True, False):
+                _, meta = sn.build_config(settings(), cell_up=cell, proton_dev="utun5" if proton else None,
+                                          proton_iface="utun5")
+                shapes.add(meta["shape"])
+        self.assertEqual(len(shapes), 1)
+        _, a = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="wifi")
+        _, b = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="cellular")
+        self.assertEqual(a["shape"], b["shape"])
+        # A new Proton interface name does need a reload.
+        _, c = sn.build_config(settings(), cell_up=True, proton_dev="utun7", proton_iface="utun5")
+        self.assertNotEqual(a["shape"], c["shape"])
+
+    def test_anthropic_stays_out_of_the_tunnel(self):
+        cfg, _ = self.build(True, False)
+        self.assertIn("160.79.104.0/23", cfg["inbounds"][0]["route_exclude_address"])
 
     def test_steam_stays_on_cellular_with_proton(self):
         cfg, _ = self.build(True, True)
-        self.assertEqual(self.outbound_for_rule(cfg, "process_name"), "cellular-out")
+        self.assertEqual(self.selected(cfg, self.outbound_for_rule(cfg, "process_name")), "cellular-out")
         rs = [r for r in cfg["route"]["rules"] if "rule_set" in r][0]
-        self.assertEqual(rs["outbound"], "proton-out")
+        self.assertEqual(self.selected(cfg, rs["outbound"]), "proton-out")
         self.assertEqual(cfg["route"]["final"], "wifi-out")
 
     def test_proton_scope_all(self):
         cfg, _ = self.build(True, True, proton_scope="all")
-        self.assertEqual(cfg["route"]["final"], "proton-out")
+        self.assertEqual(self.selected(cfg, cfg["route"]["final"]), "proton-out")
+        cfg, _ = self.build(True, False, proton_scope="all")
+        self.assertEqual(self.selected(cfg, cfg["route"]["final"]), "wifi-out")
 
     def test_keep_on_wifi_wins(self):
         cfg, _ = self.build(True, False, wifi_domain_suffixes=["itch.io"])
@@ -159,7 +198,8 @@ class BuildConfig(Sandbox):
 
     def test_dns_fallback_when_wifi_doh_fails(self):
         cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="cellular")
-        self.assertEqual(cfg["dns"]["final"], "nextdns-cellular")
+        self.assertEqual(cfg["dns"]["final"], "nextdns")
+        self.assertEqual(self.selected(cfg, "dns-via"), "cellular-out")
         cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="dhcp")
         self.assertEqual(cfg["dns"]["final"], "wifi-dhcp")
 
