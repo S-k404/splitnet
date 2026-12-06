@@ -1,0 +1,19 @@
+{
+  "nextdns_id": "",
+  "wifi_interface": "auto",
+  "cellular_interface": "auto",
+  "clash_api_port": 9090,
+  "categories": {
+    "games": true,
+    "gambling": true,
+    "streaming": true,
+    "torrents": true
+  },
+  "learn_blocked": true,
+  "proton": "auto",
+  "proton_scope": "blocked",
+  "extra_process_names": [],
+  "extra_process_path_regex": [],
+  "extra_domain_suffixes": [],
+  "wifi_domain_suffixes": []
+}

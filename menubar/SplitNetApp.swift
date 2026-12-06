@@ -1,0 +1,2842 @@
+import Cocoa
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Models & Preferences
+
+enum SpeedUnit: String, CaseIterable {
+    case bytes = "B/s"
+    case bits = "bps"
+
+    var label: String { rawValue }
+}
+
+enum MenuBarStyle: String, CaseIterable {
+    case iconOnly = "iconOnly"
+    case stackedTotal = "stackedTotal"
+    case stackedSplit = "stackedSplit"
+
+    var title: String {
+        switch self {
+        case .iconOnly: return "Icon"
+        case .stackedTotal: return "↓/↑ Speed"
+        case .stackedSplit: return "Wi-Fi / Cell"
+        }
+    }
+}
+
+enum ChartScope: String, CaseIterable {
+    case combined = "All"
+    case wifi = "Wi-Fi"
+    case cellular = "Cellular"
+}
+
+enum PopoverTab {
+    case overview
+    case howItWorks
+    case settings
+}
+
+struct AppTrafficItem: Identifiable {
+    var id: String { "\(process)::\(outbound)" }
+    let process: String
+    let outbound: String
+    let count: Int
+    let rxBps: Double
+    let txBps: Double
+    let download: Int64
+    let upload: Int64
+    let hosts: [String]
+}
+
+struct CustomRulesConfig {
+    var defaultProcesses: [String] = ["steam", "steam_osx", "steamwebhelper", "ipcserver", "wine64-preloader", "wine64", "wine", "wineserver"]
+    var defaultDomainsCount: Int = 16
+    var extraProcessNames: [String] = []
+    var extraPathRegex: [String] = []
+    var extraDomainSuffixes: [String] = []
+}
+
+// MARK: - Central Reactive Store
+
+@MainActor
+final class SplitNetStore: ObservableObject {
+    static let maxSamples = 60
+
+    @Published var running: Bool = false
+    @Published var isBusyAction: Bool = false
+    @Published var isCheckingHealth: Bool = false
+    @Published var statusMessage: String?
+
+    @Published var wifiDev: String = "en0"
+    @Published var wifiIP: String = "-"
+    @Published var wifiPublicIP: String = "-"
+    @Published var wifiActive: Bool = false
+    @Published var wifiRxBps: Double = 0
+    @Published var wifiTxBps: Double = 0
+    @Published var wifiSessionDown: Int64 = 0
+    @Published var wifiSessionUp: Int64 = 0
+    @Published var wifiLatencyMs: Int?
+    @Published var wifiPingMs: Double?
+    @Published var wifiJitterMs: Double?
+    @Published var wifiLossPct: Double?
+
+    @Published var cellDev: String = "en7"
+    @Published var cellLabel: String = "iPhone USB"
+    @Published var cellIP: String = "-"
+    @Published var cellPublicIP: String = "-"
+    @Published var cellActive: Bool = false
+    @Published var cellRxBps: Double = 0
+    @Published var cellTxBps: Double = 0
+    @Published var cellSessionDown: Int64 = 0
+    @Published var cellSessionUp: Int64 = 0
+    @Published var cellLatencyMs: Int?
+    @Published var cellPingMs: Double?
+    @Published var cellJitterMs: Double?
+    @Published var cellLossPct: Double?
+
+    @Published var peakRxBps: Double = 0
+    @Published var peakTxBps: Double = 0
+    @Published var nextdnsLatencyMs: Int?
+    @Published var isPinging: Bool = false
+
+    // Live 60s rolling chart buffers (in bytes/sec)
+    @Published var wifiRxHistory: [Double] = Array(repeating: 0, count: maxSamples)
+    @Published var wifiTxHistory: [Double] = Array(repeating: 0, count: maxSamples)
+    @Published var cellRxHistory: [Double] = Array(repeating: 0, count: maxSamples)
+    @Published var cellTxHistory: [Double] = Array(repeating: 0, count: maxSamples)
+
+    @Published var routedSessionDown: Int64 = 0
+    @Published var routedSessionUp: Int64 = 0
+    @Published var apps: [AppTrafficItem] = []
+
+    // Verification & DNS health
+    @Published var nextdnsID: String = ""
+    @Published var nextdnsAppState: String = "Checking…"
+    @Published var nextdnsOk: Bool? = nil
+    @Published var nextdnsSummary: String = "Checking…"
+    @Published var cellNextdnsOk: Bool? = nil
+    @Published var cellNextdnsSummary: String = ""
+    @Published var helperReady: Bool = false
+    @Published var steamCellOk: Bool? = nil
+    @Published var steamCellDetail: String = "Checking…"
+    @Published var steamCellMs: Int?
+    @Published var steamWifiBlocked: Bool? = nil
+    @Published var issues: [String] = []
+    @Published var lastCheckTime: Date?
+    @Published var rules = CustomRulesConfig()
+    @Published var needsRestartNotice: Bool = false
+    @Published var protonConnected: Bool = false
+    @Published var protonIface: String = ""
+    @Published var steamRoute: String = ""
+    @Published var blockedRoute: String = ""
+    @Published var dnsRoute: String = "wifi"
+    @Published var learnedCount: Int = 0
+    @Published var learnedRecent: [String] = []
+
+    // UI Preferences & Navigation
+    @Published var activeTab: PopoverTab = .overview
+    @Published var chartScope: ChartScope = .combined
+    @Published var domainInput: String = ""
+    @Published var speedUnit: SpeedUnit {
+        didSet {
+            UserDefaults.standard.set(speedUnit.rawValue, forKey: "speedUnit")
+            onMenuBarNeedsRedraw?()
+        }
+    }
+    @Published var menuBarStyle: MenuBarStyle {
+        didSet {
+            UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "menuBarStyle")
+            onMenuBarNeedsRedraw?()
+        }
+    }
+    @Published var launchAtLogin: Bool = false
+
+    var onMenuBarNeedsRedraw: (() -> Void)?
+    var onPopoverBehaviorLock: ((Bool) -> Void)?
+    var onQuitRequested: (() -> Void)?
+
+    // Internal polling state
+    private let pollQueue = DispatchQueue(label: "local.splitnet.poll", qos: .utility)
+    private let checkQueue = DispatchQueue(label: "local.splitnet.checks", qos: .utility)
+    private var prevBytes: [String: (rx: Int64, tx: Int64, ts: Date)] = [:]
+    private var sessionBaselines: [String: (rx: Int64, tx: Int64)] = [:]
+    private var prevConnBytes: [String: (dl: Int64, ul: Int64, ts: Date)] = [:]
+    private var cachedIfaces: (wifi: String, cell: String, cellLabel: String, fetchedAt: Date)?
+
+    let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
+    var splitnetBin: String { "\(homeDir)/.local/bin/splitnet" }
+    var helperCtlBin: String { "/usr/local/libexec/splitnet-ctl" }
+    var configDir: String { "\(homeDir)/.config/sing-box" }
+    var secretPath: String { "\(configDir)/api-secret" }
+    var customAppsPath: String { "\(configDir)/custom-apps.json" }
+    var logPath: String {
+        let hlog = "/var/db/splitnet/splitnet.log"
+        let ulog = "\(configDir)/splitnet.log"
+        let fm = FileManager.default
+        if fm.fileExists(atPath: hlog) {
+            if !fm.fileExists(atPath: ulog) { return hlog }
+            let d1 = (try? fm.attributesOfItem(atPath: hlog)[.modificationDate] as? Date) ?? .distantPast
+            let d2 = (try? fm.attributesOfItem(atPath: ulog)[.modificationDate] as? Date) ?? .distantPast
+            if d1 >= d2 { return hlog }
+        }
+        return ulog
+    }
+    var launchAgentPath: String { "\(homeDir)/Library/LaunchAgents/local.splitnet.menubar.plist" }
+
+    init() {
+        let savedUnit = UserDefaults.standard.string(forKey: "speedUnit").flatMap(SpeedUnit.init(rawValue:)) ?? .bytes
+        self.speedUnit = savedUnit
+        let savedStyle = UserDefaults.standard.string(forKey: "menuBarStyle").flatMap(MenuBarStyle.init(rawValue:)) ?? .iconOnly
+        self.menuBarStyle = savedStyle
+        self.launchAtLogin = FileManager.default.fileExists(atPath: "\(homeDir)/Library/LaunchAgents/local.splitnet.menubar.plist")
+        self.helperReady = Self.isHelperReady()
+        reloadCustomAppsLocal()
+    }
+
+    nonisolated static func extractBuildTag(at path: String) -> String? {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 2048),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.components(separatedBy: .newlines) {
+            let s = line.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("SPLITNET_BUILD"), let eq = s.firstIndex(of: "=") {
+                return s[s.index(after: eq)...]
+                    .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'")))
+            }
+        }
+        return nil
+    }
+
+    nonisolated static func isHelperReady() -> Bool {
+        let ctl = "/usr/local/libexec/splitnet-ctl"
+        let dnsHelper = "/usr/local/libexec/splitnet-dns"
+        guard FileManager.default.fileExists(atPath: ctl),
+              FileManager.default.fileExists(atPath: dnsHelper) else { return false }
+        let binPath = "\(NSHomeDirectory())/.local/bin/splitnet"
+        if let expected = extractBuildTag(at: binPath),
+           extractBuildTag(at: ctl) != expected {
+            return false
+        }
+        let res = runCmdExit("/usr/bin/sudo", ["-n", "-l", ctl, "start"], timeout: 2.0)
+        return res.code == 0
+    }
+
+    // MARK: - Computed View Metrics
+
+    var displayDownloadBps: Double {
+        switch chartScope {
+        case .combined: return wifiRxBps + cellRxBps
+        case .wifi: return wifiRxBps
+        case .cellular: return cellRxBps
+        }
+    }
+
+    var displayUploadBps: Double {
+        switch chartScope {
+        case .combined: return wifiTxBps + cellTxBps
+        case .wifi: return wifiTxBps
+        case .cellular: return cellTxBps
+        }
+    }
+
+    var chartDownloadSeries: [Double] {
+        switch chartScope {
+        case .combined: return zip(wifiRxHistory, cellRxHistory).map(+)
+        case .wifi: return wifiRxHistory
+        case .cellular: return cellRxHistory
+        }
+    }
+
+    var chartUploadSeries: [Double] {
+        switch chartScope {
+        case .combined: return zip(wifiTxHistory, cellTxHistory).map(+)
+        case .wifi: return wifiTxHistory
+        case .cellular: return cellTxHistory
+        }
+    }
+
+    var totalSessionDown: Int64 { wifiSessionDown + cellSessionDown }
+    var totalSessionUp: Int64 { wifiSessionUp + cellSessionUp }
+
+    // MARK: - Formatting
+
+    func formatRate(_ bytesPerSec: Double, compact: Bool = false) -> String {
+        let clamped = max(0, bytesPerSec)
+        switch speedUnit {
+        case .bytes:
+            if clamped < 1 {
+                return compact ? "0B" : "0 B/s"
+            }
+            if compact {
+                // At most 4 characters, so the menu bar item keeps a fixed, tight width.
+                if clamped < 999.5 { return String(format: "%.0fB", clamped) }
+                let k = clamped / 1024
+                if k < 999.5 { return String(format: "%.0fK", max(1, k)) }
+                let m = clamped / (1024 * 1024)
+                if m < 9.95 { return String(format: "%.1fM", m) }
+                if m < 999.5 { return String(format: "%.0fM", m) }
+                return String(format: "%.1fG", clamped / (1024 * 1024 * 1024))
+            }
+            if clamped < 1024 {
+                return String(format: "%.0f B/s", clamped)
+            }
+            if clamped < 1024 * 1024 {
+                return String(format: "%.0f KB/s", clamped / 1024)
+            }
+            if clamped < 1024 * 1024 * 1024 {
+                let m = clamped / (1024 * 1024)
+                return m >= 100 ? String(format: "%.0f MB/s", m) : String(format: "%.1f MB/s", m)
+            }
+            return String(format: "%.2f GB/s", clamped / (1024 * 1024 * 1024))
+        case .bits:
+            let bps = clamped * 8.0
+            if bps < 1 {
+                return compact ? "0b" : "0 bps"
+            }
+            if compact {
+                if bps < 999.5 { return String(format: "%.0fb", bps) }
+                let k = bps / 1000
+                if k < 999.5 { return String(format: "%.0fK", k) }
+                let m = bps / 1_000_000
+                if m < 9.95 { return String(format: "%.1fM", m) }
+                if m < 999.5 { return String(format: "%.0fM", m) }
+                return String(format: "%.1fG", bps / 1_000_000_000)
+            }
+            if bps < 1000 {
+                return String(format: "%.0f bps", bps)
+            }
+            if bps < 1_000_000 {
+                return String(format: "%.0f Kbps", bps / 1000)
+            }
+            if bps < 1_000_000_000 {
+                let m = bps / 1_000_000
+                return m >= 100 ? String(format: "%.0f Mbps", m) : String(format: "%.1f Mbps", m)
+            }
+            return String(format: "%.2f Gbps", bps / 1_000_000_000)
+        }
+    }
+
+    func formatChartScale(_ bytesPerSec: Double) -> String {
+        switch speedUnit {
+        case .bytes:
+            if bytesPerSec < 1024 * 1024 {
+                return String(format: "%.0f KB/s", bytesPerSec / 1024)
+            }
+            if bytesPerSec < 1024 * 1024 * 1024 {
+                let m = bytesPerSec / (1024 * 1024)
+                return (abs(m - m.rounded()) < 0.05) ? String(format: "%.0f MB/s", m.rounded()) : String(format: "%.1f MB/s", m)
+            }
+            let g = bytesPerSec / (1024 * 1024 * 1024)
+            return (abs(g - g.rounded()) < 0.05) ? String(format: "%.0f GB/s", g.rounded()) : String(format: "%.1f GB/s", g)
+        case .bits:
+            let bps = bytesPerSec * 8.0
+            if bps < 1_000_000 {
+                return String(format: "%.0f Kbps", bps / 1000)
+            }
+            let m = bps / 1_000_000
+            return (abs(m - m.rounded()) < 0.05) ? String(format: "%.0f Mbps", m.rounded()) : String(format: "%.1f Mbps", m)
+        }
+    }
+
+    func chartScaleCeilingBps(for maxVal: Double) -> Double {
+        let stepsBytes: [Double] = [
+            128 * 1024, 512 * 1024,
+            1 * 1024 * 1024, 5 * 1024 * 1024, 10 * 1024 * 1024,
+            25 * 1024 * 1024, 50 * 1024 * 1024, 100 * 1024 * 1024,
+            250 * 1024 * 1024, 500 * 1024 * 1024, 1024 * 1024 * 1024
+        ]
+        let stepsBitsBytes: [Double] = [
+            125_000, 625_000, 1_250_000, 3_125_000, 6_250_000,
+            12_500_000, 31_250_000, 62_500_000, 125_000_000
+        ]
+        let steps = (speedUnit == .bytes) ? stepsBytes : stepsBitsBytes
+        let padded = max(maxVal * 1.15, steps[0] * 0.5)
+        for s in steps where padded <= s { return s }
+        return max(padded, steps.last!)
+    }
+
+    static func fmtBytes(_ b: Int64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var val = Double(max(0, b))
+        var idx = 0
+        while val >= 1024 && idx < units.count - 1 {
+            val /= 1024
+            idx += 1
+        }
+        if idx == 0 { return "\(max(0, b)) B" }
+        return val >= 100 ? String(format: "%.0f %@", val, units[idx]) : String(format: "%.1f %@", val, units[idx])
+    }
+
+    // MARK: - Polling & Checks
+
+    func refreshFastStats(forceIfaceRedetect: Bool = false) {
+        let secretPathCopy = secretPath
+        let cached = cachedIfaces
+        let prevConnSnap = prevConnBytes
+        pollQueue.async { [weak self] in
+            let running = Self.checkSingBoxRunning()
+            let ifaces: (wifi: String, cell: String, cellLabel: String)
+            if !forceIfaceRedetect, let c = cached, Date().timeIntervalSince(c.fetchedAt) < 12 {
+                ifaces = (c.wifi, c.cell, c.cellLabel)
+            } else {
+                let d = Self.detectInterfaces()
+                ifaces = d
+                Task { @MainActor [weak self] in
+                    self?.cachedIfaces = (d.wifi, d.cell, d.cellLabel, Date())
+                }
+            }
+
+            let wifiInfo = Self.readIfaceIPAndActive(ifaces.wifi)
+            let cellInfo = Self.readIfaceIPAndActive(ifaces.cell)
+            let netMap = Self.readNetstatBytes()
+            let now = Date()
+
+            let clashData: (items: [(proc: String, out: String, count: Int, dl: Int64, ul: Int64, rxBps: Double, txBps: Double, hosts: [String])], downTot: Int64, upTot: Int64, nextPrev: [String: (dl: Int64, ul: Int64, ts: Date)])
+            if running {
+                clashData = Self.fetchClashConnections(secretPath: secretPathCopy, prevMap: prevConnSnap, now: now)
+            } else {
+                clashData = ([], 0, 0, [:])
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.prevConnBytes = clashData.nextPrev
+
+                let wRates = self.computeRatesAndSession(ifaces.wifi, netMap: netMap, now: now)
+                let cRates = self.computeRatesAndSession(ifaces.cell, netMap: netMap, now: now)
+
+                let wasRunning = self.running
+                self.running = running
+                if wasRunning != running {
+                    self.needsRestartNotice = false
+                }
+
+                self.wifiDev = ifaces.wifi
+                self.wifiActive = wifiInfo.active
+                self.wifiIP = wifiInfo.ip ?? "-"
+                self.wifiRxBps = wRates.0
+                self.wifiTxBps = wRates.1
+                self.wifiSessionDown = wRates.2
+                self.wifiSessionUp = wRates.3
+
+                self.cellDev = ifaces.cell
+                self.cellLabel = ifaces.cellLabel
+                self.cellActive = cellInfo.active
+                self.cellIP = cellInfo.ip ?? "-"
+                self.cellRxBps = cRates.0
+                self.cellTxBps = cRates.1
+                self.cellSessionDown = cRates.2
+                self.cellSessionUp = cRates.3
+
+                Self.appendSample(&self.wifiRxHistory, wRates.0)
+                Self.appendSample(&self.wifiTxHistory, wRates.1)
+                Self.appendSample(&self.cellRxHistory, cRates.0)
+                Self.appendSample(&self.cellTxHistory, cRates.1)
+                self.peakRxBps = max(self.peakRxBps, wRates.0 + cRates.0)
+                self.peakTxBps = max(self.peakTxBps, wRates.1 + cRates.1)
+
+                self.routedSessionDown = clashData.downTot
+                self.routedSessionUp = clashData.upTot
+                self.apps = clashData.items.map {
+                    AppTrafficItem(process: $0.proc, outbound: $0.out, count: $0.count, rxBps: $0.rxBps, txBps: $0.txBps, download: $0.dl, upload: $0.ul, hosts: $0.hosts)
+                }
+
+                self.onMenuBarNeedsRedraw?()
+            }
+        }
+    }
+
+    private func computeRatesAndSession(
+        _ dev: String,
+        netMap: [String: (rx: Int64, tx: Int64)],
+        now: Date
+    ) -> (Double, Double, Int64, Int64) {
+        guard let cur = netMap[dev] else { return (0, 0, 0, 0) }
+        if sessionBaselines[dev] == nil {
+            sessionBaselines[dev] = (cur.rx, cur.tx)
+        }
+        if let base = sessionBaselines[dev], cur.rx < base.rx || cur.tx < base.tx {
+            sessionBaselines[dev] = (0, 0)
+        }
+        let base = sessionBaselines[dev] ?? (cur.rx, cur.tx)
+        let sessDown = max(0, cur.rx - base.rx)
+        let sessUp = max(0, cur.tx - base.tx)
+
+        defer { prevBytes[dev] = (cur.rx, cur.tx, now) }
+        guard let prev = prevBytes[dev] else {
+            return (0, 0, sessDown, sessUp)
+        }
+        let dt = max(0.25, now.timeIntervalSince(prev.ts))
+        let rxRate = cur.rx >= prev.rx ? Double(cur.rx - prev.rx) / dt : 0
+        let txRate = cur.tx >= prev.tx ? Double(cur.tx - prev.tx) / dt : 0
+        return (rxRate, txRate, sessDown, sessUp)
+    }
+
+    private static func appendSample(_ arr: inout [Double], _ value: Double) {
+        arr.append(value)
+        if arr.count > maxSamples {
+            arr.removeFirst(arr.count - maxSamples)
+        }
+    }
+
+    func refreshLivePingAsync() {
+        if isPinging { return }
+        let wDev = wifiDev
+        let wOn = wifiActive
+        let cDev = cellDev
+        let cOn = cellActive
+        guard wOn || cOn else { return }
+        isPinging = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let group = DispatchGroup()
+            var wRes: (avg: Double, jitter: Double, loss: Double)?
+            var cRes: (avg: Double, jitter: Double, loss: Double)?
+
+            if wOn {
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    wRes = Self.runPing(dev: wDev)
+                    group.leave()
+                }
+            }
+            if cOn {
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    cRes = Self.runPing(dev: cDev)
+                    group.leave()
+                }
+            }
+            group.wait()
+
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isPinging = false
+                if wOn, let r = wRes {
+                    self.wifiPingMs = r.avg
+                    self.wifiJitterMs = r.jitter
+                    self.wifiLossPct = r.loss
+                } else if !wOn {
+                    self.wifiPingMs = nil
+                    self.wifiJitterMs = nil
+                    self.wifiLossPct = nil
+                }
+                if cOn, let r = cRes {
+                    self.cellPingMs = r.avg
+                    self.cellJitterMs = r.jitter
+                    self.cellLossPct = r.loss
+                } else if !cOn {
+                    self.cellPingMs = nil
+                    self.cellJitterMs = nil
+                    self.cellLossPct = nil
+                }
+            }
+        }
+    }
+
+    nonisolated private static func runPing(dev: String, host: String = "1.1.1.1") -> (avg: Double, jitter: Double, loss: Double)? {
+        let out = runCmd("/sbin/ping", ["-b", dev, "-c", "3", "-i", "0.2", "-W", "1000", "-q", host], timeout: 3.0)
+        guard !out.isEmpty else { return nil }
+        var lossPct = 100.0
+        for line in out.components(separatedBy: .newlines) {
+            if line.contains("packet loss"),
+               let pctRange = line.range(of: #"[0-9]+(?:\.[0-9]+)?%"#, options: .regularExpression) {
+                let s = line[pctRange].replacingOccurrences(of: "%", with: "")
+                lossPct = Double(s) ?? 100.0
+            }
+            if line.contains("round-trip min/avg/max/stddev"),
+               let eq = line.range(of: "=") {
+                let rhs = line[eq.upperBound...].trimmingCharacters(in: .whitespaces)
+                let clean = rhs.replacingOccurrences(of: " ms", with: "")
+                let nums = clean.split(separator: "/").compactMap { Double($0) }
+                if nums.count >= 4 {
+                    return (nums[1], nums[3], lossPct)
+                }
+            }
+        }
+        return nil
+    }
+
+    func runHealthCheckAsync() {
+        if isCheckingHealth { return }
+        isCheckingHealth = true
+        let bin = splitnetBin
+        checkQueue.async { [weak self] in
+            let out = Self.runCmd(bin, ["json", "--checks"], timeout: 16)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isCheckingHealth = false
+                guard let data = out.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    return
+                }
+                self.applyHealthJSON(obj)
+            }
+        }
+    }
+
+    private func applyHealthJSON(_ obj: [String: Any]) {
+        if let hr = obj["helper_ready"] as? Bool { self.helperReady = hr }
+        if let ndId = obj["nextdns_id"] as? String { self.nextdnsID = ndId }
+        if let ndApp = obj["nextdns_app"] as? String { self.nextdnsAppState = ndApp }
+        let checks = obj["checks"] as? [String: Any] ?? [:]
+        self.issues = obj["issues"] as? [String] ?? []
+        if let pr = obj["proton"] as? [String: Any] {
+            self.protonConnected = (pr["connected"] as? Bool) == true
+            self.protonIface = pr["iface"] as? String ?? ""
+        }
+        if let rt = obj["routes"] as? [String: Any] {
+            self.steamRoute = rt["steam"] as? String ?? ""
+            self.blockedRoute = rt["blocked"] as? String ?? ""
+            self.dnsRoute = rt["dns"] as? String ?? "wifi"
+        }
+        if let ln = obj["learned"] as? [String: Any] {
+            self.learnedCount = ln["count"] as? Int ?? 0
+            self.learnedRecent = ln["recent"] as? [String] ?? []
+        }
+
+        if let wi = checks["wifi_ip"] as? [String: Any] {
+            if (wi["ok"] as? Bool) == true, let ip = wi["detail"] as? String {
+                self.wifiPublicIP = ip
+            } else {
+                self.wifiPublicIP = "Unreachable"
+            }
+            self.wifiLatencyMs = wi["latency_ms"] as? Int
+        }
+
+        if let ci = checks["cell_ip"] as? [String: Any] {
+            if (ci["ok"] as? Bool) == true, let ip = ci["detail"] as? String {
+                self.cellPublicIP = ip
+            } else {
+                self.cellPublicIP = (ci["detail"] as? String) == "inactive" ? "Inactive" : "Unreachable"
+            }
+            self.cellLatencyMs = ci["latency_ms"] as? Int
+        }
+
+        if let sn = checks["system_nextdns"] as? [String: Any] {
+            let ok = (sn["ok"] as? Bool) == true
+            self.nextdnsOk = ok
+            self.nextdnsLatencyMs = sn["latency_ms"] as? Int
+            if ok, let d = sn["data"] as? [String: Any] {
+                let proto = d["protocol"] as? String ?? "DOH"
+                let srv = d["server"] as? String ?? ""
+                self.nextdnsSummary = srv.isEmpty ? "\(proto) OK" : "\(proto) · \(srv)"
+            } else {
+                self.nextdnsSummary = sn["error"] as? String ?? "Check failed"
+            }
+        }
+
+        if let wp = checks["wifi_ping"] as? [String: Any], (wp["ok"] as? Bool) == true {
+            self.wifiPingMs = wp["avg_ms"] as? Double
+            self.wifiJitterMs = wp["jitter_ms"] as? Double
+            self.wifiLossPct = wp["loss_pct"] as? Double
+        }
+
+        if let cp = checks["cell_ping"] as? [String: Any], (cp["ok"] as? Bool) == true {
+            self.cellPingMs = cp["avg_ms"] as? Double
+            self.cellJitterMs = cp["jitter_ms"] as? Double
+            self.cellLossPct = cp["loss_pct"] as? Double
+        }
+
+        if let cnd = checks["cell_nextdns_live"] as? [String: Any] {
+            let ok = (cnd["ok"] as? Bool) == true
+            self.cellNextdnsOk = ok
+            self.cellNextdnsSummary = cnd["detail"] as? String ?? ""
+        } else {
+            self.cellNextdnsOk = nil
+            self.cellNextdnsSummary = ""
+        }
+
+        if let sc = checks["steam_cell"] as? [String: Any] {
+            let ok = (sc["ok"] as? Bool) == true
+            self.steamCellOk = ok
+            self.steamCellDetail = sc["detail"] as? String ?? (ok ? "HTTP 200" : "Fail")
+            self.steamCellMs = sc["latency_ms"] as? Int
+        } else if !self.cellActive {
+            self.steamCellOk = nil
+            self.steamCellDetail = "Hotspot inactive"
+            self.steamCellMs = nil
+        }
+
+        if let sw = checks["steam_wifi"] as? [String: Any] {
+            self.steamWifiBlocked = sw["blocked"] as? Bool
+        }
+
+        if let r = obj["rules"] as? [String: Any] {
+            var updated = CustomRulesConfig()
+            if let dp = r["default_processes"] as? [String] { updated.defaultProcesses = dp }
+            if let dd = r["default_domains"] as? [String] { updated.defaultDomainsCount = dd.count }
+            updated.extraProcessNames = r["extra_process_names"] as? [String] ?? []
+            updated.extraPathRegex = r["extra_process_path_regex"] as? [String] ?? []
+            updated.extraDomainSuffixes = r["extra_domain_suffixes"] as? [String] ?? []
+            self.rules = updated
+        }
+
+        self.lastCheckTime = Date()
+        self.onMenuBarNeedsRedraw?()
+    }
+
+    func reloadCustomAppsLocal() {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: customAppsPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        var updated = rules
+        if let nd = obj["nextdns_id"] as? String { nextdnsID = nd }
+        updated.extraProcessNames = obj["extra_process_names"] as? [String] ?? []
+        updated.extraPathRegex = obj["extra_process_path_regex"] as? [String] ?? []
+        updated.extraDomainSuffixes = obj["extra_domain_suffixes"] as? [String] ?? []
+        rules = updated
+    }
+
+    // MARK: - Actions
+
+    func startSplitNet() { runPrivilegedSplitNet("start") }
+    func stopSplitNet() { runPrivilegedSplitNet("stop") }
+    func restartSplitNet() { runPrivilegedSplitNet("restart") }
+
+    private func runPrivilegedSplitNet(_ subcommand: String) {
+        if isBusyAction { return }
+        statusMessage = nil
+
+        if Self.isHelperReady() {
+            executePasswordlessHelper(subcommand)
+            return
+        }
+
+        let isUpdate = FileManager.default.fileExists(atPath: helperCtlBin)
+        onPopoverBehaviorLock?(true)
+        activateForeground()
+        let alert = NSAlert()
+        alert.messageText = isUpdate ? "Update SplitNet Helper?" : "Remove Future Admin Prompts?"
+        alert.informativeText = isUpdate
+            ? "SplitNet fixed Wi-Fi routing in /usr/local/libexec/splitnet-ctl. Authorize once to update the root helper so Start & Stop work without future password prompts."
+            : "SplitNet creates macOS route utun19. Authorizing once installs a root-owned helper (/usr/local/libexec/splitnet-ctl) so Start & Stop never ask for a password again."
+        alert.addButton(withTitle: isUpdate ? "Update Once & Continue" : "Authorize Once & Continue")
+        alert.addButton(withTitle: "Ask This Time Only")
+        alert.addButton(withTitle: "Cancel")
+        let choice = alert.runModal()
+        onPopoverBehaviorLock?(false)
+
+        if choice == .alertThirdButtonReturn { return }
+        if choice == .alertFirstButtonReturn {
+            executeAppleScriptAdmin("\(splitnetBin) install-helper && \(helperCtlBin) \(subcommand)", subcommand: subcommand)
+        } else {
+            executeAppleScriptAdmin("\(splitnetBin) \(subcommand)", subcommand: subcommand)
+        }
+    }
+
+    func installPasswordlessHelperOnly() {
+        if isBusyAction { return }
+        executeAppleScriptAdmin("\(splitnetBin) install-helper", subcommand: "install-helper")
+    }
+
+    func removePasswordlessHelper() {
+        if isBusyAction { return }
+        executeAppleScriptAdmin("\(splitnetBin) uninstall-helper", subcommand: "uninstall-helper")
+    }
+
+    private func executePasswordlessHelper(_ subcommand: String) {
+        isBusyAction = true
+        onMenuBarNeedsRedraw?()
+        let ctl = helperCtlBin
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = Self.runCmdExit("/usr/bin/sudo", ["-n", ctl, subcommand], timeout: 25)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.helperReady = Self.isHelperReady()
+                if res.code != 0 {
+                    let line = res.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.statusMessage = line.isEmpty ? "SplitNet \(subcommand) failed (exit \(res.code))." : line
+                } else {
+                    self.needsRestartNotice = false
+                    if subcommand == "start" { self.sessionBaselines.removeAll() }
+                }
+                self.refreshFastStats(forceIfaceRedetect: true)
+                self.runHealthCheckAsync()
+            }
+        }
+    }
+
+    private func executeAppleScriptAdmin(_ shellCmd: String, subcommand: String) {
+        isBusyAction = true
+        onMenuBarNeedsRedraw?()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let escaped = shellCmd.replacingOccurrences(of: "\"", with: "\\\"")
+            let source = "do shell script \"\(escaped)\" with administrator privileges"
+            var errDict: NSDictionary?
+            let script = NSAppleScript(source: source)
+            _ = script?.executeAndReturnError(&errDict)
+            let errCode = errDict?[NSAppleScript.errorNumber] as? Int ?? 0
+            let errMsg = errDict?[NSAppleScript.errorMessage] as? String
+
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isBusyAction = false
+                self.helperReady = Self.isHelperReady()
+                if errDict != nil {
+                    if errCode != -128 {
+                        self.statusMessage = errMsg ?? "Command failed"
+                    }
+                } else {
+                    self.needsRestartNotice = false
+                    if subcommand == "start" {
+                        self.sessionBaselines.removeAll()
+                    }
+                }
+                self.refreshFastStats(forceIfaceRedetect: true)
+                self.runHealthCheckAsync()
+            }
+        }
+    }
+
+    func chooseAndAddApp() {
+        onPopoverBehaviorLock?(true)
+        activateForeground()
+        let panel = NSOpenPanel()
+        panel.title = "Choose an App to Route via Cellular"
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        let response = panel.runModal()
+        onPopoverBehaviorLock?(false)
+
+        guard response == .OK, let url = panel.url else { return }
+        let out = Self.runCmd(splitnetBin, ["add-app", url.path], timeout: 10)
+        reloadCustomAppsLocal()
+        statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if running { needsRestartNotice = true }
+    }
+
+    func removeCustomApp(_ target: String) {
+        let out = Self.runCmd(splitnetBin, ["remove-app", target], timeout: 10)
+        reloadCustomAppsLocal()
+        statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if running { needsRestartNotice = true }
+    }
+
+    func addCustomDomain(_ domain: String) {
+        let clean = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        let out = Self.runCmd(splitnetBin, ["add-domain", clean], timeout: 10)
+        reloadCustomAppsLocal()
+        statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if running { needsRestartNotice = true }
+    }
+
+    func removeCustomDomain(_ domain: String) {
+        let out = Self.runCmd(splitnetBin, ["remove-domain", domain], timeout: 10)
+        reloadCustomAppsLocal()
+        statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        if running { needsRestartNotice = true }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let fm = FileManager.default
+        if !enabled {
+            try? fm.removeItem(atPath: launchAgentPath)
+        } else {
+            let appExec = Bundle.main.executablePath ?? "\(homeDir)/Applications/SplitNet.app/Contents/MacOS/SplitNet"
+            let plist: [String: Any] = [
+                "Label": "local.splitnet.menubar",
+                "ProgramArguments": [appExec],
+                "RunAtLoad": true,
+                "ProcessType": "Interactive",
+            ]
+            let dir = (launchAgentPath as NSString).deletingLastPathComponent
+            try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            (plist as NSDictionary).write(toFile: launchAgentPath, atomically: true)
+        }
+        launchAtLogin = fm.fileExists(atPath: launchAgentPath)
+    }
+
+    func openWatchInTerminal() { openInTerminal("\(splitnetBin) watch") }
+    func openStatusInTerminal() { openInTerminal("\(splitnetBin) status") }
+    func openCustomAppsJSON() { NSWorkspace.shared.open(URL(fileURLWithPath: customAppsPath)) }
+    func openLogFile() {
+        if FileManager.default.fileExists(atPath: logPath) {
+            NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+        } else {
+            statusMessage = "No log yet — start SplitNet once to create \(logPath)."
+        }
+    }
+
+    private func openInTerminal(_ cmd: String) {
+        let escaped = cmd.replacingOccurrences(of: "\"", with: "\\\"")
+        let source = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        var err: NSDictionary?
+        NSAppleScript(source: source)?.executeAndReturnError(&err)
+    }
+
+    func activateForeground() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    // MARK: - Low-Level System Probes (non-blocking thread safe)
+
+    nonisolated private static func checkSingBoxRunning() -> Bool {
+        let out = runCmd("/usr/bin/pgrep", ["-x", "sing-box"], timeout: 2)
+        return !out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    nonisolated private static func detectInterfaces() -> (wifi: String, cell: String, cellLabel: String) {
+        let out = runCmd("/usr/sbin/networksetup", ["-listallhardwareports"], timeout: 3)
+        var ports: [(String, String)] = []
+        var curPort: String?
+        for raw in out.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Hardware Port:") {
+                curPort = line.replacingOccurrences(of: "Hardware Port:", with: "").trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("Device:"), let p = curPort {
+                let dev = line.replacingOccurrences(of: "Device:", with: "").trimmingCharacters(in: .whitespaces)
+                ports.append((p, dev))
+                curPort = nil
+            }
+        }
+        let wifi = ports.first(where: { $0.0 == "Wi-Fi" })?.1 ?? "en0"
+        if let usb = ports.first(where: { $0.0 == "iPhone USB" }) {
+            let info = readIfaceIPAndActive(usb.1)
+            if info.active && info.ip != nil {
+                return (wifi, usb.1, "iPhone USB")
+            }
+        }
+        if let bt = ports.first(where: { $0.0.contains("Bluetooth PAN") }) {
+            let info = readIfaceIPAndActive(bt.1)
+            if info.active && info.ip != nil {
+                return (wifi, bt.1, "Bluetooth PAN")
+            }
+        }
+        if let usb = ports.first(where: { $0.0 == "iPhone USB" }) {
+            return (wifi, usb.1, "iPhone USB")
+        }
+        return (wifi, "en7", "iPhone USB")
+    }
+
+    nonisolated private static func readIfaceIPAndActive(_ dev: String) -> (active: Bool, ip: String?) {
+        let out = runCmd("/sbin/ifconfig", [dev], timeout: 2)
+        let active = out.contains("status: active")
+        var ip: String?
+        for raw in out.components(separatedBy: .newlines) {
+            let s = raw.trimmingCharacters(in: .whitespaces)
+            if s.hasPrefix("inet ") {
+                let parts = s.split(separator: " ")
+                if parts.count >= 2 { ip = String(parts[1]) }
+                break
+            }
+        }
+        return (active, ip)
+    }
+
+    nonisolated private static func readNetstatBytes() -> [String: (rx: Int64, tx: Int64)] {
+        let out = runCmd("/usr/sbin/netstat", ["-ibn"], timeout: 2)
+        var res: [String: (rx: Int64, tx: Int64)] = [:]
+        for line in out.components(separatedBy: .newlines).dropFirst() {
+            let cols = line.split(whereSeparator: { $0.isWhitespace })
+            if cols.count >= 10 && cols[2].hasPrefix("<Link#") {
+                let name = String(cols[0])
+                if let ib = Int64(cols[cols.count - 5]), let ob = Int64(cols[cols.count - 2]) {
+                    res[name] = (ib, ob)
+                }
+            }
+        }
+        return res
+    }
+
+    nonisolated private static func fetchClashConnections(
+        secretPath: String,
+        prevMap: [String: (dl: Int64, ul: Int64, ts: Date)],
+        now: Date
+    ) -> (items: [(proc: String, out: String, count: Int, dl: Int64, ul: Int64, rxBps: Double, txBps: Double, hosts: [String])], downTot: Int64, upTot: Int64, nextPrev: [String: (dl: Int64, ul: Int64, ts: Date)]) {
+        guard let secret = try? String(contentsOfFile: secretPath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: "http://127.0.0.1:9090/connections") else {
+            return ([], 0, 0, [:])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 1.5)
+        req.setValue("Bearer \(secret)", forHTTPHeaderField: "Authorization")
+
+        let sem = DispatchSemaphore(value: 0)
+        var result: ([(proc: String, out: String, count: Int, dl: Int64, ul: Int64, rxBps: Double, txBps: Double, hosts: [String])], Int64, Int64, [String: (dl: Int64, ul: Int64, ts: Date)]) = ([], 0, 0, [:])
+
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            defer { sem.signal() }
+            guard let data = data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+            let downTot = (obj["downloadTotal"] as? NSNumber)?.int64Value ?? 0
+            let upTot = (obj["uploadTotal"] as? NSNumber)?.int64Value ?? 0
+            let conns = obj["connections"] as? [[String: Any]] ?? []
+
+            var nextPrev: [String: (dl: Int64, ul: Int64, ts: Date)] = [:]
+            var grouped: [String: (proc: String, out: String, count: Int, dl: Int64, ul: Int64, rxBps: Double, txBps: Double, hosts: Set<String>)] = [:]
+
+            for c in conns {
+                let connId = (c["id"] as? String) ?? UUID().uuidString
+                let meta = c["metadata"] as? [String: Any] ?? [:]
+                let rawProc = (meta["process"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? ((meta["processPath"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent })
+                    ?? "(system)"
+                let cleanProc = rawProc.replacingOccurrences(of: #" \([^)]+\)$"#, with: "", options: .regularExpression)
+                let chains = c["chains"] as? [String] ?? []
+                let outbound = chains.first ?? "unknown"
+                let dl = (c["download"] as? NSNumber)?.int64Value ?? 0
+                let ul = (c["upload"] as? NSNumber)?.int64Value ?? 0
+                nextPrev[connId] = (dl, ul, now)
+
+                var connRxBps = 0.0
+                var connTxBps = 0.0
+                if let p = prevMap[connId] {
+                    let dt = max(0.25, now.timeIntervalSince(p.ts))
+                    connRxBps = Double(max(0, dl - p.dl)) / dt
+                    connTxBps = Double(max(0, ul - p.ul)) / dt
+                }
+
+                let key = "\(cleanProc)::\(outbound)"
+                var entry = grouped[key] ?? (cleanProc, outbound, 0, 0, 0, 0, 0, [])
+                entry.count += 1
+                entry.dl += dl
+                entry.ul += ul
+                entry.rxBps += connRxBps
+                entry.txBps += connTxBps
+                if let h = (meta["host"] as? String).flatMap({ $0.isEmpty ? nil : $0 }) ?? (meta["destinationIP"] as? String),
+                   entry.hosts.count < 3 {
+                    entry.hosts.insert(h)
+                }
+                grouped[key] = entry
+            }
+
+            let list = grouped.values.map {
+                (proc: $0.proc, out: $0.out, count: $0.count, dl: $0.dl, ul: $0.ul, rxBps: $0.rxBps, txBps: $0.txBps, hosts: Array($0.hosts).sorted())
+            }.sorted { a, b in
+                let aLive = a.rxBps + a.txBps
+                let bLive = b.rxBps + b.txBps
+                if abs(aLive - bLive) > 512 {
+                    return aLive > bLive
+                }
+                if (a.out != "wifi-out") != (b.out != "wifi-out") {
+                    return a.out != "wifi-out"
+                }
+                return (a.dl + a.ul) > (b.dl + b.ul)
+            }
+            result = (list, downTot, upTot, nextPrev)
+        }.resume()
+
+        _ = sem.wait(timeout: .now() + 1.8)
+        return result
+    }
+
+    nonisolated static func runCmdExit(_ path: String, _ args: [String], timeout: TimeInterval) -> (code: Int32, output: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        do {
+            try proc.run()
+        } catch {
+            return (-1, "")
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.04)
+        }
+        if proc.isRunning { proc.terminate() }
+        proc.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+    }
+
+    nonisolated static func runCmd(_ path: String, _ args: [String], timeout: TimeInterval) -> String {
+        runCmdExit(path, args, timeout: timeout).output
+    }
+}
+
+// MARK: - Translucent Glass Helpers
+
+struct VisualEffectBackdrop: NSViewRepresentable {
+    var material: NSVisualEffectView.Material = .hudWindow
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = material
+        v.blendingMode = blendingMode
+        v.state = .active
+        return v
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = material
+        nsView.blendingMode = blendingMode
+    }
+}
+
+private let cardFill = Color.white.opacity(0.065)
+private let cardBorder = Color.white.opacity(0.10)
+private let pillFill = Color.white.opacity(0.11)
+private let hairLine = Color.white.opacity(0.09)
+private let downloadColor = Color(red: 0.16, green: 0.56, blue: 1.0)
+private let uploadColor = Color(red: 0.24, green: 0.84, blue: 0.44)
+private let cellCyan = Color(red: 0.24, green: 0.85, blue: 0.96)
+
+// MARK: - Smooth Live Bandwidth Graph & UI Micro-Interactions
+
+struct SplitButtonStyle: ButtonStyle {
+    var pressScale: CGFloat = 0.97
+
+    func makeBody(configuration: Configuration) -> some View {
+        HoverLabel(configuration: configuration, pressScale: pressScale)
+    }
+
+    private struct HoverLabel: View {
+        let configuration: Configuration
+        let pressScale: CGFloat
+        @State private var isHovered = false
+
+        var body: some View {
+            configuration.label
+                .contentShape(Rectangle())
+                .brightness(isHovered ? 0.06 : 0.0)
+                .scaleEffect(configuration.isPressed ? pressScale : 1.0)
+                .animation(.spring(response: 0.20, dampingFraction: 0.78), value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+        }
+    }
+}
+
+struct LivePulseDot: View {
+    let color: Color
+    let active: Bool
+    var size: CGFloat = 5.5
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if active {
+                Circle()
+                    .fill(color.opacity(pulse ? 0.0 : 0.45))
+                    .frame(width: size, height: size)
+                    .scaleEffect(pulse ? 2.35 : 1.0)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size * 2.2, height: size * 2.2)
+        .onAppear { syncPulse() }
+        .onChange(of: active) { _, _ in syncPulse() }
+    }
+
+    private func syncPulse() {
+        if active {
+            pulse = false
+            withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
+                pulse = true
+            }
+        } else {
+            withAnimation(.easeOut(duration: 0.2)) {
+                pulse = false
+            }
+        }
+    }
+}
+
+struct SmoothChartSeriesShape: Shape {
+    let series: [Double]
+    var ceilingBps: Double
+    let topPad: CGFloat
+    let isArea: Bool
+
+    var animatableData: Double {
+        get { ceilingBps }
+        set { ceilingBps = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        let botY = h - 2
+        let drawH = max(10, botY - topPad)
+        let count = max(2, series.count)
+        let denom = max(1.0, ceilingBps)
+
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(series.count)
+        for (i, val) in series.enumerated() {
+            let x = w * CGFloat(i) / CGFloat(max(1, count - 1))
+            let norm = min(1.0, max(0.0, val / denom))
+            let rawY = botY - CGFloat(norm) * drawH
+            let y = max(topPad, min(botY, rawY))
+            pts.append(CGPoint(x: x, y: y))
+        }
+
+        var path = Path()
+        guard let first = pts.first else { return path }
+
+        if isArea {
+            path.move(to: CGPoint(x: first.x, y: botY))
+            path.addLine(to: first)
+        } else {
+            path.move(to: first)
+        }
+
+        if pts.count == 2 {
+            path.addLine(to: pts[1])
+        } else if pts.count > 2 {
+            for i in 0..<(pts.count - 1) {
+                let p0 = pts[max(0, i - 1)]
+                let p1 = pts[i]
+                let p2 = pts[i + 1]
+                let p3 = pts[min(pts.count - 1, i + 2)]
+
+                let c1x = p1.x + (p2.x - p0.x) / 6.0
+                let c1y = max(topPad, min(botY, p1.y + (p2.y - p0.y) / 6.0))
+                let c2x = p2.x - (p3.x - p1.x) / 6.0
+                let c2y = max(topPad, min(botY, p2.y - (p3.y - p1.y) / 6.0))
+
+                path.addCurve(
+                    to: p2,
+                    control1: CGPoint(x: c1x, y: c1y),
+                    control2: CGPoint(x: c2x, y: c2y)
+                )
+            }
+        }
+
+        if isArea, let last = pts.last {
+            path.addLine(to: CGPoint(x: last.x, y: botY))
+            path.closeSubpath()
+        }
+        return path
+    }
+}
+
+struct BandwidthChartView: View {
+    let downSeries: [Double]
+    let upSeries: [Double]
+    let ceilingBps: Double
+    let ceilingLabel: String
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                let h = geo.size.height
+                let topPad: CGFloat = 14
+                let botY = h - 2
+                let drawH = max(10, botY - topPad)
+                let midY = topPad + drawH * 0.5
+                let latestDown = downSeries.last ?? 0
+                let latestUp = upSeries.last ?? 0
+
+                ZStack {
+                    // Top ceiling dashed reference line
+                    Path { p in
+                        p.move(to: CGPoint(x: 0, y: topPad))
+                        p.addLine(to: CGPoint(x: w, y: topPad))
+                    }
+                    .stroke(Color.white.opacity(0.20), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
+
+                    // 50% mid-grid hairline
+                    Path { p in
+                        p.move(to: CGPoint(x: 0, y: midY))
+                        p.addLine(to: CGPoint(x: w, y: midY))
+                    }
+                    .stroke(Color.white.opacity(0.08), style: StrokeStyle(lineWidth: 0.7, dash: [2, 4]))
+
+                    // Bottom baseline
+                    Path { p in
+                        p.move(to: CGPoint(x: 0, y: botY))
+                        p.addLine(to: CGPoint(x: w, y: botY))
+                    }
+                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
+
+                    // Download gradient fill & smooth curve
+                    SmoothChartSeriesShape(series: downSeries, ceilingBps: ceilingBps, topPad: topPad, isArea: true)
+                        .fill(
+                            LinearGradient(
+                                colors: [downloadColor.opacity(0.32), downloadColor.opacity(0.01)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    SmoothChartSeriesShape(series: downSeries, ceilingBps: ceilingBps, topPad: topPad, isArea: false)
+                        .stroke(downloadColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+
+                    // Upload subtle fill & smooth curve
+                    SmoothChartSeriesShape(series: upSeries, ceilingBps: ceilingBps, topPad: topPad, isArea: true)
+                        .fill(
+                            LinearGradient(
+                                colors: [uploadColor.opacity(0.14), uploadColor.opacity(0.0)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    SmoothChartSeriesShape(series: upSeries, ceilingBps: ceilingBps, topPad: topPad, isArea: false)
+                        .stroke(uploadColor, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+
+                    // Live endpoint dots at right edge
+                    if latestUp > 64 {
+                        let uy = endpointY(value: latestUp, botY: botY, topPad: topPad, drawH: drawH)
+                        Circle()
+                            .fill(uploadColor)
+                            .frame(width: 4.5, height: 4.5)
+                            .shadow(color: uploadColor.opacity(0.8), radius: 3)
+                            .position(x: max(2, w - 1), y: uy)
+                    }
+                    if latestDown > 64 {
+                        let dy = endpointY(value: latestDown, botY: botY, topPad: topPad, drawH: drawH)
+                        Circle()
+                            .fill(downloadColor)
+                            .frame(width: 5, height: 5)
+                            .shadow(color: downloadColor.opacity(0.85), radius: 3.5)
+                            .position(x: max(2, w - 1), y: dy)
+                    }
+                }
+            }
+
+            // Top-left scale pill
+            Text(ceilingLabel)
+                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText(value: ceilingBps))
+                .foregroundColor(.white.opacity(0.88))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color(white: 0.20).opacity(0.92))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .stroke(Color.white.opacity(0.11), lineWidth: 0.5)
+                )
+                .offset(y: 3)
+        }
+        .frame(height: 54)
+        .animation(.easeOut(duration: 0.28), value: ceilingBps)
+        .animation(.easeOut(duration: 0.22), value: downSeries)
+        .animation(.easeOut(duration: 0.22), value: upSeries)
+    }
+
+    private func endpointY(value: Double, botY: CGFloat, topPad: CGFloat, drawH: CGFloat) -> CGFloat {
+        let norm = min(1.0, max(0.0, value / max(1.0, ceilingBps)))
+        let rawY = botY - CGFloat(norm) * drawH
+        return max(topPad, min(botY, rawY))
+    }
+}
+
+// MARK: - Root Popover Container
+
+struct SplitNetPopoverView: View {
+    @ObservedObject var store: SplitNetStore
+    @Namespace private var scopeNS
+
+    var body: some View {
+        ZStack {
+            VisualEffectBackdrop(material: .hudWindow, blendingMode: .behindWindow)
+
+            VStack(spacing: 8) {
+                topBar
+
+                Group {
+                    switch store.activeTab {
+                    case .overview:
+                        overviewContent
+                            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    case .howItWorks:
+                        howItWorksContent
+                            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    case .settings:
+                        settingsContent
+                            .transition(.opacity.combined(with: .scale(scale: 0.985)))
+                    }
+                }
+                .animation(.spring(response: 0.28, dampingFraction: 0.86), value: store.activeTab)
+            }
+            .padding(10)
+        }
+        .frame(width: 326)
+        .preferredColorScheme(.dark)
+    }
+
+    // MARK: - Top Header Bar
+
+    private var topBar: some View {
+        HStack(spacing: 6) {
+            Text(store.activeTab == .overview ? "SPLITNET" : (store.activeTab == .howItWorks ? "HOW IT WORKS" : "SETTINGS"))
+                .font(.system(size: 10, weight: .bold, design: .rounded))
+                .tracking(1.0)
+                .foregroundColor(.white.opacity(0.62))
+                .contentTransition(.opacity)
+                .animation(.easeInOut(duration: 0.18), value: store.activeTab)
+
+            statusBadge
+
+            Spacer()
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    store.activeTab = (store.activeTab == .howItWorks) ? .overview : .howItWorks
+                }
+            } label: {
+                Image(systemName: store.activeTab == .howItWorks ? "xmark.circle.fill" : "questionmark.circle")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(store.activeTab == .howItWorks ? .white : .white.opacity(0.64))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(SplitButtonStyle())
+            .help("How SplitNet works")
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    store.activeTab = (store.activeTab == .settings) ? .overview : .settings
+                }
+            } label: {
+                Image(systemName: store.activeTab == .settings ? "xmark.circle.fill" : "slider.horizontal.3")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(store.activeTab == .settings ? .white : .white.opacity(0.70))
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(SplitButtonStyle())
+            .help("Configure rules & menu bar")
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var statusBadge: some View {
+        let healthy = store.running && store.issues.isEmpty && !store.isBusyAction
+        let dotColor: Color = store.isBusyAction ? .yellow : (store.running ? (!store.issues.isEmpty ? .orange : uploadColor) : .red.opacity(0.85))
+        let text = store.isBusyAction ? "WORKING…" : (store.running ? "ON · SPLIT" : "OFF · WI-FI")
+        let fillTint: Color = store.isBusyAction ? .yellow : (store.running ? .green : .red)
+        return HStack(spacing: 3) {
+            LivePulseDot(color: dotColor, active: healthy, size: 5.5)
+            Text(text)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundColor(store.running ? .white.opacity(0.94) : .white.opacity(0.68))
+                .contentTransition(.opacity)
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, 7)
+        .padding(.vertical, 2)
+        .background(
+            Capsule().fill(fillTint.opacity(store.running ? 0.16 : 0.12))
+        )
+        .overlay(
+            Capsule().stroke(fillTint.opacity(store.running ? 0.34 : 0.25), lineWidth: 0.7)
+        )
+        .animation(.easeInOut(duration: 0.22), value: store.running)
+        .animation(.easeInOut(duration: 0.22), value: store.isBusyAction)
+        .animation(.easeInOut(duration: 0.22), value: store.issues.isEmpty)
+    }
+
+    // MARK: - Overview Tab
+
+    private var overviewContent: some View {
+        VStack(spacing: 8) {
+            // Area 1: Live Bandwidth & Smooth History Chart
+            VStack(spacing: 7) {
+                bandwidthHeader
+                chartSection
+                scopeSelectorRow
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(cardFill))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(cardBorder, lineWidth: 1))
+
+            // Area 2: Interfaces, Ping, Jitter, Packet Loss & DNS
+            VStack(spacing: 6) {
+                interfacesHeaderRow
+                interfaceMetricCard(
+                    title: "Wi-Fi",
+                    dev: store.wifiDev,
+                    accent: downloadColor,
+                    active: store.wifiActive && store.wifiIP != "-",
+                    ipText: store.wifiActive ? "\(store.wifiIP) → \(store.wifiPublicIP)" : "Disconnected",
+                    rxBps: store.wifiRxBps,
+                    txBps: store.wifiTxBps,
+                    pingMs: store.wifiPingMs,
+                    jitterMs: store.wifiJitterMs,
+                    lossPct: store.wifiLossPct
+                )
+                interfaceMetricCard(
+                    title: "Cell",
+                    dev: store.cellDev,
+                    accent: cellCyan,
+                    active: store.cellActive && store.cellIP != "-",
+                    ipText: store.cellActive ? "\(store.cellIP) → \(store.cellPublicIP)" : "Hotspot Inactive",
+                    rxBps: store.cellRxBps,
+                    txBps: store.cellTxBps,
+                    pingMs: store.cellPingMs,
+                    jitterMs: store.cellJitterMs,
+                    lossPct: store.cellLossPct
+                )
+                dnsRouteRow
+                routesRow
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(cardFill))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(cardBorder, lineWidth: 1))
+
+            // Area 3: Active Apps, Session Totals & Routing Probes
+            VStack(spacing: 7) {
+                appsSection
+                Divider().overlay(hairLine)
+                sessionRow
+                if !store.issues.isEmpty {
+                    Divider().overlay(hairLine)
+                    issuesBanner
+                        .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .top)), removal: .opacity))
+                }
+                if let msg = store.statusMessage, !msg.isEmpty {
+                    statusNoticeBanner(msg)
+                        .transition(.asymmetric(insertion: .opacity.combined(with: .move(edge: .top)), removal: .opacity))
+                }
+                Divider().overlay(hairLine)
+                testAndLatencyRow
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(cardFill))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(cardBorder, lineWidth: 1))
+            .animation(.spring(response: 0.30, dampingFraction: 0.85), value: store.issues)
+            .animation(.spring(response: 0.30, dampingFraction: 0.85), value: store.statusMessage)
+
+            bottomButtons
+        }
+    }
+
+    private var bandwidthHeader: some View {
+        HStack(alignment: .center, spacing: 0) {
+            rateColumn(icon: "arrow.down", color: downloadColor, title: "Down", peak: store.peakRxBps, value: store.displayDownloadBps)
+                .frame(width: 106, alignment: .leading)
+
+            Rectangle()
+                .fill(hairLine)
+                .frame(width: 1, height: 24)
+                .padding(.horizontal, 8)
+
+            rateColumn(icon: "arrow.up", color: uploadColor, title: "Up", peak: store.peakTxBps, value: store.displayUploadBps)
+                .frame(width: 106, alignment: .leading)
+
+            Spacer(minLength: 4)
+
+            Button {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    store.speedUnit = (store.speedUnit == .bytes) ? .bits : .bytes
+                }
+            } label: {
+                Text(store.speedUnit.label)
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .frame(width: 38, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(pillFill))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.white.opacity(0.11), lineWidth: 0.7))
+            }
+            .buttonStyle(SplitButtonStyle())
+            .help("Toggle Bytes/s vs bits/s")
+        }
+    }
+
+    private func rateColumn(icon: String, color: Color, title: String, peak: Double, value: Double) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(color)
+                .frame(width: 11)
+            VStack(alignment: .leading, spacing: 0.5) {
+                Text(store.formatRate(value))
+                    .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText(value: value))
+                    .animation(.easeOut(duration: 0.22), value: value)
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Text(peak > 1024 ? "\(title) · Peak \(store.formatRate(peak, compact: true))" : title)
+                    .font(.system(size: 9, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.48))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var chartSection: some View {
+        let dSeries = store.chartDownloadSeries
+        let uSeries = store.chartUploadSeries
+        let peak = max(dSeries.max() ?? 0, uSeries.max() ?? 0)
+        let ceilVal = store.chartScaleCeilingBps(for: peak)
+        return BandwidthChartView(
+            downSeries: dSeries,
+            upSeries: uSeries,
+            ceilingBps: ceilVal,
+            ceilingLabel: store.formatChartScale(ceilVal)
+        )
+    }
+
+    private var scopeSelectorRow: some View {
+        HStack(spacing: 3) {
+            scopePill(scope: .combined, title: "All", subValue: nil, subText: nil, accent: .white)
+            scopePill(
+                scope: .wifi,
+                title: "Wi-Fi",
+                subValue: store.wifiActive ? store.wifiRxBps : nil,
+                subText: store.wifiActive ? "↓\(store.formatRate(store.wifiRxBps, compact: true))" : "Off",
+                accent: downloadColor
+            )
+            scopePill(
+                scope: .cellular,
+                title: "Cell",
+                subValue: store.cellActive ? store.cellRxBps : nil,
+                subText: store.cellActive ? "↓\(store.formatRate(store.cellRxBps, compact: true))" : "Off",
+                accent: cellCyan
+            )
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.white.opacity(0.07), lineWidth: 0.7)
+        )
+    }
+
+    private func scopePill(scope: ChartScope, title: String, subValue: Double?, subText: String?, accent: Color) -> some View {
+        let selected = (store.chartScope == scope)
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                store.chartScope = scope
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 10, weight: selected ? .semibold : .medium, design: .rounded))
+                    .foregroundColor(selected ? .white : .white.opacity(0.62))
+                if let s = subText {
+                    Text(s)
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: subValue ?? 0))
+                        .animation(.easeOut(duration: 0.20), value: subValue ?? 0)
+                        .foregroundColor(selected ? accent : .white.opacity(0.46))
+                        .frame(minWidth: 34, alignment: .trailing)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(accent.opacity(0.18))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(accent.opacity(0.45), lineWidth: 0.75)
+                        )
+                        .matchedGeometryEffect(id: "scopeThumb", in: scopeNS)
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+    }
+
+    private var appsSection: some View {
+        let visibleCount = min(store.apps.count, 3)
+        let scrollHeight = CGFloat(visibleCount) * 19 + CGFloat(max(0, visibleCount - 1)) * 3
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Apps")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.54))
+                Spacer()
+                if store.running {
+                    Text("\(store.apps.count) active")
+                        .font(.system(size: 10, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: Double(store.apps.count)))
+                        .animation(.easeOut(duration: 0.20), value: store.apps.count)
+                        .foregroundColor(.white.opacity(0.48))
+                } else {
+                    Text("Paused · Steam & Wine queued")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.58))
+                }
+            }
+
+            if store.running {
+                if store.apps.isEmpty {
+                    Text("Waiting for app traffic…")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.55))
+                        .frame(height: 19, alignment: .leading)
+                } else {
+                    ScrollView(.vertical, showsIndicators: store.apps.count > 3) {
+                        VStack(spacing: 3) {
+                            ForEach(store.apps.prefix(12)) { app in
+                                appRow(app)
+                                    .frame(height: 19)
+                            }
+                        }
+                        .animation(.easeInOut(duration: 0.22), value: store.apps.map(\.id))
+                    }
+                    .frame(height: scrollHeight)
+                }
+            }
+        }
+    }
+
+    private func appRow(_ app: AppTrafficItem) -> some View {
+        let isProton = app.outbound == "proton-out"
+        let isCell = app.outbound == "cellular-out"
+        let tag = isProton ? "VPN" : (isCell ? "CELL" : "WI-FI")
+        let tagColor = isProton ? Color(red: 0.62, green: 0.48, blue: 1.0) : (isCell ? cellCyan : downloadColor)
+        let liveRate = app.rxBps + app.txBps
+        return HStack(spacing: 6) {
+            Text(tag)
+                .font(.system(size: 8, weight: .bold, design: .rounded))
+                .foregroundColor(tagColor)
+                .frame(width: 34, height: 14)
+                .background(RoundedRectangle(cornerRadius: 3.5, style: .continuous).fill(tagColor.opacity(0.16)))
+
+            Text(app.process)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            if app.count > 1 {
+                Text("×\(app.count)")
+                    .font(.system(size: 9, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.38))
+                    .fixedSize()
+            }
+
+            Spacer(minLength: 4)
+
+            if liveRate > 128 {
+                Text("↓\(store.formatRate(app.rxBps))")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText(value: app.rxBps))
+                    .animation(.easeOut(duration: 0.20), value: app.rxBps)
+                    .foregroundColor(isCell ? cellCyan : .white.opacity(0.88))
+                    .frame(width: 68, alignment: .trailing)
+            } else {
+                Text("↓\(SplitNetStore.fmtBytes(app.download))")
+                    .font(.system(size: 10, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText(value: Double(app.download)))
+                    .animation(.easeOut(duration: 0.20), value: app.download)
+                    .foregroundColor(.white.opacity(0.56))
+                    .frame(width: 68, alignment: .trailing)
+            }
+        }
+    }
+
+    private var sessionRow: some View {
+        HStack(alignment: .center) {
+            HStack(spacing: 6) {
+                Text("Session")
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.52))
+                if store.running {
+                    Text("· Routed ↓\(SplitNetStore.fmtBytes(store.routedSessionDown))")
+                        .font(.system(size: 9.5, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(cellCyan.opacity(0.75))
+                }
+            }
+            Spacer()
+            HStack(spacing: 8) {
+                HStack(spacing: 2) {
+                    Text("↓").foregroundColor(downloadColor.opacity(0.9))
+                    Text(SplitNetStore.fmtBytes(store.totalSessionDown))
+                        .contentTransition(.numericText(value: Double(store.totalSessionDown)))
+                }
+                .monospacedDigit()
+                HStack(spacing: 2) {
+                    Text("↑").foregroundColor(uploadColor.opacity(0.9))
+                    Text(SplitNetStore.fmtBytes(store.totalSessionUp))
+                        .contentTransition(.numericText(value: Double(store.totalSessionUp)))
+                }
+                .monospacedDigit()
+            }
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundColor(.white.opacity(0.90))
+            .animation(.easeOut(duration: 0.22), value: store.totalSessionDown)
+            .animation(.easeOut(duration: 0.22), value: store.totalSessionUp)
+        }
+    }
+
+    private var interfacesHeaderRow: some View {
+        HStack {
+            Text("Interfaces & Ping")
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(0.56))
+            Spacer()
+            Text("1.1.1.1 ICMP")
+                .font(.system(size: 9, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.38))
+        }
+    }
+
+    private func interfaceMetricCard(
+        title: String,
+        dev: String,
+        accent: Color,
+        active: Bool,
+        ipText: String,
+        rxBps: Double,
+        txBps: Double,
+        pingMs: Double?,
+        jitterMs: Double?,
+        lossPct: Double?
+    ) -> some View {
+        let lossVal = lossPct ?? 0
+        let pingColor: Color = {
+            guard active, let p = pingMs else { return .white.opacity(0.45) }
+            if lossVal > 5 || p >= 140 { return .red.opacity(0.9) }
+            if p >= 70 { return .orange }
+            return uploadColor
+        }()
+
+        return VStack(spacing: 4) {
+            HStack(alignment: .center, spacing: 5) {
+                Text("\(title) (\(dev))")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundColor(active ? accent : .white.opacity(0.48))
+                    .frame(width: 66, alignment: .leading)
+                Spacer(minLength: 4)
+                interfaceLine(ok: active, detail: ipText)
+            }
+
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 2) {
+                        Text("↓").foregroundColor(downloadColor.opacity(0.85))
+                        Text(active ? store.formatRate(rxBps, compact: true) : "—")
+                            .contentTransition(.numericText(value: rxBps))
+                    }
+                    .frame(width: 48, alignment: .leading)
+
+                    HStack(spacing: 2) {
+                        Text("↑").foregroundColor(uploadColor.opacity(0.85))
+                        Text(active ? store.formatRate(txBps, compact: true) : "—")
+                            .contentTransition(.numericText(value: txBps))
+                    }
+                    .frame(width: 48, alignment: .leading)
+                }
+                .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(.white.opacity(0.82))
+                .animation(.easeOut(duration: 0.20), value: rxBps)
+                .animation(.easeOut(duration: 0.20), value: txBps)
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Text(pingMs.map { String(format: "%.0fms", $0) } ?? "—")
+                        .foregroundColor(pingColor)
+                        .frame(width: 36, alignment: .trailing)
+                    Text(jitterMs.map { String(format: "±%.0f", $0) } ?? "±—")
+                        .foregroundColor(.white.opacity(0.54))
+                        .frame(width: 26, alignment: .trailing)
+                    Text(lossPct.map { String(format: "%.0f%%", $0) } ?? "—%")
+                        .foregroundColor(lossVal > 0 ? .orange : .white.opacity(0.48))
+                        .frame(width: 26, alignment: .trailing)
+                }
+                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.20), value: pingMs ?? -1)
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(0.035)))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.white.opacity(0.06), lineWidth: 0.6))
+    }
+
+    private var dnsRouteRow: some View {
+        let ok = (store.nextdnsOk ?? (store.nextdnsAppState == "Connected")) && (store.cellNextdnsOk ?? true)
+        let rtt = store.nextdnsLatencyMs.map { " (\($0)ms)" } ?? ""
+        let detail = (store.cellActive && !store.cellNextdnsSummary.isEmpty)
+            ? "\(store.nextdnsSummary)\(rtt) · Cell ✓"
+            : "\(store.nextdnsSummary)\(rtt)"
+        return HStack(alignment: .center) {
+            Text(store.nextdnsID.isEmpty ? "NextDNS" : "NextDNS (\(store.nextdnsID))")
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.54))
+                .frame(width: 88, alignment: .leading)
+            Spacer()
+            interfaceLine(ok: ok, detail: detail)
+        }
+        .padding(.horizontal, 2)
+        .padding(.top, 1)
+    }
+
+    private func routeName(_ r: String) -> (String, Color) {
+        switch r {
+        case "cellular": return ("Cell", cellCyan)
+        case "proton": return ("Proton", Color(red: 0.62, green: 0.48, blue: 1.0))
+        case "wifi": return ("Wi-Fi", .orange)
+        default: return ("–", .white.opacity(0.4))
+        }
+    }
+
+    private func routeChip(_ label: String, _ route: String) -> some View {
+        let (name, color) = routeName(route)
+        return HStack(spacing: 3) {
+            Text(label)
+                .foregroundColor(.white.opacity(0.54))
+            Image(systemName: "arrow.right")
+                .font(.system(size: 7, weight: .bold))
+                .foregroundColor(.white.opacity(0.35))
+            Text(name)
+                .foregroundColor(color)
+                .contentTransition(.opacity)
+        }
+        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+        .animation(.easeInOut(duration: 0.22), value: route)
+    }
+
+    /// Where Steam and Wi-Fi-blocked sites go right now, and whether Proton is connected.
+    private var routesRow: some View {
+        let protonColor = Color(red: 0.62, green: 0.48, blue: 1.0)
+        return HStack(spacing: 8) {
+            routeChip("Steam", store.running ? store.steamRoute : "")
+            routeChip("Blocked", store.running ? store.blockedRoute : "")
+                .help(store.learnedRecent.isEmpty
+                      ? "Games, gambling, streaming & torrent sites and apps"
+                      : "Learned: " + store.learnedRecent.joined(separator: ", "))
+            if store.learnedCount > 0 {
+                Text("+\(store.learnedCount)")
+                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.white.opacity(0.45))
+                    .help("Sites learned as blocked on Wi-Fi")
+            }
+            Spacer(minLength: 2)
+            HStack(spacing: 3) {
+                Circle()
+                    .fill(store.protonConnected ? protonColor : Color.white.opacity(0.22))
+                    .frame(width: 5.5, height: 5.5)
+                Text(store.protonConnected ? "Proton on" : "Proton off")
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(store.protonConnected ? protonColor : .white.opacity(0.45))
+                    .contentTransition(.opacity)
+            }
+            .help(store.protonConnected ? "Proton VPN connected on \(store.protonIface)" : "Proton VPN is not connected")
+            .animation(.easeInOut(duration: 0.22), value: store.protonConnected)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func statusNoticeBanner(_ msg: String) -> some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 9.5))
+                .foregroundColor(downloadColor)
+                .padding(.top, 1)
+            Text(msg)
+                .font(.system(size: 9.5))
+                .foregroundColor(.white.opacity(0.90))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    store.statusMessage = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(.white.opacity(0.5))
+            }
+            .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(downloadColor.opacity(0.14)))
+    }
+
+    private func interfaceLine(ok: Bool, detail: String) -> some View {
+        HStack(spacing: 5) {
+            Text(detail)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(ok ? .white.opacity(0.88) : .orange.opacity(0.92))
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+                .allowsTightening(true)
+                .contentTransition(.opacity)
+            Circle()
+                .fill(ok ? uploadColor : .orange)
+                .frame(width: 5, height: 5)
+                .animation(.easeInOut(duration: 0.22), value: ok)
+        }
+    }
+
+    private var issuesBanner: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(store.issues.prefix(2).enumerated()), id: \.offset) { _, issue in
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.orange)
+                        .padding(.top, 1)
+                    Text(issue)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.orange.opacity(0.95))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(6)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.orange.opacity(0.12)))
+    }
+
+    private var testAndLatencyRow: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Button {
+                store.runHealthCheckAsync()
+            } label: {
+                HStack(spacing: 4) {
+                    if store.isCheckingHealth {
+                        ProgressView().controlSize(.mini).scaleEffect(0.68)
+                    } else {
+                        Image(systemName: "gauge.with.dots.needle.67percent")
+                            .font(.system(size: 10.5))
+                    }
+                    Text(store.isCheckingHealth ? "Testing…" : "Test")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .contentTransition(.opacity)
+                }
+                .foregroundColor(.white.opacity(0.92))
+                .frame(width: 72, height: 24)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(pillFill))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.7))
+            }
+            .buttonStyle(SplitButtonStyle())
+            .disabled(store.isCheckingHealth)
+            .animation(.easeInOut(duration: 0.18), value: store.isCheckingHealth)
+
+            Spacer()
+
+            VStack(alignment: .trailing, spacing: 1.5) {
+                HStack(spacing: 4) {
+                    Text("Steam:")
+                        .font(.system(size: 10))
+                        .foregroundColor(.white.opacity(0.50))
+                    Text(store.steamCellDetail)
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .contentTransition(.opacity)
+                        .foregroundColor(store.steamCellOk == true ? uploadColor : (store.steamCellOk == false ? .red : .white.opacity(0.7)))
+                }
+
+                Text(latencySummaryText)
+                    .font(.system(size: 9.5, design: .rounded))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .animation(.easeOut(duration: 0.22), value: latencySummaryText)
+                    .foregroundColor(.white.opacity(0.50))
+            }
+        }
+    }
+
+    private var latencySummaryText: String {
+        let w = store.wifiLatencyMs.map { "W \($0)ms" } ?? "W —"
+        let c = store.cellLatencyMs.map { "C \($0)ms" } ?? "C —"
+        return "HTTP Probe: \(w) · \(c)"
+    }
+
+    private var bottomButtons: some View {
+        HStack(spacing: 6) {
+            Button {
+                if store.running { store.stopSplitNet() } else { store.startSplitNet() }
+            } label: {
+                HStack(spacing: 5) {
+                    if store.isBusyAction {
+                        ProgressView().controlSize(.mini).scaleEffect(0.72)
+                    } else {
+                        Image(systemName: store.running ? "stop.fill" : "play.fill")
+                            .font(.system(size: 10))
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    Text(store.isBusyAction ? "Working…" : (store.running ? "Stop Split" : "Start Split"))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .contentTransition(.opacity)
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(store.running ? Color.red.opacity(0.24) : downloadColor.opacity(0.34))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(store.running ? Color.red.opacity(0.45) : downloadColor.opacity(0.55), lineWidth: 0.9)
+                )
+            }
+            .buttonStyle(SplitButtonStyle())
+            .disabled(store.isBusyAction)
+            .animation(.easeInOut(duration: 0.20), value: store.running)
+            .animation(.easeInOut(duration: 0.18), value: store.isBusyAction)
+
+            if store.running {
+                Button {
+                    store.restartSplitNet()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.9))
+                        .frame(width: 32, height: 30)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardFill))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(cardBorder, lineWidth: 0.9))
+                }
+                .buttonStyle(SplitButtonStyle())
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .help("Restart & reload routing rules")
+            }
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { store.activeTab = .settings }
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 32, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardFill))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(cardBorder, lineWidth: 0.9))
+            }
+            .buttonStyle(SplitButtonStyle())
+            .help("Settings & Rules")
+
+            Button {
+                store.onQuitRequested?()
+            } label: {
+                Image(systemName: "power")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.9))
+                    .frame(width: 32, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(cardFill))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(cardBorder, lineWidth: 0.9))
+            }
+            .buttonStyle(SplitButtonStyle())
+            .help("Quit SplitNet Menu")
+        }
+        .animation(.spring(response: 0.26, dampingFraction: 0.84), value: store.running)
+    }
+
+    // MARK: - How It Works Tab
+
+    private var howItWorksContent: some View {
+        VStack(spacing: 8) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 8) {
+                    infoCard(
+                        icon: "antenna.radiowaves.left.and.right",
+                        color: downloadColor,
+                        title: "Dual-Network Split Routing (No VPN)",
+                        body: "SplitNet runs a lightweight local router (sing-box on utun19) on your Mac. Because it connects directly through your real Wi-Fi and iPhone hardware without a VPN tunnel server, your Wi-Fi network cannot detect or shut off a VPN."
+                    )
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Where Each App Goes (when Active)")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.88))
+
+                        pathDiagramRow(left: "Steam, Wine & Custom", right: "\(store.cellLabel) (\(store.cellDev))", accent: cellCyan)
+                        pathDiagramRow(left: "Browsers, Code & LAN", right: "Wi-Fi (\(store.wifiDev))", accent: downloadColor)
+                        pathDiagramRow(left: "All DNS Queries", right: "NextDNS (\(store.nextdnsID)) DoH", accent: uploadColor)
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(cardFill))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.9))
+
+                    infoCard(
+                        icon: "shield.checkered",
+                        color: uploadColor,
+                        title: "Paused vs Active & Rollback",
+                        body: "At login, SplitNet stays Paused on normal Wi-Fi + NextDNS.app. When started, it registers 172.19.0.1 at resolver #1 alongside NextDNS.app (preserving iCloud Private Relay), verifies Wi-Fi & NextDNS pass, and rolls back automatically on error."
+                    )
+
+                    infoCard(
+                        icon: "cable.connector",
+                        color: cellCyan,
+                        title: "USB Cable vs Wireless Tethering",
+                        body: "Your Mac has one Wi-Fi radio, so it cannot use Wi-Fi (\(store.wifiDev)) and Wi-Fi Hotspot simultaneously. Use iPhone USB (\(store.cellDev)) for full speeds or Bluetooth PAN for slower wireless fallback."
+                    )
+                }
+            }
+            .frame(maxHeight: 280)
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { store.activeTab = .overview }
+            } label: {
+                Text("Back")
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pillFill))
+            }
+            .buttonStyle(SplitButtonStyle())
+        }
+    }
+
+    private func infoCard(icon: String, color: Color, title: String, body: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(color)
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.95))
+            }
+            Text(body)
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.72))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(cardFill))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardBorder, lineWidth: 0.9))
+    }
+
+    private func pathDiagramRow(left: String, right: String, accent: Color) -> some View {
+        HStack(spacing: 6) {
+            Text(left)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+            Spacer()
+            Image(systemName: "arrow.right")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(accent)
+            Text(right)
+                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                .foregroundColor(accent)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(accent.opacity(0.14)))
+        }
+    }
+
+    // MARK: - Settings & Rules Tab
+
+    private var settingsContent: some View {
+        VStack(spacing: 10) {
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Display & Startup Card
+                    VStack(alignment: .leading, spacing: 9) {
+                        Text("Menu Bar & Startup")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.88))
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Menu bar readout")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.white.opacity(0.55))
+                            Picker("", selection: $store.menuBarStyle) {
+                                ForEach(MenuBarStyle.allCases, id: \.self) { st in
+                                    Text(st.title).tag(st)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        }
+
+                        HStack {
+                            Text("Speed units")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.85))
+                            Spacer()
+                            Picker("", selection: $store.speedUnit) {
+                                Text("B/s").tag(SpeedUnit.bytes)
+                                Text("bps").tag(SpeedUnit.bits)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 132)
+                            .labelsHidden()
+                        }
+
+                        Toggle(isOn: Binding(
+                            get: { store.launchAtLogin },
+                            set: { store.setLaunchAtLogin($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Open Menu Bar at Login")
+                                    .font(.system(size: 11.5))
+                                Text("Keeps SplitNet paused until you start it")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.white.opacity(0.48))
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        Divider().overlay(hairLine)
+
+                        HStack {
+                            let helperInstalled = FileManager.default.fileExists(atPath: store.helperCtlBin)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("No-Password Start/Stop")
+                                    .font(.system(size: 11))
+                                Text(store.helperReady
+                                     ? "Root helper installed"
+                                     : (helperInstalled ? "Helper update needed" : "Prompts for admin password"))
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(store.helperReady ? uploadColor : (helperInstalled ? Color.orange : .white.opacity(0.48)))
+                            }
+                            Spacer()
+                            Button(store.helperReady ? "Remove" : (helperInstalled ? "Update Once" : "Setup Once")) {
+                                if store.helperReady { store.removePasswordlessHelper() }
+                                else { store.installPasswordlessHelperOnly() }
+                            }
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(store.helperReady ? .white.opacity(0.8) : cellCyan)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(RoundedRectangle(cornerRadius: 6).fill((store.helperReady ? Color.white : cellCyan).opacity(0.14)))
+                            .contentShape(Rectangle())
+        .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(cardFill))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(cardBorder, lineWidth: 0.9))
+
+                    // Cellular Routing Rules Card
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text("Cellular Rules")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundColor(.white.opacity(0.88))
+                            Spacer()
+                            Button {
+                                store.chooseAndAddApp()
+                            } label: {
+                                Label("Add App", systemImage: "plus")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(cellCyan)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(cellCyan.opacity(0.16)))
+                            }
+                            .contentShape(Rectangle())
+        .buttonStyle(.plain)
+                        }
+
+                        Text("Built-in: Steam, Bridgeplay/Wine, and \(store.rules.defaultDomainsCount) Steam domains")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.55))
+
+                        if !store.rules.extraProcessNames.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Custom Apps")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.48))
+                                ForEach(store.rules.extraProcessNames, id: \.self) { proc in
+                                    HStack {
+                                        Text(proc)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.9))
+                                        Spacer()
+                                        Button {
+                                            store.removeCustomApp(proc)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundColor(.white.opacity(0.42))
+                                        }
+                                        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.05)))
+                                }
+                            }
+                        }
+
+                        if !store.rules.extraDomainSuffixes.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Custom Domains")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.48))
+                                ForEach(store.rules.extraDomainSuffixes, id: \.self) { dom in
+                                    HStack {
+                                        Text(dom)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.9))
+                                        Spacer()
+                                        Button {
+                                            store.removeCustomDomain(dom)
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .foregroundColor(.white.opacity(0.42))
+                                        }
+                                        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.05)))
+                                }
+                            }
+                        }
+
+                        // Inline add domain field
+                        HStack(spacing: 6) {
+                            TextField("Add domain (e.g. discord.com)", text: $store.domainInput)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.25)))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.12), lineWidth: 0.7))
+                                .onSubmit { submitDomain() }
+
+                            Button("Add") { submitDomain() }
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(RoundedRectangle(cornerRadius: 7).fill(pillFill))
+                                .contentShape(Rectangle())
+        .buttonStyle(.plain)
+                                .disabled(store.domainInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+
+                        if store.needsRestartNotice && store.running {
+                            Button {
+                                store.restartSplitNet()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "arrow.clockwise")
+                                    Text("Restart SplitNet to apply rule changes")
+                                }
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.14)))
+                            }
+                            .contentShape(Rectangle())
+        .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(cardFill))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardBorder, lineWidth: 0.9))
+
+                    // CLI & Logs Card
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Terminal Tools & Files")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.88))
+
+                        HStack(spacing: 6) {
+                            smallActionBtn("Watch (`splitnet`)", icon: "terminal") { store.openWatchInTerminal() }
+                            smallActionBtn("Full Check", icon: "stethoscope") { store.openStatusInTerminal() }
+                        }
+                        HStack(spacing: 6) {
+                            smallActionBtn("Open Log", icon: "doc.text") { store.openLogFile() }
+                            smallActionBtn("Edit JSON", icon: "curlybraces") { store.openCustomAppsJSON() }
+                        }
+                    }
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 12).fill(cardFill))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(cardBorder, lineWidth: 0.9))
+
+                    if let msg = store.statusMessage, !msg.isEmpty {
+                        Text(msg)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.white.opacity(0.75))
+                            .padding(.horizontal, 4)
+                    }
+                }
+            }
+            .frame(maxHeight: 280)
+
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { store.activeTab = .overview }
+            } label: {
+                Text("Back")
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(pillFill))
+            }
+            .buttonStyle(SplitButtonStyle())
+        }
+    }
+
+    private func submitDomain() {
+        let dom = store.domainInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !dom.isEmpty else { return }
+        store.addCustomDomain(dom)
+        store.domainInput = ""
+    }
+
+    private func smallActionBtn(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon).font(.system(size: 10.5))
+                Text(title).font(.system(size: 10.5, weight: .medium))
+            }
+            .foregroundColor(.white.opacity(0.88))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.white.opacity(0.08)))
+        }
+        .buttonStyle(SplitButtonStyle())
+    }
+}
+
+// MARK: - AppDelegate & Custom Menu Bar Renderer
+
+@MainActor
+final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private let store = SplitNetStore()
+    private var pollTimer: Timer?
+    private var pingTimer: Timer?
+    private var healthTimer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "local.splitnet.status"
+
+        if let button = statusItem.button {
+            button.toolTip = "SplitNet — Click for live speeds, split routing & checks (right-click for quick actions)"
+            button.target = self
+            button.action = #selector(statusBarClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.animates = true
+        pop.delegate = self
+        pop.appearance = NSAppearance(named: .darkAqua)
+        let hosting = NSHostingController(rootView: SplitNetPopoverView(store: store))
+        hosting.sizingOptions = [.preferredContentSize]
+        pop.contentViewController = hosting
+        popover = pop
+
+        store.onMenuBarNeedsRedraw = { [weak self] in
+            self?.redrawStatusItem()
+        }
+        store.onPopoverBehaviorLock = { [weak self] locked in
+            self?.popover.behavior = locked ? .applicationDefined : .transient
+        }
+        store.onQuitRequested = { [weak self] in
+            self?.quitApp()
+        }
+
+        redrawStatusItem()
+        store.refreshFastStats(forceIfaceRedetect: true)
+        store.refreshLivePingAsync()
+        store.runHealthCheckAsync()
+
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.store.refreshFastStats()
+            }
+        }
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.popover.isShown else { return }
+                self.store.refreshLivePingAsync()
+            }
+        }
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.store.runHealthCheckAsync()
+            }
+        }
+    }
+
+    @objc private func statusBarClicked(_ sender: NSStatusBarButton) {
+        if let ev = NSApp.currentEvent, ev.type == .rightMouseUp {
+            showQuickContextMenu(sender: sender, event: ev)
+            return
+        }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            store.activeTab = .overview
+            store.refreshFastStats(forceIfaceRedetect: true)
+            store.refreshLivePingAsync()
+            if let last = store.lastCheckTime {
+                if Date().timeIntervalSince(last) > 15 { store.runHealthCheckAsync() }
+            } else {
+                store.runHealthCheckAsync()
+            }
+            store.activateForeground()
+            popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+        }
+    }
+
+    private func showQuickContextMenu(sender: NSStatusBarButton, event: NSEvent) {
+        let menu = NSMenu()
+        let toggle = NSMenuItem(
+            title: store.running ? "Stop SplitNet (Restore Wi-Fi)" : "Start SplitNet (Wi-Fi + Cellular)",
+            action: #selector(menuToggleSplit),
+            keyEquivalent: ""
+        )
+        menu.addItem(toggle)
+        menu.addItem(NSMenuItem(title: "Test Connections Now", action: #selector(menuTestNow), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Open Live Terminal Monitor", action: #selector(menuWatch), keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Quit SplitNet Menu", action: #selector(quitApp), keyEquivalent: "q"))
+        NSMenu.popUpContextMenu(menu, with: event, for: sender)
+    }
+
+    @objc private func menuToggleSplit() {
+        if store.running { store.stopSplitNet() } else { store.startSplitNet() }
+    }
+
+    @objc private func menuTestNow() { store.runHealthCheckAsync() }
+    @objc private func menuWatch() { store.openWatchInTerminal() }
+
+    @objc private func quitApp() {
+        if popover.isShown { popover.performClose(nil) }
+        if store.running {
+            store.activateForeground()
+            let alert = NSAlert()
+            alert.messageText = "SplitNet is currently active"
+            alert.informativeText = "Stop SplitNet (restoring normal Wi-Fi) before quitting the menu bar app?"
+            alert.addButton(withTitle: "Stop SplitNet & Quit")
+            alert.addButton(withTitle: "Quit Menu Only")
+            alert.addButton(withTitle: "Cancel")
+            let resp = alert.runModal()
+            if resp == .alertThirdButtonReturn { return }
+            if resp == .alertFirstButtonReturn {
+                if SplitNetStore.isHelperReady() {
+                    _ = SplitNetStore.runCmdExit("/usr/bin/sudo", ["-n", store.helperCtlBin, "stop"], timeout: 15)
+                } else {
+                    let source = "do shell script \"\(store.splitnetBin) stop\" with administrator privileges"
+                    var err: NSDictionary?
+                    NSAppleScript(source: source)?.executeAndReturnError(&err)
+                }
+            }
+        }
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Menu Bar Item Rendering
+
+    /// Sizes for the menu bar image, in points. The status bar button adds its own outer padding, so the
+    /// image only carries a hair of inset; everything inside is measured from the real text, not fixed slots.
+    private enum MB {
+        static let height: CGFloat = 22
+        static let glyph: CGFloat = 16
+        static let inset: CGFloat = 1
+        static let glyphToText: CGFloat = 4
+        static let prefixToValue: CGFloat = 2.5
+        static let topLineY: CGFloat = 11.0
+        static let bottomLineY: CGFloat = 0.5
+    }
+
+    private func redrawStatusItem() {
+        guard let button = statusItem.button else { return }
+        let style = store.menuBarStyle
+        let appearance = button.effectiveAppearance
+
+        // Snapshot all UI state on MainActor before the drawing handler runs
+        let isBusy = store.isBusyAction
+        let isRunning = store.running
+        let hasIssues = !store.issues.isEmpty
+
+        let topPrefix: String
+        let topVal: String
+        let botPrefix: String
+        let botVal: String
+        let botIsTeal: Bool
+        if style == .stackedSplit {
+            topPrefix = "W"
+            topVal = store.wifiActive ? store.formatRate(store.wifiRxBps, compact: true) : "Off"
+            botPrefix = "C"
+            botVal = store.cellActive ? store.formatRate(store.cellRxBps, compact: true) : "Off"
+            botIsTeal = isRunning
+        } else {
+            let dl = store.wifiRxBps + store.cellRxBps
+            let ul = store.wifiTxBps + store.cellTxBps
+            topPrefix = "↓"
+            topVal = store.formatRate(dl, compact: true)
+            botPrefix = "↑"
+            botVal = store.formatRate(ul, compact: true)
+            botIsTeal = false
+        }
+
+        let prefixFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .semibold)
+
+        // Reserve the widest value the compact formatter can produce so the item doesn't jitter as speeds change.
+        let valueColumn = ceil(["888K", "8.8M", "888M", "Off"].map {
+            NSString(string: $0).size(withAttributes: [.font: valueFont]).width
+        }.max() ?? 26)
+        let prefixColumn = ceil(max(
+            NSString(string: topPrefix).size(withAttributes: [.font: prefixFont]).width,
+            NSString(string: botPrefix).size(withAttributes: [.font: prefixFont]).width
+        ))
+
+        let width: CGFloat
+        if style == .iconOnly {
+            width = MB.glyph + MB.inset * 2
+        } else {
+            width = MB.inset + MB.glyph + MB.glyphToText + prefixColumn + MB.prefixToValue + valueColumn + MB.inset
+        }
+        let height = MB.height
+
+        let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+            appearance.performAsCurrentDrawingAppearance {
+                let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let primaryColor = isDark ? NSColor.white : NSColor.black
+                let secondaryColor = isDark ? NSColor.white.withAlphaComponent(0.68) : NSColor.black.withAlphaComponent(0.62)
+                let prefixColor = isDark ? NSColor.white.withAlphaComponent(0.55) : NSColor.black.withAlphaComponent(0.52)
+
+                let iconColor: NSColor
+                if isBusy {
+                    iconColor = isDark
+                        ? NSColor(srgbRed: 1.0, green: 0.78, blue: 0.25, alpha: 1.0)
+                        : NSColor.systemOrange
+                } else if isRunning {
+                    if hasIssues {
+                        iconColor = isDark
+                            ? NSColor(srgbRed: 1.0, green: 0.65, blue: 0.22, alpha: 1.0)
+                            : NSColor.systemOrange
+                    } else {
+                        iconColor = isDark
+                            ? NSColor(srgbRed: 0.24, green: 0.90, blue: 0.48, alpha: 1.0)
+                            : NSColor(srgbRed: 0.08, green: 0.65, blue: 0.30, alpha: 1.0)
+                    }
+                } else {
+                    iconColor = isDark
+                        ? NSColor(srgbRed: 1.0, green: 0.36, blue: 0.36, alpha: 1.0)
+                        : NSColor.systemRed
+                }
+
+                let glyphRect = NSRect(x: MB.inset, y: (height - MB.glyph) / 2, width: MB.glyph, height: MB.glyph)
+                SplitGlyph.draw(
+                    in: glyphRect,
+                    color: iconColor,
+                    cellularColor: iconColor,
+                    cellularOff: !(isRunning || isBusy),
+                    lineWidth: 1.7
+                )
+
+                guard style != .iconOnly else { return }
+
+                let prefixX = MB.inset + MB.glyph + MB.glyphToText
+                let valueX = prefixX + prefixColumn + MB.prefixToValue
+
+                func drawLine(prefix: String, value: String, y: CGFloat, prefixColor pc: NSColor, valueColor vc: NSColor, weight: NSFont.Weight) {
+                    NSString(string: prefix).draw(
+                        at: NSPoint(x: prefixX, y: y + 0.5),
+                        withAttributes: [.font: prefixFont, .foregroundColor: pc]
+                    )
+                    let vAttrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: weight),
+                        .foregroundColor: vc,
+                    ]
+                    NSString(string: value).draw(at: NSPoint(x: valueX, y: y), withAttributes: vAttrs)
+                }
+
+                drawLine(prefix: topPrefix, value: topVal, y: MB.topLineY,
+                         prefixColor: prefixColor, valueColor: primaryColor, weight: .semibold)
+                drawLine(prefix: botPrefix, value: botVal, y: MB.bottomLineY,
+                         prefixColor: botIsTeal ? NSColor.systemTeal.withAlphaComponent(0.85) : prefixColor,
+                         valueColor: botIsTeal ? NSColor.systemTeal : secondaryColor, weight: .medium)
+            }
+            return true
+        }
+        img.isTemplate = false
+        img.accessibilityDescription = "SplitNet"
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
+        button.image = img
+        button.title = ""
+    }
+}
+
+/// The SplitNet mark: one line that forks into two. Upper branch = Wi-Fi, lower branch = cellular.
+/// Shared by the menu bar item; the app icon is drawn from the same geometry.
+enum SplitGlyph {
+    static func draw(in r: NSRect, color: NSColor, cellularColor: NSColor, cellularOff: Bool, lineWidth: CGFloat) {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: r.minX + x * r.width, y: r.minY + y * r.height) }
+        let dotR = r.height * 0.115
+        let start = pt(0.10, 0.5)
+        let fork = pt(0.40, 0.5)
+        let top = pt(0.885, 0.80)
+        let bottom = pt(0.885, 0.20)
+
+        func branch(to end: NSPoint) -> NSBezierPath {
+            let p = NSBezierPath()
+            p.move(to: fork)
+            p.curve(to: end,
+                     controlPoint1: NSPoint(x: fork.x + r.width * 0.22, y: fork.y),
+                     controlPoint2: NSPoint(x: end.x - r.width * 0.26, y: end.y))
+            p.lineWidth = lineWidth
+            p.lineCapStyle = .round
+            return p
+        }
+        func dot(_ c: NSPoint) -> NSBezierPath {
+            NSBezierPath(ovalIn: NSRect(x: c.x - dotR, y: c.y - dotR, width: dotR * 2, height: dotR * 2))
+        }
+
+        color.set()
+        let stem = NSBezierPath()
+        stem.move(to: start)
+        stem.line(to: fork)
+        stem.lineWidth = lineWidth
+        stem.lineCapStyle = .round
+        stem.stroke()
+        dot(start).fill()
+        branch(to: top).stroke()
+        dot(top).fill()
+
+        let cell = branch(to: bottom)
+        if cellularOff {
+            color.withAlphaComponent(0.45).set()
+            cell.setLineDash([lineWidth * 0.9, lineWidth * 1.3], count: 2, phase: 0)
+            cell.lineCapStyle = .butt
+            cell.stroke()
+            dot(bottom).fill()
+        } else {
+            cellularColor.set()
+            cell.stroke()
+            dot(bottom).fill()
+        }
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate = SplitNetAppDelegate()
+    app.delegate = delegate
+    app.run()
+}

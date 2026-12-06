@@ -1,0 +1,24 @@
+# macOS & build artifacts
+.DS_Store
+build/
+*.app/
+splitnet-dns
+__pycache__/
+*.py[cod]
+
+# Runtime secrets, logs, PIDs & machine-local state
+api-secret
+config/config.local.json
+*.log
+*.pid
+restore_nextdns
+mode
+learned-db.json
+probe-cache.json
+rules/
+cache.db
+config.json
+.config.json.tmp
+*.bak*
+custom-apps.json
+!config/custom-apps.example.json

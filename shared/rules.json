@@ -1,0 +1,158 @@
+{
+  "generated_by": "splitnet 2026-12-06-sophos-proton-v9",
+  "steam": {
+    "domains": [
+      "steampowered.com",
+      "steamcommunity.com",
+      "steamcontent.com",
+      "steamstatic.com",
+      "steamserver.net",
+      "steamusercontent.com",
+      "steamgames.com",
+      "valvesoftware.com",
+      "steambeta.net",
+      "steam.tv",
+      "steam-api.com",
+      "steamcommunity-a.akamaihd.net",
+      "steamuserimages-a.akamaihd.net",
+      "steamvideo-a.akamaihd.net",
+      "steambroadcast.akamaized.net",
+      "steambroadcastchat.akamaized.net"
+    ]
+  },
+  "categories": {
+    "games": {
+      "label": "Games",
+      "domains": [
+        "itch.io",
+        "itch.zone",
+        "epicgames.com",
+        "epicgames.dev",
+        "unrealengine.com",
+        "fortnite.com",
+        "gog.com",
+        "gog-statics.com",
+        "gogalaxy.com",
+        "ea.com",
+        "origin.com",
+        "battle.net",
+        "blizzard.com",
+        "ubisoft.com",
+        "ubi.com",
+        "ubisoftconnect.com",
+        "riotgames.com",
+        "leagueoflegends.com",
+        "playvalorant.com",
+        "roblox.com",
+        "rbxcdn.com",
+        "robloxlabs.com",
+        "minecraft.net",
+        "mojang.com",
+        "minecraftservices.com",
+        "modrinth.com",
+        "curseforge.com",
+        "forgecdn.net",
+        "nexusmods.com",
+        "humblebundle.com",
+        "playcover.io",
+        "bridgeplay.app",
+        "crazygames.com",
+        "poki.com",
+        "miniclip.com",
+        "chess.com",
+        "lichess.org"
+      ],
+      "rule_sets": [
+        {
+          "tag": "geo-games",
+          "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-games.srs"
+        },
+        {
+          "tag": "geo-game-downloads",
+          "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-game-platforms-download.srs"
+        }
+      ]
+    },
+    "gambling": {
+      "label": "Gambling",
+      "domains": [
+        "bet365.com",
+        "betway.com",
+        "stake.com",
+        "stake.us",
+        "1xbet.com",
+        "parimatch.com",
+        "parimatch.in",
+        "dafabet.com",
+        "10cric.com",
+        "betfair.com",
+        "pokerstars.com",
+        "draftkings.com",
+        "fanduel.com",
+        "williamhill.com",
+        "paddypower.com",
+        "unibet.com",
+        "888.com",
+        "888casino.com",
+        "dream11.com",
+        "my11circle.com",
+        "rummycircle.com",
+        "pokerbaazi.com",
+        "adda52.com",
+        "mpl.live",
+        "winzo.com"
+      ],
+      "rule_sets": []
+    },
+    "streaming": {
+      "label": "Streaming",
+      "domains": [
+        "twitch.tv",
+        "ttvnw.net",
+        "jtvnw.net",
+        "twitchcdn.net",
+        "twitchsvc.net",
+        "live-video.net",
+        "ext-twitch.tv",
+        "kick.com",
+        "strem.io",
+        "stremio.com",
+        "strem.fun",
+        "sonyliv.com",
+        "primevideo.com",
+        "aiv-cdn.net",
+        "aiv-delivery.net",
+        "pv-cdn.net",
+        "netflix.com",
+        "nflxvideo.net",
+        "nflximg.net",
+        "nflxext.com",
+        "nflxso.net",
+        "crunchyroll.com",
+        "vrv.co"
+      ],
+      "rule_sets": [
+        {
+          "tag": "geo-twitch",
+          "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-twitch.srs"
+        }
+      ]
+    },
+    "torrents": {
+      "label": "Torrents",
+      "domains": [
+        "opentrackr.org",
+        "openbittorrent.com",
+        "torrent.eu.org",
+        "stealth.si",
+        "explodie.org"
+      ],
+      "rule_sets": [
+        {
+          "tag": "geo-trackers",
+          "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-public-tracker.srs"
+        }
+      ]
+    }
+  }
+}

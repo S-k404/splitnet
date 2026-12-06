@@ -1,0 +1,44 @@
+SHELL := /bin/zsh
+BUILD_DIR := build
+SWIFTC := $(shell [ -d /Applications/Xcode.app/Contents/Developer ] && echo "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun swiftc" || echo "swiftc")
+PY := $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo /opt/homebrew/bin/python3)
+
+.PHONY: all build check test install clean rules
+
+all: check test build
+
+build: $(BUILD_DIR)/splitnet-dns $(BUILD_DIR)/SplitNet.app
+
+$(BUILD_DIR)/splitnet-dns: dns-keeper/SplitNetDNS.swift
+	@mkdir -p $(BUILD_DIR)
+	$(SWIFTC) -O -framework Foundation -framework SystemConfiguration $< -o $@
+	codesign --force --sign - $@
+
+$(BUILD_DIR)/SplitNet.app: menubar/SplitNetApp.swift menubar/Info.plist menubar/AppIcon.icns
+	@mkdir -p $@/Contents/MacOS $@/Contents/Resources
+	cp menubar/Info.plist $@/Contents/Info.plist
+	cp menubar/AppIcon.icns $@/Contents/Resources/AppIcon.icns
+	$(SWIFTC) -O -framework Cocoa -framework SwiftUI -framework UniformTypeIdentifiers menubar/SplitNetApp.swift -o $@/Contents/MacOS/SplitNet
+	codesign --force --deep --sign - --identifier local.splitnet.menubar $@
+
+# Static checks. The CLI must also parse under macOS's own /usr/bin/python3 (the root helper may run on it).
+check:
+	$(PY) -c 'import ast; ast.parse(open("cli/splitnet").read())'
+	/usr/bin/python3 -c 'import ast; ast.parse(open("cli/splitnet").read())'
+	plutil -lint menubar/Info.plist
+	$(PY) -c 'import json; json.load(open("config/custom-apps.example.json")); json.load(open("shared/rules.json"))'
+	$(PY) cli/splitnet export-rules | diff -q - shared/rules.json >/dev/null || (echo "shared/rules.json is stale: run 'make rules'" && exit 1)
+	$(PY) cli/splitnet export-windows | diff -q - windows/config.template.json >/dev/null || (echo "windows/config.template.json is stale: run 'make rules'" && exit 1)
+
+test:
+	$(PY) -m unittest discover -s tests -v
+
+rules:
+	$(PY) cli/splitnet export-rules > shared/rules.json
+	$(PY) cli/splitnet export-windows > windows/config.template.json
+
+install:
+	./install.sh
+
+clean:
+	rm -rf $(BUILD_DIR)

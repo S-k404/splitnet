@@ -1,0 +1,2634 @@
+#!/usr/bin/env python3
+"""SplitNet: manage local Wi-Fi + iPhone cellular split routing via sing-box."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import plistlib
+import pwd
+import re
+import secrets
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
+
+DEFAULT_OWNER = ""
+SPLITNET_BUILD = "2026-12-06-sophos-proton-v9"
+HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
+HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
+HELPER_STATE_DIR = Path("/var/db/splitnet")
+SUDOERS_PATH = Path("/etc/sudoers.d/splitnet")
+
+_SCRIPT_PATH = Path(__file__).resolve()
+_SCRIPT_STAT = _SCRIPT_PATH.stat()
+if _SCRIPT_STAT.st_uid != 0:
+    _OWNER_PW = pwd.getpwuid(_SCRIPT_STAT.st_uid)
+else:
+    _su = os.environ.get("SUDO_USER")
+    _target_user = _su if (_su and _su != "root") else DEFAULT_OWNER
+    _OWNER_PW = pwd.getpwnam(_target_user)
+
+OWNER_UID = _OWNER_PW.pw_uid
+OWNER_USER = _OWNER_PW.pw_name
+USER_HOME = Path(_OWNER_PW.pw_dir)
+
+CONFIG_DIR = USER_HOME / ".config" / "sing-box"
+IS_ROOT_HELPER = (os.geteuid() == 0 and _SCRIPT_PATH == HELPER_CTL_PATH)
+RUNTIME_DIR = HELPER_STATE_DIR if IS_ROOT_HELPER else CONFIG_DIR
+
+CONFIG_PATH = RUNTIME_DIR / "config.json"
+CUSTOM_APPS_PATH = CONFIG_DIR / "custom-apps.json"
+SECRET_PATH = CONFIG_DIR / "api-secret"
+PID_PATH = RUNTIME_DIR / "sing-box.pid"
+DNS_PID_PATH = RUNTIME_DIR / "dns-keeper.pid"
+WATCH_PID_PATH = RUNTIME_DIR / "cell-watch.pid"
+MODE_PATH = RUNTIME_DIR / "mode"
+LOG_PATH = RUNTIME_DIR / "splitnet.log"
+RESTORE_NEXTDNS_PATH = RUNTIME_DIR / "restore_nextdns"
+USER_DNS_KEEPER = USER_HOME / ".local" / "libexec" / "splitnet-dns"
+DNS_KEEPER_BIN = HELPER_DNS_PATH if IS_ROOT_HELPER else USER_DNS_KEEPER
+SING_BOX_BIN = "/opt/homebrew/bin/sing-box" if os.geteuid() == 0 else (shutil.which("sing-box") or "/opt/homebrew/bin/sing-box")
+
+DEFAULT_STEAM_PROCESSES = [
+    "steam",
+    "steam_osx",
+    "steamwebhelper",
+    "ipcserver",
+    "wine64-preloader",
+    "wine64",
+    "wine",
+    "wineserver",
+]
+
+DEFAULT_STEAM_PATH_REGEX = [
+    r"^/Applications/Steam\.app/.*",
+    r"^.*/Library/Application Support/Steam/.*",
+    r"^.*/Library/Application Support/bridgeplay/.*",
+    r"^/Volumes/.*/SteamLibrary/.*",
+]
+
+DEFAULT_STEAM_DOMAINS = [
+    "steampowered.com",
+    "steamcommunity.com",
+    "steamcontent.com",
+    "steamstatic.com",
+    "steamserver.net",
+    "steamusercontent.com",
+    "steamgames.com",
+    "valvesoftware.com",
+    "steambeta.net",
+    "steam.tv",
+    "steam-api.com",
+    "steamcommunity-a.akamaihd.net",
+    "steamuserimages-a.akamaihd.net",
+    "steamvideo-a.akamaihd.net",
+    "steambroadcast.akamaized.net",
+    "steambroadcastchat.akamaized.net",
+]
+
+LOCAL_DOMAINS = [
+    "local",
+    "lan",
+    "home.arpa",
+    "internal",
+]
+
+CAPTIVE_DOMAINS = [
+    "captive.apple.com",
+    "connectivitycheck.gstatic.com",
+]
+
+GREEN = "\033[32m"
+RED = "\033[31m"
+YELLOW = "\033[33m"
+CYAN = "\033[36m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+
+def use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def c(text: str, code: str) -> str:
+    return f"{code}{text}{RESET}" if use_color() else text
+
+
+def run(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def chown_to_owner(path: Path) -> None:
+    if os.geteuid() == 0 and path.exists():
+        try:
+            os.chown(path, OWNER_UID, _OWNER_PW.pw_gid)
+        except Exception:
+            pass
+
+
+def run_as_owner(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
+    if os.geteuid() == 0:
+        return run(["launchctl", "asuser", str(OWNER_UID), "sudo", "-u", OWNER_USER] + cmd, timeout=timeout)
+    return run(cmd, timeout=timeout)
+
+
+def ensure_dirs() -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    chown_to_owner(CONFIG_DIR)
+    if not SECRET_PATH.exists():
+        SECRET_PATH.write_text(secrets.token_hex(16) + "\n")
+        SECRET_PATH.chmod(0o600)
+        chown_to_owner(SECRET_PATH)
+    if not CUSTOM_APPS_PATH.exists():
+        CUSTOM_APPS_PATH.write_text(
+            json.dumps(
+                {
+                    "nextdns_id": "",
+                    "wifi_interface": "auto",
+                    "cellular_interface": "auto",
+                    "clash_api_port": 9090,
+                    "extra_process_names": [],
+                    "extra_process_path_regex": [],
+                    "extra_domain_suffixes": [],
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        chown_to_owner(CUSTOM_APPS_PATH)
+
+
+def load_settings() -> dict:
+    if not IS_ROOT_HELPER:
+        ensure_dirs()
+    if CUSTOM_APPS_PATH.is_symlink():
+        raise RuntimeError("Refusing symlink for custom-apps.json")
+    raw = json.loads(CUSTOM_APPS_PATH.read_text()) if CUSTOM_APPS_PATH.exists() else {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    nd = str(raw.get("nextdns_id", "")).lstrip("/")
+    if not re.fullmatch(r"[A-Za-z0-9]{4,16}", nd):
+        nd = ""  # no profile: NextDNS still answers, just without your filtering
+
+    def valid_iface(val: object) -> str:
+        s = str(val or "auto")
+        return s if (s == "auto" or re.fullmatch(r"en\d{1,2}", s)) else "auto"
+
+    def clean_str_list(key: str) -> list[str]:
+        items = raw.get(key, [])
+        if not isinstance(items, list):
+            return []
+        out = []
+        for x in items:
+            if isinstance(x, str) and 0 < len(x) < 256 and not any(ord(ch) < 32 for ch in x):
+                out.append(x)
+        return out
+
+    try:
+        port = int(raw.get("clash_api_port", 9090))
+    except (TypeError, ValueError):
+        port = 9090
+    if not (1024 <= port <= 65535):
+        port = 9090
+
+    cats = raw.get("categories") if isinstance(raw.get("categories"), dict) else {}
+
+    mode = str(raw.get("cellular_dns_mode", "auto"))
+    if mode not in ("auto", "nextdns", "phone"):
+        mode = "auto"
+
+    return {
+        "nextdns_id": nd,
+        "cellular_dns_mode": mode,
+        "wifi_interface": valid_iface(raw.get("wifi_interface", "auto")),
+        "cellular_interface": valid_iface(raw.get("cellular_interface", "auto")),
+        "clash_api_port": port,
+        "extra_process_names": clean_str_list("extra_process_names"),
+        "extra_process_path_regex": clean_str_list("extra_process_path_regex"),
+        "extra_domain_suffixes": clean_str_list("extra_domain_suffixes"),
+        "wifi_domain_suffixes": [d.strip(".").lower() for d in clean_str_list("wifi_domain_suffixes")],
+        "categories": {k: bool(cats.get(k, True)) for k in ("games", "gambling", "streaming", "torrents")},
+        "learn_blocked": bool(raw.get("learn_blocked", True)),
+        "proton": "off" if raw.get("proton") == "off" else "auto",
+        "proton_scope": "all" if raw.get("proton_scope") == "all" else "blocked",
+    }
+
+
+def save_settings(data: dict) -> None:
+    ensure_dirs()
+    CUSTOM_APPS_PATH.write_text(json.dumps(data, indent=2) + "\n")
+
+
+def get_secret() -> str:
+    if not IS_ROOT_HELPER:
+        ensure_dirs()
+    if SECRET_PATH.exists() and not SECRET_PATH.is_symlink():
+        s = SECRET_PATH.read_text().strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{8,128}", s):
+            return s
+    return secrets.token_hex(16)
+
+
+def hardware_ports() -> list[tuple[str, str]]:
+    res = run(["networksetup", "-listallhardwareports"])
+    ports = []
+    cur_port = None
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("Hardware Port:"):
+            cur_port = line.split(":", 1)[1].strip()
+        elif line.startswith("Device:") and cur_port:
+            dev = line.split(":", 1)[1].strip()
+            ports.append((cur_port, dev))
+            cur_port = None
+    return ports
+
+
+def iface_info(dev: str) -> dict:
+    res = run(["ifconfig", dev])
+    if res.returncode != 0:
+        return {"exists": False, "active": False, "ipv4": None, "ipv6": []}
+    out = res.stdout
+    active = "status: active" in out
+    ipv4 = None
+    ipv6 = []
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith("inet "):
+            ipv4 = s.split()[1]
+        elif s.startswith("inet6 ") and not s.startswith("inet6 fe80:"):
+            ipv6.append(s.split()[1])
+    return {"exists": True, "active": active, "ipv4": ipv4, "ipv6": ipv6}
+
+
+def detect_interfaces(settings: dict) -> tuple[str, str | None, str]:
+    ports = hardware_ports()
+    wifi_dev = settings.get("wifi_interface", "auto")
+    if wifi_dev == "auto":
+        wifi_dev = next((dev for name, dev in ports if name == "Wi-Fi"), "en0")
+
+    cell_setting = settings.get("cellular_interface", "auto")
+    if cell_setting != "auto":
+        name = next((n for n, d in ports if d == cell_setting), cell_setting)
+        return wifi_dev, cell_setting, name
+
+    # Prefer iPhone USB, then Bluetooth PAN, then USB LAN if it's a tether
+    candidates = [
+        ("iPhone USB", lambda n: n == "iPhone USB"),
+        ("Bluetooth PAN", lambda n: "Bluetooth PAN" in n),
+    ]
+    fallback_dev = None
+    fallback_label = "iPhone USB"
+    for label, matcher in candidates:
+        for name, dev in ports:
+            if matcher(name):
+                info = iface_info(dev)
+                if info["active"] and info["ipv4"]:
+                    return wifi_dev, dev, label
+                if fallback_dev is None and label == "iPhone USB":
+                    fallback_dev = dev
+                    fallback_label = name
+    return wifi_dev, fallback_dev, fallback_label
+
+
+def get_dhcp_dns(dev: str) -> list[str]:
+    res = run(["ipconfig", "getoption", dev, "domain_name_server"])
+    ips = [x.strip() for x in res.stdout.replace(",", " ").split() if re.match(r"^\d+\.\d+\.\d+\.\d+$", x.strip())]
+    if ips:
+        return ips
+    # Fallback parse scutil --dns scoped resolver
+    sc = run(["scutil", "--dns"])
+    in_scoped = False
+    cur_ns = []
+    cur_if = None
+    for line in sc.stdout.splitlines():
+        s = line.strip()
+        if "DNS configuration (for scoped queries)" in s:
+            in_scoped = True
+        elif in_scoped and s.startswith("resolver #"):
+            if cur_if == dev and cur_ns:
+                return cur_ns
+            cur_ns = []
+            cur_if = None
+        elif in_scoped and s.startswith("nameserver["):
+            ip = s.split(":", 1)[1].strip()
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
+                cur_ns.append(ip)
+        elif in_scoped and s.startswith("if_index"):
+            m = re.search(r"\(([^)]+)\)", s)
+            if m:
+                cur_if = m.group(1)
+    if cur_if == dev and cur_ns:
+        return cur_ns
+    return ["45.90.28.0"]
+
+
+def get_dhcp_domain(dev: str) -> str | None:
+    res = run(["ipconfig", "getoption", dev, "domain_name"])
+    dom = res.stdout.strip()
+    return dom if dom else None
+
+
+def get_scoped_dns(dev: str) -> list[str]:
+    sc = run(["scutil", "--dns"])
+    in_scoped = False
+    cur_ns: list[str] = []
+    cur_if = None
+    for line in sc.stdout.splitlines():
+        s = line.strip()
+        if "DNS configuration (for scoped queries)" in s:
+            in_scoped = True
+        elif in_scoped and s.startswith("resolver #"):
+            if cur_if == dev and cur_ns:
+                return cur_ns
+            cur_ns = []
+            cur_if = None
+        elif in_scoped and s.startswith("nameserver["):
+            ns = s.split(":", 1)[1].strip()
+            if ns and ns not in cur_ns:
+                cur_ns.append(ns)
+        elif in_scoped and s.startswith("if_index"):
+            m = re.search(r"\(([^)]+)\)", s)
+            if m:
+                cur_if = m.group(1)
+    if cur_if == dev and cur_ns:
+        return cur_ns
+    return []
+
+
+def resolve_nextdns_ips() -> list[str]:
+    ips: list[str] = []
+    res = run(["dig", "+short", "+time=2", "+tries=1", "dns.nextdns.io", "A"], timeout=3.0)
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if re.match(r"^\d+\.\d+\.\d+\.\d+$", s) and s not in ips:
+            ips.append(s)
+    for fallback in ("45.90.28.0", "45.90.30.0"):
+        if fallback not in ips:
+            ips.append(fallback)
+    return ips
+
+
+def cell_link_up(dev: str | None) -> bool:
+    """True when the cellular interface exists, is up, has an IPv4 address and a scoped default route."""
+    if not dev:
+        return False
+    info = iface_info(dev)
+    return bool(info["active"] and info["ipv4"] and has_ifscope_default(dev))
+
+
+# ---------------------------------------------------------------------------------------------
+# What goes where
+#
+#   Steam (and your custom apps/domains):  cellular  -> Proton -> Wi-Fi
+#   "Blocked on Wi-Fi" (games, gambling,     Proton   -> cellular -> Wi-Fi
+#    streaming/torrent apps, learned sites)
+#   Everything else:                         Wi-Fi
+#
+# The network's firewall (Sophos) blocks by site category. The category lists below cover the
+# usual suspects; the watcher learns the rest by checking new sites over Wi-Fi (see learn_*).
+# ---------------------------------------------------------------------------------------------
+
+RULESET_URL = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{name}.srs"
+RULESET_MAX_AGE = 3 * 24 * 3600
+
+# tag -> (category, sing-geosite name)
+CATEGORY_RULESETS = {
+    "geo-games": ("games", "category-games"),
+    "geo-game-downloads": ("games", "category-game-platforms-download"),
+    "geo-twitch": ("streaming", "twitch"),
+    "geo-trackers": ("torrents", "category-public-tracker"),
+}
+
+CATEGORY_DOMAINS = {
+    "games": [
+        "itch.io", "itch.zone", "epicgames.com", "epicgames.dev", "unrealengine.com", "fortnite.com",
+        "gog.com", "gog-statics.com", "gogalaxy.com", "ea.com", "origin.com", "battle.net", "blizzard.com",
+        "ubisoft.com", "ubi.com", "ubisoftconnect.com", "riotgames.com", "leagueoflegends.com",
+        "playvalorant.com", "roblox.com", "rbxcdn.com", "robloxlabs.com", "minecraft.net", "mojang.com",
+        "minecraftservices.com", "modrinth.com", "curseforge.com", "forgecdn.net", "nexusmods.com",
+        "humblebundle.com", "playcover.io", "bridgeplay.app", "crazygames.com", "poki.com", "miniclip.com",
+        "chess.com", "lichess.org",
+    ],
+    "gambling": [
+        "bet365.com", "betway.com", "stake.com", "stake.us", "1xbet.com", "parimatch.com", "parimatch.in",
+        "dafabet.com", "10cric.com", "betfair.com", "pokerstars.com", "draftkings.com", "fanduel.com",
+        "williamhill.com", "paddypower.com", "unibet.com", "888.com", "888casino.com", "dream11.com",
+        "my11circle.com", "rummycircle.com", "pokerbaazi.com", "adda52.com", "mpl.live", "winzo.com",
+    ],
+    "streaming": [
+        "twitch.tv", "ttvnw.net", "jtvnw.net", "twitchcdn.net", "twitchsvc.net", "live-video.net",
+        "ext-twitch.tv", "kick.com", "strem.io", "stremio.com", "strem.fun", "sonyliv.com",
+        "primevideo.com", "aiv-cdn.net", "aiv-delivery.net", "pv-cdn.net", "netflix.com", "nflxvideo.net",
+        "nflximg.net", "nflxext.com", "nflxso.net", "crunchyroll.com", "vrv.co",
+    ],
+    "torrents": [
+        "opentrackr.org", "openbittorrent.com", "torrent.eu.org", "stealth.si", "explodie.org",
+    ],
+}
+
+# Apps are matched by where their binary lives, so helpers and child processes match too.
+_APPS = r"^(?:/Users/[^/]+)?/Applications/"
+CATEGORY_APP_PATHS = {
+    "games": [
+        _APPS + r"(?:Epic Games Launcher|Roblox|RobloxStudio|Prism Launcher|Minecraft|Bridgeplay|PlayCover|"
+        r"Battle\.net|EA app|Ubisoft Connect|GOG Galaxy|Heroic|CrossOver|Whisky|Riot Client|League of Legends)\.app/.*",
+        r"^.*/Library/Application Support/(?:Epic|Roblox|PrismLauncher|minecraft|Heroic|CrossOver)/.*",
+        r"^/Users/Shared/Epic Games/.*",
+        r"^.*/Library/Containers/io\.playcover\.PlayCover/.*",
+    ],
+    "streaming": [
+        _APPS + r"(?:Stremio|VLC|IINA|Prime Video|Sony LIV|Infuse|Plex|Jellyfin Media Player|Kodi|mpv|"
+        r"Elmedia Player|Movist Pro|Popcorn-Time)\.app/.*",
+        r"^.*/Library/Application Support/stremio-server/.*",
+    ],
+    "torrents": [
+        _APPS + r"(?:qbittorrent|qBittorrent|Transmission|WebTorrent|Folx|Motrix|Deluge|Tixati|BiglyBT)\.app/.*",
+    ],
+}
+
+CATEGORY_LABELS = {"games": "Games", "gambling": "Gambling", "streaming": "Streaming", "torrents": "Torrents"}
+
+TUN_NAME = "utun19"
+
+
+def rules_dir() -> Path:
+    return RUNTIME_DIR / "rules"
+
+
+def refresh_rulesets(force: bool = False) -> list[str]:
+    """Download the category rule sets (a few KB each). Keeps the old copy when a download fails, so
+    SplitNet never depends on GitHub being reachable to start."""
+    rdir = rules_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    updated = []
+    for tag, (_, name) in CATEGORY_RULESETS.items():
+        dest = rdir / f"{tag}.srs"
+        try:
+            fresh = dest.exists() and time.time() - dest.stat().st_mtime < RULESET_MAX_AGE
+        except OSError:
+            fresh = False
+        if fresh and not force:
+            continue
+        tmp = rdir / f".{tag}.srs.tmp"
+        res = run(["curl", "-sSfL", "-m", "20", "-o", str(tmp), RULESET_URL.format(name=name)], timeout=25)
+        if res.returncode == 0 and tmp.exists() and tmp.stat().st_size > 16:
+            chk = run([SING_BOX_BIN, "rule-set", "match", "-f", "binary", str(tmp), "example.com"], timeout=5)
+            if chk.returncode == 0:
+                tmp.chmod(0o644)
+                os.replace(tmp, dest)
+                updated.append(tag)
+                continue
+            append_splitnet_log(f"rule set {name}: downloaded file is not valid, keeping the old one")
+        else:
+            append_splitnet_log(f"rule set {name}: download failed ({(res.stderr or '').strip()[:120]})")
+        tmp.unlink(missing_ok=True)
+    return updated
+
+
+def enabled_categories(settings: dict) -> list[str]:
+    cats = settings.get("categories", {})
+    return [c for c in CATEGORY_LABELS if cats.get(c, True)]
+
+
+def write_source_ruleset(path: Path, suffixes: list[str]) -> None:
+    """sing-box reloads local rule-set files by itself when they change, so no restart is needed."""
+    rules = [{"domain_suffix": sorted(set(suffixes))}] if suffixes else [{"domain": ["splitnet-empty.invalid"]}]
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps({"version": 2, "rules": rules}, indent=1) + "\n")
+    tmp.chmod(0o644)
+    os.replace(tmp, path)
+
+
+def detect_proton() -> str | None:
+    """Proton VPN's WireGuard runs as a system extension and, while connected, owns a utun interface
+    with an IPv4 address (10.2.0.2 on every Proton server). Returns that interface, or None."""
+    if run(["pgrep", "-f", "ch.protonvpn.mac.WireGuard-Extension|ProtonVPN"]).returncode != 0:
+        return None
+    res = run(["ifconfig"])
+    cands: list[tuple[str, str]] = []
+    cur = None
+    for line in res.stdout.splitlines():
+        if line and not line[0].isspace():
+            cur = line.split(":", 1)[0]
+        elif cur and cur.startswith("utun") and cur != TUN_NAME and line.strip().startswith("inet "):
+            ip = line.split()[1]
+            if ip.startswith("100.") and 64 <= int(ip.split(".")[1]) <= 127:
+                continue  # Tailscale
+            if ip.startswith("192.0.2.") or ip.startswith("172.19."):
+                continue  # NextDNS.app's resolver tunnel, SplitNet itself
+            cands.append((cur, ip))
+    for dev, ip in cands:
+        if ip == "10.2.0.2":
+            return dev
+    tenish = [d for d, ip in cands if ip.startswith("10.")]
+    return tenish[0] if len(tenish) == 1 else None
+
+
+def plan_routes(cell_up: bool, proton_dev: str | None) -> dict:
+    """Which egress each class of traffic uses, given what is connected right now."""
+    steam = "cellular" if cell_up else ("proton" if proton_dev else "wifi")
+    blocked = "proton" if proton_dev else ("cellular" if cell_up else "wifi")
+    return {"steam": steam, "blocked": blocked}
+
+
+def build_config(
+    settings: dict | None = None,
+    use_phone_local: bool = False,
+    cell_up: bool | None = None,
+    proton_dev: str | None | bool = True,
+    dns_path: str = "wifi",
+) -> tuple[dict, dict]:
+    """proton_dev=True means detect it now; pass a name or None to force. dns_path picks where
+    general DNS goes: "wifi" (NextDNS over Wi-Fi), or a fallback the watcher chose when that broke."""
+    if settings is None:
+        settings = load_settings()
+    wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
+    if cell_up is None:
+        cell_up = cell_link_up(cell_dev)
+    if not cell_dev:
+        cell_dev = "en7"
+    if proton_dev is True:
+        proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
+    proton_dev = proton_dev or None
+    dhcp_dns = get_dhcp_dns(wifi_dev)
+    wifi_dns_ip = dhcp_dns[0]
+    dhcp_domain = get_dhcp_domain(wifi_dev)
+    nextdns_ips = resolve_nextdns_ips()
+    phone_dns_list = get_scoped_dns(cell_dev) if cell_up else []
+    phone_dns = phone_dns_list[0] if phone_dns_list else None
+    mode = settings.get("cellular_dns_mode", "auto")
+    active_phone_local = bool(phone_dns and (use_phone_local or mode == "phone"))
+    routes = plan_routes(cell_up, proton_dev)
+
+    local_suffixes = list(LOCAL_DOMAINS)
+    if dhcp_domain:
+        for d in (dhcp_domain, dhcp_domain.lower()):
+            if d not in local_suffixes:
+                local_suffixes.insert(0, d)
+
+    wifi_forced = settings.get("wifi_domain_suffixes", [])
+    steam_domains = list(dict.fromkeys(DEFAULT_STEAM_DOMAINS + settings.get("extra_domain_suffixes", [])))
+    steam_procs = list(dict.fromkeys(DEFAULT_STEAM_PROCESSES + settings.get("extra_process_names", [])))
+    steam_paths = list(dict.fromkeys(DEFAULT_STEAM_PATH_REGEX + settings.get("extra_process_path_regex", [])))
+    nextdns_id = settings["nextdns_id"].lstrip("/")
+    port = int(settings.get("clash_api_port", 9090))
+
+    cats = enabled_categories(settings)
+    rdir = rules_dir()
+    rdir.mkdir(parents=True, exist_ok=True)
+    curated = [d for c in cats for d in CATEGORY_DOMAINS[c] if not any(d == w or d.endswith("." + w) for w in wifi_forced)]
+    write_source_ruleset(rdir / "curated.json", curated)
+    learned_path = rdir / "learned.json"
+    if not learned_path.exists():
+        write_source_ruleset(learned_path, [])
+    rule_sets = [
+        {"tag": "curated", "type": "local", "format": "source", "path": str(rdir / "curated.json")},
+    ]
+    if settings.get("learn_blocked", True):
+        rule_sets.append({"tag": "learned", "type": "local", "format": "source", "path": str(learned_path)})
+    for tag, (cat, _) in CATEGORY_RULESETS.items():
+        p = rdir / f"{tag}.srs"
+        if cat in cats and p.exists():
+            rule_sets.append({"tag": tag, "type": "local", "format": "binary", "path": str(p)})
+    blocked_sets = [r["tag"] for r in rule_sets]
+    blocked_paths = [p for c in cats for p in CATEGORY_APP_PATHS.get(c, [])]
+
+    def doh(tag: str, dev: str) -> dict:
+        return {
+            "tag": tag,
+            "type": "https",
+            "server": "dns.nextdns.io",
+            "server_port": 443,
+            "path": f"/{nextdns_id}",
+            "domain_resolver": "nextdns-hosts",
+            "bind_interface": dev,
+        }
+
+    dns_servers = [
+        {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53, "bind_interface": wifi_dev},
+        {"tag": "nextdns-hosts", "type": "hosts", "predefined": {"dns.nextdns.io": nextdns_ips}},
+        doh("nextdns-wifi", wifi_dev),
+    ]
+    outbounds = [{"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev}]
+    if cell_up:
+        dns_servers.append(doh("nextdns-cellular", cell_dev))
+        if phone_dns:
+            dns_servers.append(
+                {"tag": "phone-local", "type": "udp", "server": phone_dns, "server_port": 53, "bind_interface": cell_dev}
+            )
+        outbounds.append({"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev})
+    if proton_dev:
+        dns_servers.append(doh("nextdns-proton", proton_dev))
+        outbounds.append({"type": "direct", "tag": "proton-out", "bind_interface": proton_dev})
+
+    cell_dns_tag = "phone-local" if active_phone_local else "nextdns-cellular"
+    dns_for = {"wifi": "nextdns-wifi", "cellular": cell_dns_tag, "proton": "nextdns-proton"}
+    out_for = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out"}
+
+    general_dns = {
+        "wifi": "nextdns-wifi",
+        "cellular": "nextdns-cellular" if cell_up else "nextdns-wifi",
+        "proton": "nextdns-proton" if proton_dev else "nextdns-wifi",
+        "dhcp": "wifi-dhcp",
+    }.get(dns_path, "nextdns-wifi")
+
+    dns_rules: list[dict] = [
+        {"domain_regex": [r"(^|\.)pc-printer-discovery\."], "action": "predefined", "rcode": "NXDOMAIN"},
+        {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
+        {"domain": CAPTIVE_DOMAINS, "server": "wifi-dhcp"},
+        {"domain_suffix": local_suffixes, "server": "wifi-dhcp"},
+    ]
+    route_rules: list[dict] = [
+        {"action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+        {"ip_is_private": True, "outbound": "wifi-out"},
+    ]
+    if wifi_forced:
+        dns_rules.append({"domain_suffix": wifi_forced, "server": general_dns})
+        route_rules.append({"domain_suffix": wifi_forced, "outbound": "wifi-out"})
+
+    steam_out = out_for[routes["steam"]]
+    dns_rules.append({"domain_suffix": steam_domains, "server": dns_for[routes["steam"]]})
+    route_rules += [
+        {"process_name": steam_procs, "outbound": steam_out},
+        {"process_path_regex": steam_paths, "outbound": steam_out},
+        {"domain_suffix": steam_domains, "outbound": steam_out},
+    ]
+
+    blocked_out = out_for[routes["blocked"]]
+    dns_rules.append({"rule_set": blocked_sets, "server": dns_for[routes["blocked"]]})
+    if blocked_paths:
+        route_rules.append({"process_path_regex": blocked_paths, "outbound": blocked_out})
+    route_rules.append({"rule_set": blocked_sets, "outbound": blocked_out})
+
+    final_out = "wifi-out"
+    if proton_dev and settings.get("proton_scope", "blocked") == "all":
+        final_out = "proton-out"
+
+    cfg = {
+        "log": {"level": "info", "output": str(LOG_PATH), "timestamp": True},
+        "dns": {
+            "servers": dns_servers,
+            "rules": dns_rules,
+            "final": general_dns,
+            "strategy": "ipv4_only",
+        },
+        "inbounds": [
+            {
+                "type": "tun",
+                "tag": "tun-in",
+                "interface_name": TUN_NAME,
+                "address": ["172.19.0.1/30"],
+                "mtu": 1500,
+                "auto_route": True,
+                "strict_route": False,
+                "stack": "gvisor",
+            }
+        ],
+        "outbounds": outbounds,
+        "route": {
+            "find_process": True,
+            "auto_detect_interface": False,
+            "default_domain_resolver": {"server": general_dns},
+            "rule_set": rule_sets,
+            "rules": route_rules,
+            "final": final_out,
+        },
+        "experimental": {
+            "clash_api": {
+                "external_controller": f"127.0.0.1:{port}",
+                "secret": get_secret(),
+            }
+        },
+    }
+    meta = {
+        "wifi_dev": wifi_dev,
+        "cell_dev": cell_dev,
+        "cell_label": cell_label,
+        "wifi_dns": wifi_dns_ip,
+        "wifi_domain": dhcp_domain,
+        "cell_dns_server": cell_dns_tag,
+        "phone_dns": phone_dns,
+        "cell_up": cell_up,
+        "proton_dev": proton_dev,
+        "routes": routes,
+        "dns_path": dns_path,
+        "categories": cats,
+        "rule_sets": blocked_sets,
+    }
+    return cfg, meta
+
+
+def write_and_check_config(
+    settings: dict | None = None,
+    use_phone_local: bool = False,
+    cell_up: bool | None = None,
+    proton_dev: str | None | bool = True,
+    dns_path: str = "wifi",
+) -> tuple[bool, str, dict]:
+    """Writes the config only if sing-box accepts it, so a reload never picks up a broken file."""
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    if not IS_ROOT_HELPER:
+        chown_to_owner(RUNTIME_DIR)
+    cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path)
+    tmp = CONFIG_PATH.with_name(".config.json.tmp")
+    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    tmp.chmod(0o600)
+    res = run([SING_BOX_BIN, "check", "-c", str(tmp)], timeout=10)
+    if res.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        return False, (res.stderr or res.stdout).strip(), meta
+    os.replace(tmp, CONFIG_PATH)
+    if not IS_ROOT_HELPER:
+        chown_to_owner(CONFIG_PATH)
+        for f in rules_dir().glob("*"):
+            chown_to_owner(f)
+        chown_to_owner(rules_dir())
+    return True, "OK", meta
+
+
+def singbox_pid() -> int | None:
+    for ppath in (HELPER_STATE_DIR / "sing-box.pid", CONFIG_DIR / "sing-box.pid"):
+        if ppath.exists():
+            try:
+                pid = int(ppath.read_text().strip())
+                os.kill(pid, 0)
+                return pid
+            except (ValueError, ProcessLookupError, PermissionError):
+                try:
+                    pid = int(ppath.read_text().strip())
+                    chk = run(["ps", "-p", str(pid), "-o", "comm="])
+                    if chk.returncode == 0 and "sing-box" in chk.stdout:
+                        return pid
+                except Exception:
+                    pass
+    chk = run(["pgrep", "-x", "sing-box"])
+    if chk.returncode == 0 and chk.stdout.strip():
+        return int(chk.stdout.strip().splitlines()[0])
+    return None
+
+
+def active_log_path() -> Path:
+    hlog = HELPER_STATE_DIR / "splitnet.log"
+    ulog = CONFIG_DIR / "splitnet.log"
+    if hlog.exists() and (not ulog.exists() or hlog.stat().st_mtime >= ulog.stat().st_mtime):
+        return hlog
+    return ulog
+
+
+def active_restore_paths() -> list[Path]:
+    return [HELPER_STATE_DIR / "restore_nextdns", CONFIG_DIR / "restore_nextdns"]
+
+
+def helper_build_tag(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    try:
+        head = path.read_text(errors="replace")[:2048]
+    except Exception:
+        return None
+    m = re.search(r'^SPLITNET_BUILD\s*=\s*[\'"]([^\'"]+)[\'"]', head, re.M)
+    return m.group(1) if m else None
+
+
+def helper_is_current() -> bool:
+    return helper_build_tag(HELPER_CTL_PATH) == SPLITNET_BUILD and HELPER_DNS_PATH.exists()
+
+
+def helper_passwordless_ready() -> bool:
+    if not HELPER_CTL_PATH.exists():
+        return False
+    res = run(["/usr/bin/sudo", "-n", "-l", str(HELPER_CTL_PATH), "start"], timeout=2.0)
+    return res.returncode == 0
+
+
+def clash_get(path: str, port: int = 9090, timeout: float = 1.5) -> dict | None:
+    url = f"http://127.0.0.1:{port}{path}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {get_secret()}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def net_bytes() -> dict[str, tuple[int, int]]:
+    res = run(["netstat", "-ibn"])
+    stats: dict[str, tuple[int, int]] = {}
+    for line in res.stdout.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) >= 10 and cols[2].startswith("<Link#"):
+            name = cols[0]
+            try:
+                ibytes = int(cols[-5])
+                obytes = int(cols[-2])
+                stats[name] = (ibytes, obytes)
+            except ValueError:
+                continue
+    return stats
+
+
+def fmt_rate(bps: float) -> str:
+    if bps < 1024:
+        return f"{bps:5.0f} B/s"
+    if bps < 1024 * 1024:
+        return f"{bps / 1024:5.1f} KB/s"
+    return f"{bps / (1024 * 1024):5.2f} MB/s"
+
+
+def fmt_bytes(b: int) -> str:
+    val = float(b)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024
+    return f"{b} B"
+
+
+def has_ifscope_default(dev: str) -> bool:
+    res = run(["netstat", "-nr"])
+    for line in res.stdout.splitlines():
+        cols = line.split()
+        if len(cols) >= 4 and cols[0] == "default" and cols[-1] == dev:
+            return True
+    return False
+
+
+def primary_default_dev() -> str | None:
+    res = run(["route", "-n", "get", "default"])
+    for line in res.stdout.splitlines():
+        s = line.strip()
+        if s.startswith("interface:"):
+            return s.split(":", 1)[1].strip()
+    return None
+
+
+def service_order_list() -> list[tuple[str, str]]:
+    res = run(["networksetup", "-listnetworkserviceorder"])
+    items = []
+    cur = None
+    for line in res.stdout.splitlines():
+        m = re.match(r"^\(\d+\)\s+(.+)$", line.strip())
+        if m:
+            cur = m.group(1)
+        elif line.strip().startswith("(Hardware Port:") and cur:
+            dm = re.search(r"Device:\s*([^)]*)\)", line)
+            dev = dm.group(1).strip() if dm else ""
+            items.append((cur, dev))
+            cur = None
+    return items
+
+
+def nextdns_app_status() -> str:
+    res = run_as_owner(["/usr/sbin/scutil", "--nc", "status", "NextDNS"])
+    first = res.stdout.splitlines()[0].strip() if res.stdout.splitlines() else ""
+    return first or "Unknown"
+
+
+def test_udp_dns(iface: str, ip: str, host: str = "dns.nextdns.io") -> tuple[bool, str]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(2.5)
+    try:
+        idx = socket.if_nametoindex(iface)
+        s.setsockopt(socket.IPPROTO_IP, 25, idx)  # IP_BOUND_IF
+        labels = b"".join(bytes([len(p)]) + p.encode() for p in host.split(".")) + b"\x00"
+        pkt = b"\xab\xcd\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + labels + b"\x00\x01\x00\x01"
+        s.sendto(pkt, (ip, 53))
+        data, _ = s.recvfrom(512)
+        return True, f"OK ({len(data)}B)"
+    except Exception as e:
+        return False, str(e)
+    finally:
+        s.close()
+
+
+def ping_probe(iface: str, host: str = "1.1.1.1", count: int = 4) -> dict:
+    res = run(["/sbin/ping", "-b", iface, "-c", str(count), "-i", "0.2", "-W", "1000", "-q", host], timeout=4.0)
+    out = res.stdout or ""
+    loss_pct = 100.0
+    m_loss = re.search(r"([0-9]+(?:\.[0-9]+)?)%\s+packet\s+loss", out)
+    if m_loss:
+        loss_pct = float(m_loss.group(1))
+    m_rtt = re.search(r"=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+)\s*ms", out)
+    if m_rtt:
+        avg_ms = float(m_rtt.group(2))
+        jitter_ms = float(m_rtt.group(4))
+        return {
+            "ok": loss_pct < 100.0,
+            "min_ms": round(float(m_rtt.group(1)), 1),
+            "avg_ms": round(avg_ms, 1),
+            "max_ms": round(float(m_rtt.group(3)), 1),
+            "jitter_ms": round(jitter_ms, 1),
+            "loss_pct": round(loss_pct, 1),
+            "detail": f"avg {round(avg_ms)}ms · jitter {jitter_ms:.1f}ms · {loss_pct:.0f}% loss",
+        }
+    return {
+        "ok": False,
+        "loss_pct": round(loss_pct, 1),
+        "detail": (res.stderr or "ping timeout").strip().splitlines()[-1] if (res.stderr or "").strip() else "timeout",
+    }
+
+
+def curl_probe(url: str, iface: str | None = None, head_only: bool = False, timeout: float = 4.0) -> tuple[bool, str, int]:
+    cmd = ["curl", "-sS", "-4", "--max-time", str(timeout)]
+    if iface:
+        cmd += ["--interface", iface]
+    if head_only:
+        cmd += ["-o", "/dev/null", "-w", "%{http_code}", "-I"]
+    cmd.append(url)
+    t0 = time.monotonic()
+    res = run(cmd, timeout=timeout + 1.5)
+    ms = int(round((time.monotonic() - t0) * 1000))
+    if res.returncode != 0:
+        err = (res.stderr or f"exit {res.returncode}").strip().splitlines()[-1]
+        return False, err, ms
+    return True, res.stdout.strip(), ms
+
+
+def curl_check(url: str, iface: str | None = None, head_only: bool = False, timeout: float = 4.0) -> tuple[bool, str]:
+    ok, detail, _ = curl_probe(url, iface=iface, head_only=head_only, timeout=timeout)
+    return ok, detail
+
+
+def test_nextdns_live(
+    timeout: float = 5.0,
+    iface: str | None = None,
+    doh_profile: str | None = None,
+) -> dict:
+    cmd = ["curl", "-4", "-sSL", "--max-time", str(timeout)]
+    if iface:
+        cmd += ["--interface", iface]
+    if doh_profile:
+        clean_id = doh_profile.lstrip("/")
+        cmd += ["--resolve", "dns.nextdns.io:443:45.90.28.0", "--doh-url", f"https://dns.nextdns.io/{clean_id}"]
+    cmd.append("https://test.nextdns.io/")
+    t0 = time.monotonic()
+    res = run(cmd, timeout=timeout + 2.0)
+    ms = int(round((time.monotonic() - t0) * 1000))
+    if res.returncode != 0:
+        err = (res.stderr or f"curl exit {res.returncode}").strip().splitlines()[-1]
+        return {"ok": False, "error": err, "latency_ms": ms}
+    try:
+        data = json.loads(res.stdout)
+        return {
+            "ok": data.get("status") == "ok",
+            "data": data,
+            "latency_ms": ms,
+        }
+    except Exception as e:
+        return {"ok": False, "error": f"Invalid JSON ({e})", "latency_ms": ms}
+
+
+def append_splitnet_log(msg: str) -> None:
+    try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a") as f:
+            f.write(f"[splitnet] {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+        LOG_PATH.chmod(0o644)
+    except Exception:
+        pass
+
+
+def recent_log_issues(limit: int = 8) -> list[str]:
+    lpath = active_log_path()
+    if not lpath.exists():
+        return []
+    issues = []
+    try:
+        lines = lpath.read_text(errors="replace").splitlines()[-200:]
+        for line in lines:
+            low = line.lower()
+            if any(k in low for k in ("error", "fatal", "timeout", "unreachable", "refused", "failed")):
+                issues.append(line)
+    except Exception:
+        pass
+    return issues[-limit:]
+
+
+def require_sudo(args: list[str]) -> None:
+    if os.geteuid() != 0:
+        if args and args[0] in ("start", "stop", "restart") and helper_passwordless_ready() and helper_is_current():
+            os.execvp("sudo", ["sudo", "-n", str(HELPER_CTL_PATH)] + args)
+        os.execvp("sudo", ["sudo", str(Path(__file__).resolve())] + args)
+
+
+def needs_phone_local_dns(settings: dict, cell_dev: str, phone_dns: str | None) -> bool:
+    """In auto mode, use the phone's own resolver when NextDNS DoH doesn't work over cellular."""
+    if settings.get("cellular_dns_mode", "auto") != "auto" or not phone_dns:
+        return False
+    doh_ok, _ = curl_check(
+        f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
+        iface=cell_dev,
+        timeout=3.5,
+    )
+    if not doh_ok:
+        append_splitnet_log(f"nextdns-cellular DoH check failed on {cell_dev}; falling back to phone-local ({phone_dns})")
+    return not doh_ok
+
+
+def write_mode(mode: dict | str) -> None:
+    """The live routing state, for `status` and the menu bar app."""
+    try:
+        data = mode if isinstance(mode, dict) else {"legacy": mode}
+        data = dict(data, updated=int(time.time()))
+        MODE_PATH.write_text(json.dumps(data) + "\n")
+        MODE_PATH.chmod(0o644)
+        if not IS_ROOT_HELPER:
+            chown_to_owner(MODE_PATH)
+    except Exception:
+        pass
+
+
+def read_mode() -> dict | None:
+    for mpath in (HELPER_STATE_DIR / "mode", CONFIG_DIR / "mode"):
+        try:
+            txt = mpath.read_text().strip()
+        except Exception:
+            continue
+        if not txt:
+            continue
+        try:
+            data = json.loads(txt)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+        return {"legacy": txt}
+    return None
+
+
+def rotate_log_if_big(limit: int = 10 * 1024 * 1024, keep: int = 512 * 1024) -> None:
+    """Keep the log bounded while sing-box runs. Both writers append, so truncating in place is safe."""
+    try:
+        if LOG_PATH.stat().st_size <= limit:
+            return
+        with open(LOG_PATH, "rb") as f:
+            f.seek(-keep, os.SEEK_END)
+            tail = f.read()
+        LOG_PATH.with_suffix(".log.1").write_bytes(tail)
+        with open(LOG_PATH, "r+b") as f:
+            f.truncate(0)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------
+# Phone tethering vs. macOS Internet Sharing
+#
+# If Internet Sharing lists the phone's USB/Bluetooth interface under "To devices using", macOS
+# bridges that interface and offers the phone *its* connection (DHCP + NAT) while the phone is
+# offering its own hotspot. The phone then routes through the Mac and loses internet. SplitNet
+# keeps every phone-like interface out of Internet Sharing; other shared ports are left alone.
+# ---------------------------------------------------------------------------------------------
+
+NAT_PLIST = Path("/Library/Preferences/SystemConfiguration/com.apple.nat.plist")
+PHONE_PORT_RE = re.compile(
+    r"iphone|ipad|android|pixel|galaxy|samsung|oneplus|xiaomi|redmi|poco|motorola|nothing|realme|oppo|vivo|"
+    r"huawei|honor|nokia|rndis|ncm|bluetooth pan|tether|phone",
+    re.I,
+)
+
+
+def phone_devices() -> list[str]:
+    return [dev for name, dev in hardware_ports() if PHONE_PORT_RE.search(name)]
+
+
+def tether_conflicts() -> list[str]:
+    """Phone interfaces that Internet Sharing would share the Mac's connection to."""
+    try:
+        with open(NAT_PLIST, "rb") as f:
+            nat = plistlib.load(f).get("NAT", {})
+    except Exception:
+        return []
+    if not nat.get("Enabled"):
+        return []
+    shared = set(nat.get("SharingDevices") or [])
+    return [d for d in phone_devices() if d in shared]
+
+
+def fix_tether_sharing() -> list[str]:
+    """Root only. Removes phone interfaces from Internet Sharing and detaches them from its bridge."""
+    if os.geteuid() != 0:
+        return []
+    bad = tether_conflicts()
+    if not bad:
+        return []
+    with open(NAT_PLIST, "rb") as f:
+        pl = plistlib.load(f)
+    nat = pl.setdefault("NAT", {})
+    nat["SharingDevices"] = [d for d in (nat.get("SharingDevices") or []) if d not in bad]
+    tmp = NAT_PLIST.with_name(".com.apple.nat.plist.splitnet")
+    with open(tmp, "wb") as f:
+        plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
+    os.chown(tmp, 0, 0)
+    tmp.chmod(0o644)
+    os.replace(tmp, NAT_PLIST)
+    for dev in bad:
+        for br in ("bridge100", "bridge101", "bridge102"):
+            run(["/sbin/ifconfig", br, "deletem", dev])
+    if run(["pgrep", "-x", "InternetSharing"]).returncode == 0:
+        # Restart sharing so it rereads the list (other shared ports come straight back).
+        run(["/bin/launchctl", "kickstart", "-k", "system/com.apple.NetworkSharing"], timeout=10)
+    append_splitnet_log(f"Internet Sharing no longer shares to phone interfaces {bad} (they are the phone's hotspot)")
+    return bad
+
+
+# ---------------------------------------------------------------------------------------------
+# Learning what Sophos blocks
+#
+# For each new site the Mac looks up, the watcher opens a TLS handshake to it over Wi-Fi only.
+# Sophos answers a blocked site with a reset or with its own certificate; a normal site sends its
+# real one. A site that is blocked on Wi-Fi and works over cellular/Proton is added to learned.json,
+# which sing-box picks up without a restart. Only a handshake is made: no request is sent.
+# ---------------------------------------------------------------------------------------------
+
+LEARNED_DB = RUNTIME_DIR / "learned-db.json"
+PROBE_CACHE = RUNTIME_DIR / "probe-cache.json"
+DNS_LINE_RE = re.compile(r"dns: exchanged A ([A-Za-z0-9._-]+?)\.? \d+ IN A (\d+\.\d+\.\d+\.\d+)")
+SHARED_HOSTING = (
+    "akamaihd.net", "akamaized.net", "akamai.net", "edgesuite.net", "edgekey.net", "cloudfront.net",
+    "fastly.net", "fastlylb.net", "azureedge.net", "azurefd.net", "windows.net", "amazonaws.com",
+    "googleapis.com", "googleusercontent.com", "appspot.com", "web.app", "firebaseapp.com",
+    "cloudflare.net", "workers.dev", "pages.dev", "r2.dev", "github.io", "githubusercontent.com",
+    "herokuapp.com", "vercel.app", "netlify.app", "b-cdn.net", "cdn77.org", "llnwd.net",
+)
+TWO_PART_TLDS = (
+    "co.uk", "org.uk", "ac.uk", "com.au", "net.au", "co.in", "net.in", "org.in", "gov.in", "ac.in",
+    "edu.in", "co.jp", "com.br", "com.cn", "com.sg", "com.my", "co.za", "co.nz", "com.tr", "com.mx",
+)
+NEVER_LEARN = ("apple.com", "icloud.com", "nextdns.io", "local", "arpa", "in-addr.arpa", "invalid")
+
+
+def site_key(host: str) -> str:
+    """The domain to learn: the registrable domain, or the full host on shared hosting."""
+    host = host.lower().strip(".")
+    if any(host == s or host.endswith("." + s) for s in SHARED_HOSTING):
+        return host
+    parts = host.split(".")
+    n = 3 if ".".join(parts[-2:]) in TWO_PART_TLDS else 2
+    return ".".join(parts[-n:])
+
+
+def tls_probe(host: str, ip: str, iface: str, timeout: float = 4.0) -> str:
+    """'open', 'reset' (connection cut during the handshake), 'sophos' (firewall certificate) or 'error'."""
+    import ssl
+
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(iface))  # IP_BOUND_IF
+        s.connect((ip, 443))
+    except Exception:
+        s.close()
+        return "error"
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        t = ctx.wrap_socket(s, server_hostname=host)
+        der = t.getpeercert(binary_form=True) or b""
+        t.close()
+        return "sophos" if (b"Sophos" in der or b"SOPHOS" in der or b"Cyberoam" in der) else "open"
+    except (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError, BrokenPipeError):
+        return "reset"
+    except ssl.SSLError as e:
+        return "reset" if "EOF" in str(e) or "reset" in str(e).lower() else "error"
+    except Exception:
+        return "error"
+    finally:
+        s.close()
+
+
+def _load_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_json(path: Path, data: dict) -> None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    tmp.chmod(0o644)
+    os.replace(tmp, path)
+
+
+def learned_sites() -> dict:
+    for p in (HELPER_STATE_DIR / "learned-db.json", CONFIG_DIR / "learned-db.json"):
+        if p.exists():
+            return _load_json(p)
+    return {}
+
+
+def publish_learned(db: dict, settings: dict) -> None:
+    forced = settings.get("wifi_domain_suffixes", [])
+    keep = [d for d in db if not any(d == w or d.endswith("." + w) for w in forced)]
+    rules_dir().mkdir(parents=True, exist_ok=True)
+    write_source_ruleset(rules_dir() / "learned.json", keep)
+
+
+class SophosLearner:
+    OPEN_TTL = 3 * 24 * 3600
+    ERROR_TTL = 6 * 3600
+
+    def __init__(self) -> None:
+        self.offset = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+        self.cache = _load_json(PROBE_CACHE)
+        self.db = _load_json(LEARNED_DB)
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+    def new_lookups(self) -> dict[str, str]:
+        """Hosts sing-box resolved since last time, from its log: {host: ip}."""
+        try:
+            size = LOG_PATH.stat().st_size
+        except OSError:
+            return {}
+        if size < self.offset:
+            self.offset = 0  # log was rotated
+        if size - self.offset > 4 * 1024 * 1024:
+            self.offset = size - 4 * 1024 * 1024
+        with open(LOG_PATH, "rb") as f:
+            f.seek(self.offset)
+            chunk = f.read(size - self.offset)
+        self.offset = size
+        out: dict[str, str] = {}
+        for m in DNS_LINE_RE.finditer(chunk.decode("utf-8", "replace")):
+            out[m.group(1).lower()] = m.group(2)
+        return out
+
+    def known(self, key: str, settings: dict) -> bool:
+        lists = (
+            DEFAULT_STEAM_DOMAINS,
+            settings.get("extra_domain_suffixes", []),
+            settings.get("wifi_domain_suffixes", []),
+            [d for c in enabled_categories(settings) for d in CATEGORY_DOMAINS[c]],
+            NEVER_LEARN,
+            list(self.db),
+        )
+        return any(key == d or key.endswith("." + d) for lst in lists for d in lst)
+
+    def step(self, settings: dict, wifi_dev: str, alt_devs: list[str]) -> list[str]:
+        """Probe up to 12 new sites. Returns domains learned in this step."""
+        now = time.time()
+        todo: dict[str, tuple[str, str]] = {}
+        for host, ip in self.new_lookups().items():
+            if "." not in host or host.endswith((".local", ".arpa", ".internal", ".lan")):
+                continue
+            key = site_key(host)
+            if key in todo or self.known(key, settings):
+                continue
+            c = self.cache.get(key)
+            if c:
+                ttl = self.OPEN_TTL if c.get("v") == "open" else self.ERROR_TTL
+                if c.get("v") != "pending" and now - c.get("t", 0) < ttl:
+                    continue
+                if c.get("v") == "pending" and not alt_devs:
+                    continue
+            todo[key] = (host, ip)
+        # Recheck sites seen blocked earlier while no cellular/Proton link was there to confirm.
+        if alt_devs:
+            for key, c in list(self.cache.items()):
+                if c.get("v") == "pending" and key not in todo and c.get("host") and c.get("ip"):
+                    todo[key] = (c["host"], c["ip"])
+        learned = []
+        items = list(todo.items())[:12]
+        futs = {self.pool.submit(tls_probe, h, ip, wifi_dev): (k, h, ip) for k, (h, ip) in items}
+        for fut in concurrent.futures.as_completed(futs):
+            key, host, ip = futs[fut]
+            verdict = fut.result()
+            if verdict in ("open", "error"):
+                self.cache[key] = {"v": verdict, "t": now}
+                continue
+            confirmed = None
+            for dev in alt_devs:
+                if tls_probe(host, ip, dev) == "open":
+                    confirmed = dev
+                    break
+            if confirmed is None and verdict != "sophos":
+                # A reset alone could be the site itself; wait until another link can confirm.
+                self.cache[key] = {"v": "pending", "t": now, "host": host, "ip": ip}
+                continue
+            self.db[key] = {"how": verdict, "host": host, "learned": int(now), "confirmed_via": confirmed}
+            self.cache.pop(key, None)
+            learned.append(key)
+        if learned:
+            _save_json(LEARNED_DB, self.db)
+            publish_learned(self.db, settings)
+            append_splitnet_log(f"learned Sophos-blocked sites (now via cellular/Proton): {', '.join(sorted(learned))}")
+        if items:
+            _save_json(PROBE_CACHE, self.cache)
+        return learned
+
+
+def wifi_doh_ok(settings: dict, wifi_dev: str) -> bool:
+    """Is NextDNS reachable over Wi-Fi? Pinned to NextDNS's IPs so it doesn't depend on DNS working."""
+    ip = (resolve_nextdns_ips() or ["45.90.28.0"])[0]
+    res = run(
+        [
+            "curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "4",
+            "--interface", wifi_dev, "--resolve", f"dns.nextdns.io:443:{ip}",
+            "-H", "accept: application/dns-json",
+            f"https://dns.nextdns.io/{settings['nextdns_id']}?name=example.com&type=A",
+        ],
+        timeout=6,
+    )
+    return res.returncode == 0 and res.stdout.strip() == "200"
+
+
+def cmd_cell_watch(args: argparse.Namespace) -> int:
+    """Runs next to sing-box with the same privileges and keeps the routing in step with reality:
+      - phone plugged in / unplugged      -> Steam moves between cellular and its fallback
+      - Proton VPN connected/disconnected  -> blocked sites move between Proton and cellular
+      - NextDNS unreachable over Wi-Fi     -> general DNS uses NextDNS over cellular/Proton until it's back
+      - new sites blocked by Sophos        -> learned and sent the unblocked way (no restart)
+      - phone shared by Internet Sharing   -> taken out of it, so the phone keeps its internet
+    A change of link state rewrites the config and sends SIGHUP (sing-box reloads, same process).
+    Exits when sing-box exits."""
+    pid = int(args.pid)
+    current = read_mode() or {}
+    applied = current.get("sig", "")
+    pending, seen = None, 0
+    dns_path = current.get("dns", "wifi")
+    doh_fail = doh_ok_n = 0
+    learner = None
+    tick = 0
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        tick += 1
+        rotate_log_if_big()
+        try:
+            settings = load_settings()
+            wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
+            cell_up = cell_link_up(cell_dev)
+            proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
+        except Exception as e:
+            append_splitnet_log(f"watch: check failed: {e}")
+            time.sleep(5)
+            continue
+
+        if tick % 10 == 1:
+            try:
+                fix_tether_sharing()
+            except Exception as e:
+                append_splitnet_log(f"watch: Internet Sharing fix failed: {e}")
+        if tick % 7200 == 0:
+            refresh_rulesets()  # every ~6 h; sing-box reloads changed rule files itself
+
+        # NextDNS over Wi-Fi: two failures in a row switch general DNS to another link, two
+        # successes switch it back. Checked every ~15 s.
+        if tick % 5 == 0:
+            if wifi_doh_ok(settings, wifi_dev):
+                doh_fail, doh_ok_n = 0, doh_ok_n + 1
+            else:
+                doh_fail, doh_ok_n = doh_fail + 1, 0
+            if dns_path == "wifi" and doh_fail >= 2:
+                dns_path = "cellular" if cell_up else ("proton" if proton_dev else "dhcp")
+                append_splitnet_log(f"NextDNS is unreachable over Wi-Fi; DNS now goes via {dns_path}")
+            elif dns_path != "wifi" and doh_ok_n >= 2:
+                dns_path = "wifi"
+                append_splitnet_log("NextDNS works over Wi-Fi again; DNS is back on Wi-Fi")
+        if dns_path == "cellular" and not cell_up or dns_path == "proton" and not proton_dev:
+            dns_path = "cellular" if cell_up else ("proton" if proton_dev else "dhcp")
+
+        if settings.get("learn_blocked", True):
+            try:
+                if learner is None:
+                    learner = SophosLearner()
+                alts = ([cell_dev] if cell_up else []) + ([proton_dev] if proton_dev else [])
+                learner.step(settings, wifi_dev, alts)
+            except Exception as e:
+                append_splitnet_log(f"watch: learning step failed: {e}")
+
+        want = f"cell={cell_dev if cell_up else '-'} proton={proton_dev or '-'} dns={dns_path}"
+        if want == applied:
+            pending, seen = None, 0
+            time.sleep(3)
+            continue
+        if want != pending:
+            pending, seen = want, 1
+            time.sleep(3)
+            continue
+        seen += 1
+        if seen < 2:
+            time.sleep(3)
+            continue
+        use_phone_local = False
+        c_ip = "-"
+        if cell_up:
+            c_ok, c_ip = curl_check("https://api.ipify.org", iface=cell_dev, timeout=4)
+            if not c_ok:
+                # Link is up but no internet yet (hotspot still coming up); try again shortly.
+                cell_up = False
+                want = f"cell=- proton={proton_dev or '-'} dns={dns_path}"
+                if want == applied:
+                    pending, seen = None, 0
+                    time.sleep(5)
+                    continue
+            else:
+                use_phone_local = needs_phone_local_dns(settings, cell_dev, (get_scoped_dns(cell_dev) or [None])[0])
+        ok, msg, meta = write_and_check_config(
+            settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path
+        )
+        if not ok:
+            append_splitnet_log(f"watch: config for [{want}] failed check: {msg}")
+            pending, seen = None, 0
+            time.sleep(10)
+            continue
+        try:
+            os.kill(pid, signal.SIGHUP)
+        except ProcessLookupError:
+            break
+        write_mode(state_record(meta, want))
+        append_splitnet_log(
+            f"links changed [{want}]: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
+            + (f" (cellular IP {c_ip})" if cell_up else "")
+        )
+        applied, pending, seen = want, None, 0
+        time.sleep(3)
+    for path in (WATCH_PID_PATH, MODE_PATH):
+        try:
+            path.unlink()
+        except Exception:
+            pass
+    if learner is not None:
+        _save_json(PROBE_CACHE, learner.cache)
+    return 0
+
+
+def state_record(meta: dict, sig: str) -> dict:
+    return {
+        "sig": sig,
+        "cell": meta["cell_dev"] if meta.get("cell_up") else None,
+        "cell_label": meta.get("cell_label"),
+        "proton": meta.get("proton_dev"),
+        "dns": meta.get("dns_path", "wifi"),
+        "steam": meta["routes"]["steam"],
+        "blocked": meta["routes"]["blocked"],
+        "categories": meta.get("categories", []),
+    }
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    ok, msg, meta = write_and_check_config(settings)
+    if not ok:
+        print(c(f"Config check failed: {msg}", RED))
+        return 1
+
+    wifi_dev = meta["wifi_dev"]
+    cell_dev = meta["cell_dev"]
+    wifi_info = iface_info(wifi_dev)
+    cell_info = iface_info(cell_dev)
+
+    if not wifi_info["active"] or not wifi_info["ipv4"]:
+        print(c(f"Wi-Fi ({wifi_dev}) is not connected. Connect Wi-Fi first.", RED))
+        return 1
+    cell_note = ""
+    if not cell_info["active"] or not cell_info["ipv4"]:
+        cell_note = f"Cellular ({meta['cell_label']} / {cell_dev}) is inactive"
+    elif not has_ifscope_default(cell_dev):
+        cell_note = f"Cellular ({cell_dev}) has no scoped default route yet"
+
+    w_ok, w_ip = curl_check("https://api.ipify.org", iface=wifi_dev, timeout=4)
+    if not w_ok:
+        print(c(f"Pre-flight Wi-Fi ({wifi_dev}) check failed: {w_ip}", RED))
+        return 1
+    c_ok, c_ip = False, "inactive"
+    if not cell_note:
+        c_ok, c_ip = curl_check("https://api.ipify.org", iface=cell_dev, timeout=4)
+        if not c_ok:
+            cell_note = f"Cellular ({cell_dev}) has no internet: {c_ip}"
+    if cell_note:
+        # Start anyway with everything on Wi-Fi; the watcher moves Steam to cellular once the phone is back.
+        ok, msg, meta = write_and_check_config(settings, cell_up=False)
+        if not ok:
+            print(c(f"Config check failed: {msg}", RED))
+            return 1
+
+    if singbox_pid() is not None:
+        print(c("SplitNet is already running.", YELLOW))
+        return 0
+
+    require_sudo(["start"])
+
+    # Running as root from here on.
+    try:
+        fixed = fix_tether_sharing()
+        if fixed:
+            print(c(f"Took {', '.join(fixed)} out of Internet Sharing so the phone keeps its own internet.", YELLOW))
+    except Exception as e:
+        append_splitnet_log(f"Internet Sharing check failed: {e}")
+    refresh_rulesets()
+
+    # If auto cellular DNS mode cannot reach NextDNS DoH over cellular, fall back cleanly to the phone's local resolver
+    use_local = bool(meta.get("cell_up") and needs_phone_local_dns(settings, cell_dev, meta.get("phone_dns")))
+    ok, msg, meta = write_and_check_config(settings, use_phone_local=use_local, cell_up=bool(meta.get("cell_up")))
+    if not ok:
+        print(c(f"Config check failed: {msg}", RED))
+        return 1
+
+    # Keep NextDNS.app active alongside SplitNet: NextDNS.app's NetworkExtension session prevents
+    # macOS SingleHop ODoH from bypassing 172.19.0.1 while SplitNet (ServiceIndex 50) stays resolver #1.
+    nd_state = nextdns_app_status()
+    if nd_state == "Disconnected":
+        run_as_owner(["/usr/sbin/scutil", "--nc", "start", "NextDNS"])
+        for _ in range(16):
+            if nextdns_app_status() == "Connected":
+                break
+            time.sleep(0.25)
+
+    # Rotate log if > 5 MB
+    if LOG_PATH.exists() and LOG_PATH.stat().st_size > 5 * 1024 * 1024:
+        LOG_PATH.unlink()
+
+    with open(LOG_PATH, "a") as logf:
+        proc = subprocess.Popen(
+            [SING_BOX_BIN, "run", "-c", str(CONFIG_PATH)],
+            stdout=logf,
+            stderr=logf,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    LOG_PATH.chmod(0o644)
+    if not IS_ROOT_HELPER:
+        chown_to_owner(LOG_PATH)
+    PID_PATH.write_text(f"{proc.pid}\n")
+    PID_PATH.chmod(0o644)
+    if not IS_ROOT_HELPER:
+        chown_to_owner(PID_PATH)
+
+    port = int(settings.get("clash_api_port", 9090))
+    ready = False
+    for _ in range(25):
+        if proc.poll() is not None:
+            break
+        if clash_get("/version", port=port, timeout=0.5) is not None:
+            ready = True
+            break
+        time.sleep(0.2)
+
+    if not ready:
+        append_splitnet_log("sing-box failed to start before Clash API ready")
+        print(c("sing-box failed to start. Rolling back...", RED))
+        _stop_internal()
+        for line in recent_log_issues(10):
+            print(" ", line)
+        return 1
+
+    # Register session-scoped macOS DNS resolver (172.19.0.2 -> utun19 -> sing-box hijack-dns).
+    # Because splitnet-dns opens SCDynamicStore with kSCDynamicStoreUseSessionKeys, macOS configd
+    # removes the resolver automatically if sing-box or splitnet-dns ever exits or crashes.
+    if DNS_KEEPER_BIN.exists() and not DNS_KEEPER_BIN.is_symlink():
+        with open(LOG_PATH, "a") as logf:
+            dns_proc = subprocess.Popen(
+                [str(DNS_KEEPER_BIN), str(proc.pid), "172.19.0.1", "utun19", "172.19.0.1"],
+                stdout=logf,
+                stderr=logf,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        DNS_PID_PATH.write_text(f"{dns_proc.pid}\n")
+        DNS_PID_PATH.chmod(0o644)
+        if not IS_ROOT_HELPER:
+            chown_to_owner(DNS_PID_PATH)
+        dns_registered = False
+        for _ in range(20):
+            if dns_proc.poll() is not None:
+                break
+            sc = subprocess.run(
+                ["/usr/sbin/scutil"],
+                input="show State:/Network/Service/SplitNet/DNS\n",
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if "172.19.0.1" in sc.stdout:
+                dns_registered = True
+                break
+            time.sleep(0.1)
+        if not dns_registered:
+            append_splitnet_log("Warning: splitnet-dns did not register State:/Network/Service/SplitNet/DNS")
+
+    # Watch the phone link: switch Steam between cellular and Wi-Fi as the iPhone comes and goes.
+    sig = f"cell={cell_dev if meta.get('cell_up') else '-'} proton={meta.get('proton_dev') or '-'} dns=wifi"
+    write_mode(state_record(meta, sig))
+    with open(LOG_PATH, "a") as logf:
+        watch_proc = subprocess.Popen(
+            [sys.executable, str(_SCRIPT_PATH), "cell-watch", str(proc.pid)],
+            stdout=logf,
+            stderr=logf,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    WATCH_PID_PATH.write_text(f"{watch_proc.pid}\n")
+    WATCH_PID_PATH.chmod(0o644)
+    if not IS_ROOT_HELPER:
+        chown_to_owner(WATCH_PID_PATH)
+
+    # Flush macOS DNS cache so NextDNS.app's old resolver isn't reused after switching to utun19
+    run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)
+    run(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3)
+
+    # Post-start safety verification: Wi-Fi & NextDNS MUST still work!
+    post_ip_ok, post_ip = False, ""
+    nd_test: dict = {"ok": False, "error": "not run"}
+    for attempt in range(3):
+        time.sleep(0.7 if attempt == 0 else 0.8)
+        post_ip_ok, post_ip = curl_check("https://api.ipify.org", timeout=5)
+        nd_test = test_nextdns_live(timeout=5)
+        if post_ip_ok and nd_test.get("ok"):
+            break
+
+    if not post_ip_ok or not nd_test.get("ok"):
+        err_line = f"Post-start DNS/Wi-Fi check failed: ipify={post_ip_ok}:{post_ip} nextdns={nd_test}"
+        append_splitnet_log(err_line)
+        print(c("Post-start DNS/Wi-Fi check FAILED! Automatically rolling back so Wi-Fi stays working...", RED))
+        print(f"  {err_line}")
+        _stop_internal()
+        return 1
+
+    steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=6)
+    append_splitnet_log(
+        f"Started cleanly (wifi={w_ip}, cell={c_ip if meta.get('cell_up') else 'down: ' + cell_note}, steam={steam_code})"
+    )
+    print(c("SplitNet started cleanly!", GREEN))
+    print(f"  Wi-Fi ({wifi_dev}):    {w_ip} (post-start IP: {post_ip})")
+    if meta.get("cell_up"):
+        print(f"  Cellular ({cell_dev}): {c_ip} ({meta['cell_label']})")
+    else:
+        print(c(f"  {cell_note}.", YELLOW))
+        print("  Steam uses Wi-Fi for now and moves to cellular by itself once the iPhone is connected.")
+        print("  (Turn on Personal Hotspot; for USB, turn OFF 'Disable unless needed' in System Settings → Network → iPhone USB → Details.)")
+    nd_data = nd_test.get("data", {})
+    print(f"  NextDNS ({settings['nextdns_id'] or 'no profile'}): {nd_data.get('protocol')} via {nd_data.get('server')} (OK)")
+    print(f"  Steam route:     HTTP {steam_code}" if steam_ok else f"  Steam check:     {steam_code}")
+    steam_chk = run(["pgrep", "-f", "steam_osx|Steam.AppBundle"])
+    if steam_chk.returncode == 0 and steam_chk.stdout.strip():
+        print("  Note: Steam is already running — quit (Cmd+Q) and reopen it if old connections stay on Wi-Fi.")
+    return 0
+
+
+def _stop_internal() -> bool:
+    for wpath in (HELPER_STATE_DIR / "cell-watch.pid", CONFIG_DIR / "cell-watch.pid"):
+        if wpath.exists():
+            try:
+                os.kill(int(wpath.read_text().strip()), signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                wpath.unlink()
+            except Exception:
+                pass
+    for mpath in (HELPER_STATE_DIR / "mode", CONFIG_DIR / "mode"):
+        try:
+            mpath.unlink()
+        except Exception:
+            pass
+    pid = singbox_pid()
+    stopped = True
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(25):
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.15)
+                except ProcessLookupError:
+                    break
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            stopped = False
+    for dpath in (HELPER_STATE_DIR / "dns-keeper.pid", CONFIG_DIR / "dns-keeper.pid"):
+        if dpath.exists():
+            try:
+                dpid = int(dpath.read_text().strip())
+                os.kill(dpid, signal.SIGTERM)
+            except Exception:
+                pass
+            try:
+                dpath.unlink()
+            except Exception:
+                pass
+    try:
+        subprocess.run(
+            ["/usr/sbin/scutil"],
+            input=(
+                "remove State:/Network/Service/SplitNet/DNS\n"
+                "remove State:/Network/Service/SplitNet/VPN\n"
+                "remove State:/Network/Service/SplitNet/Proxies\n"
+                "remove State:/Network/Service/SplitNet/IPv4\n"
+                "remove State:/Network/Service/SplitNet\n"
+            ),
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except Exception:
+        pass
+    for ppath in (HELPER_STATE_DIR / "sing-box.pid", CONFIG_DIR / "sing-box.pid"):
+        if ppath.exists():
+            try:
+                ppath.unlink()
+            except Exception:
+                pass
+    need_restore = False
+    for rpath in active_restore_paths():
+        if rpath.exists():
+            need_restore = True
+            try:
+                rpath.unlink()
+            except Exception:
+                pass
+    if need_restore:
+        run_as_owner(["/usr/sbin/scutil", "--nc", "start", "NextDNS"])
+    run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)
+    run(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3)
+    return stopped
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    pid = singbox_pid()
+    if pid is None and not any(p.exists() for p in active_restore_paths()):
+        print("SplitNet is already stopped.")
+        return 0
+    if pid is not None or os.geteuid() != 0:
+        require_sudo(["stop"])
+    _stop_internal()
+    time.sleep(0.5)
+    ok, ip = curl_check("https://api.ipify.org", timeout=5)
+    print(c("SplitNet stopped.", YELLOW) + (f" Normal Wi-Fi active ({ip})." if ok else f" Check Wi-Fi: {ip}"))
+    return 0
+
+
+def gather_snapshot(run_network_checks: bool = True) -> dict:
+    settings = load_settings()
+    wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
+    if not cell_dev:
+        cell_dev = "en7"
+    pid = singbox_pid()
+    running = pid is not None
+    port = int(settings.get("clash_api_port", 9090))
+
+    b1 = net_bytes()
+    time.sleep(1.0)
+    b2 = net_bytes()
+
+    def iface_rates(dev: str) -> dict:
+        r1, t1 = b1.get(dev, (0, 0))
+        r2, t2 = b2.get(dev, (0, 0))
+        info = iface_info(dev)
+        return {
+            "dev": dev,
+            "active": info["active"],
+            "ipv4": info["ipv4"],
+            "ipv6": info["ipv6"],
+            "rx_bps": max(0, r2 - r1),
+            "tx_bps": max(0, t2 - t1),
+            "rx_total": r2,
+            "tx_total": t2,
+        }
+
+    wifi_stats = iface_rates(wifi_dev)
+    cell_stats = iface_rates(cell_dev)
+    cell_stats["label"] = cell_label
+    cell_stats["ifscope_ok"] = has_ifscope_default(cell_dev) if cell_stats["active"] else False
+
+    conns = clash_get("/connections", port=port) if running else None
+    traffic = None
+
+    apps: dict[str, dict] = {}
+    if conns and isinstance(conns.get("connections"), list):
+        for conn in conns["connections"]:
+            meta = conn.get("metadata") or {}
+            proc = meta.get("process") or os.path.basename(meta.get("processPath") or "") or "(kernel/other)"
+            chains = conn.get("chains") or []
+            outbound = chains[0] if chains else "unknown"
+            key = f"{proc}::{outbound}"
+            entry = apps.setdefault(
+                key,
+                {
+                    "process": proc,
+                    "outbound": outbound,
+                    "count": 0,
+                    "download": 0,
+                    "upload": 0,
+                    "hosts": set(),
+                },
+            )
+            entry["count"] += 1
+            entry["download"] += int(conn.get("download") or 0)
+            entry["upload"] += int(conn.get("upload") or 0)
+            host = meta.get("host") or meta.get("destinationIP")
+            if host and len(entry["hosts"]) < 3:
+                entry["hosts"].add(host)
+
+    app_list = []
+    for item in apps.values():
+        app_list.append(
+            {
+                "process": item["process"],
+                "outbound": item["outbound"],
+                "count": item["count"],
+                "download": item["download"],
+                "upload": item["upload"],
+                "hosts": sorted(item["hosts"]),
+            }
+        )
+    app_list.sort(key=lambda x: (x["outbound"] != "cellular-out", -(x["download"] + x["upload"]), -x["count"]))
+
+    issues: list[str] = []
+    checks: dict[str, dict] = {}
+    order = service_order_list()
+    svc_names = [n for n, _ in order]
+    if "Wi-Fi" in svc_names and "iPhone USB" in svc_names:
+        if svc_names.index("Wi-Fi") > svc_names.index("iPhone USB"):
+            issues.append("Service Order: 'iPhone USB' is above 'Wi-Fi' (drag Wi-Fi to top in System Settings → Network)")
+
+    nd_app = nextdns_app_status()
+    if running:
+        sc_dns = run(["scutil", "--dns"], timeout=2)
+        first_ns = ""
+        in_r1 = False
+        for line in sc_dns.stdout.splitlines():
+            s = line.strip()
+            if s == "resolver #1":
+                in_r1 = True
+            elif in_r1 and s.startswith("nameserver[0]"):
+                first_ns = s.split(":", 1)[1].strip()
+                break
+            elif in_r1 and s.startswith("resolver #"):
+                break
+        if first_ns != "172.19.0.1":
+            issues.append(f"SplitNet DNS (172.19.0.1) is not resolver #1 (current: {first_ns or 'none'})")
+    if not cell_stats["active"]:
+        if running:
+            issues.append(
+                f"Cellular ({cell_label} / {cell_dev}) is inactive — Steam is using Wi-Fi until the iPhone reconnects "
+                "(check Hotspot & 'Disable unless needed')"
+            )
+        else:
+            issues.append(f"Cellular ({cell_label} / {cell_dev}) is inactive — check Hotspot & 'Disable unless needed'")
+    elif not cell_stats["ifscope_ok"]:
+        issues.append(f"Cellular ({cell_dev}) lacks an IFSCOPE default route")
+    conflicts = tether_conflicts()
+    if conflicts:
+        issues.append(
+            f"Internet Sharing shares this Mac's connection to the phone ({', '.join(conflicts)}): the phone loses "
+            "internet while plugged in. Start SplitNet (or run `splitnet fix-tether`) to fix it"
+        )
+    proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
+    mode = read_mode() if running else None
+    if running and mode and mode.get("dns") not in (None, "wifi"):
+        issues.append(f"NextDNS is unreachable over Wi-Fi; DNS is going via {mode['dns']} until it recovers")
+    learned = learned_sites()
+
+    if run_network_checks:
+        dhcp_dns = get_dhcp_dns(wifi_dev)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            f_wifi_ip = pool.submit(curl_probe, "https://api.ipify.org", wifi_dev, False, 3.5)
+            f_wifi_ping = pool.submit(ping_probe, wifi_dev, "1.1.1.1", 4)
+            f_wifi_dns = pool.submit(test_udp_dns, wifi_dev, dhcp_dns[0])
+            f_wifi_doh = pool.submit(
+                curl_probe,
+                f"https://dns.nextdns.io/{settings['nextdns_id']}?name=example.com&type=A",
+                wifi_dev,
+                False,
+                3.5,
+            )
+            f_sys_nd = pool.submit(test_nextdns_live, 4.0)
+            if cell_stats["active"]:
+                f_cell_ip = pool.submit(curl_probe, "https://api.ipify.org", cell_dev, False, 6.0)
+                f_cell_ping = pool.submit(ping_probe, cell_dev, "1.1.1.1", 4)
+                f_cell_doh = pool.submit(
+                    curl_probe,
+                    f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
+                    cell_dev,
+                    False,
+                    6.0,
+                )
+                f_cell_nd_live = pool.submit(
+                    test_nextdns_live,
+                    6.0,
+                    cell_dev,
+                    settings["nextdns_id"],
+                )
+                f_st_cell = pool.submit(curl_probe, "https://store.steampowered.com", cell_dev, True, 8.0)
+                f_st_wifi = pool.submit(curl_probe, "https://store.steampowered.com", wifi_dev, True, 3.5)
+            else:
+                f_cell_ip = f_cell_ping = f_cell_doh = f_cell_nd_live = f_st_cell = f_st_wifi = None
+
+        w_ok, w_ip, w_ms = f_wifi_ip.result()
+        checks["wifi_ip"] = {"ok": w_ok, "detail": w_ip, "latency_ms": w_ms}
+        if not w_ok:
+            issues.append(f"Wi-Fi ({wifi_dev}) internet unreachable: {w_ip}")
+
+        checks["wifi_ping"] = f_wifi_ping.result()
+
+        wd_ok, wd_msg = f_wifi_dns.result()
+        checks["wifi_dhcp_dns"] = {"ok": wd_ok, "detail": f"{dhcp_dns[0]} -> {wd_msg}"}
+        if not wd_ok:
+            issues.append(f"Wi-Fi DHCP DNS ({dhcp_dns[0]}) failed: {wd_msg}")
+
+        wdoh_ok, wdoh_msg, wdoh_ms = f_wifi_doh.result()
+        checks["wifi_nextdns"] = {"ok": wdoh_ok, "detail": "OK" if wdoh_ok else wdoh_msg, "latency_ms": wdoh_ms}
+        if not wdoh_ok:
+            issues.append(f"NextDNS DoH over Wi-Fi ({wifi_dev}) failed: {wdoh_msg}")
+
+        if cell_stats["active"] and f_cell_ip is not None:
+            c_ok, c_ip, c_ms = f_cell_ip.result()
+            checks["cell_ip"] = {"ok": c_ok, "detail": c_ip, "latency_ms": c_ms}
+            if not c_ok:
+                issues.append(f"Cellular ({cell_dev}) internet unreachable: {c_ip}")
+
+            checks["cell_ping"] = f_cell_ping.result()
+
+            cdoh_ok, cdoh_msg, cdoh_ms = f_cell_doh.result()
+            checks["cell_nextdns"] = {"ok": cdoh_ok, "detail": f"OK ({cdoh_ms}ms)" if cdoh_ok else cdoh_msg, "latency_ms": cdoh_ms}
+            if not cdoh_ok:
+                issues.append(f"NextDNS DoH over Cellular ({cell_dev}) failed: {cdoh_msg}")
+
+            cnd_live = f_cell_nd_live.result()
+            if cnd_live.get("ok") and isinstance(cnd_live.get("data"), dict):
+                cd = cnd_live["data"]
+                checks["cell_nextdns_live"] = {
+                    "ok": True,
+                    "detail": f"{cd.get('protocol', 'DOH')} via {cd.get('server', 'nextdns')} ({settings['nextdns_id']})",
+                    "latency_ms": cnd_live.get("latency_ms"),
+                    "data": cd,
+                }
+            else:
+                checks["cell_nextdns_live"] = {
+                    "ok": False,
+                    "detail": cnd_live.get("error", "failed"),
+                    "latency_ms": cnd_live.get("latency_ms"),
+                }
+                issues.append(f"Cellular NextDNS ({settings['nextdns_id']}) check failed: {checks['cell_nextdns_live']['detail']}")
+
+            st_cell_ok, st_cell_code, st_cell_ms = f_st_cell.result()
+            checks["steam_cell"] = {
+                "ok": st_cell_ok and st_cell_code in ("200", "301", "302"),
+                "detail": f"HTTP {st_cell_code}" if st_cell_ok else st_cell_code,
+                "latency_ms": st_cell_ms,
+            }
+            if not checks["steam_cell"]["ok"]:
+                issues.append(f"Steam blocked/unreachable even on Cellular ({cell_dev}): {st_cell_code}")
+
+            st_wifi_ok, st_wifi_code, st_wifi_ms = f_st_wifi.result()
+            checks["steam_wifi"] = {
+                "blocked": not (st_wifi_ok and st_wifi_code in ("200", "301", "302")),
+                "detail": f"HTTP {st_wifi_code}" if st_wifi_ok else st_wifi_code,
+                "latency_ms": st_wifi_ms,
+            }
+        else:
+            checks["cell_ip"] = {"ok": False, "detail": "inactive"}
+
+        checks["system_nextdns"] = f_sys_nd.result()
+        if not checks["system_nextdns"].get("ok"):
+            issues.append(f"System NextDNS check failed: {checks['system_nextdns'].get('error', 'not using NextDNS')}")
+
+    return {
+        "running": running,
+        "pid": pid,
+        "mode": mode,
+        "proton": {"connected": bool(proton_dev), "iface": proton_dev},
+        "routes": (
+            {"steam": mode.get("steam"), "blocked": mode.get("blocked"), "dns": mode.get("dns", "wifi")}
+            if mode and "steam" in mode
+            else plan_routes(cell_stats["active"] and cell_stats["ifscope_ok"], proton_dev)
+        ),
+        "categories": enabled_categories(settings),
+        "learned": {"count": len(learned), "recent": sorted(learned, key=lambda d: -learned[d].get("learned", 0))[:8]},
+        "tether_conflicts": conflicts,
+        "helper_ready": helper_passwordless_ready() and helper_is_current(),
+        "nextdns_id": settings["nextdns_id"],
+        "nextdns_app": nd_app,
+        "primary_default": primary_default_dev(),
+        "wifi": wifi_stats,
+        "cellular": cell_stats,
+        "clash_traffic": traffic,
+        "clash_totals": {
+            "download": conns.get("downloadTotal", 0) if conns else 0,
+            "upload": conns.get("uploadTotal", 0) if conns else 0,
+        },
+        "apps": app_list,
+        "rules": {
+            "default_processes": DEFAULT_STEAM_PROCESSES,
+            "default_domains": DEFAULT_STEAM_DOMAINS,
+            "extra_process_names": settings["extra_process_names"],
+            "extra_process_path_regex": settings["extra_process_path_regex"],
+            "extra_domain_suffixes": settings["extra_domain_suffixes"],
+        },
+        "checks": checks,
+        "log_issues": recent_log_issues(5),
+        "issues": issues,
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    snap = gather_snapshot(run_network_checks=not getattr(args, "fast", False))
+    state = c("RUNNING", GREEN + BOLD) if snap["running"] else c("STOPPED (normal Wi-Fi)", YELLOW + BOLD)
+    print(f"{c('SplitNet Status', BOLD)}  [{state}]" + (f"  PID {snap['pid']}" if snap["pid"] else ""))
+    print(f"  NextDNS Profile: {snap['nextdns_id'] or 'none'}   NextDNS.app: {snap['nextdns_app']}   Default Route: {snap['primary_default'] or '?'}")
+    pr = snap["proton"]
+    print(f"  Proton VPN: {c('connected (' + pr['iface'] + ')', GREEN) if pr['connected'] else 'not connected'}")
+    if snap["running"]:
+        r = snap["routes"]
+        names = {"cellular": c("cellular", CYAN), "proton": c("Proton", GREEN), "wifi": c("Wi-Fi (no other link)", YELLOW)}
+        print(f"  Steam goes via:        {names.get(r.get('steam'), r.get('steam'))}")
+        print(
+            f"  Blocked sites go via:  {names.get(r.get('blocked'), r.get('blocked'))}   "
+            f"({', '.join(CATEGORY_LABELS[x] for x in snap['categories'])}, + {snap['learned']['count']} learned)"
+        )
+        if r.get("dns", "wifi") != "wifi":
+            print(f"  DNS (NextDNS) goes via: {c(r['dns'], YELLOW)} (Wi-Fi DoH is failing)")
+    print()
+
+    w = snap["wifi"]
+    ce = snap["cellular"]
+    print(c("Interfaces & Bandwidth (1s live sample)", BOLD))
+    w_state = c("active", GREEN) if w["active"] else c("inactive", RED)
+    c_state = c("active", GREEN) if ce["active"] else c("inactive", RED)
+    print(
+        f"  Wi-Fi    ({w['dev']:<4}) [{w_state}] IP {w['ipv4'] or '-':<15} "
+        f"↓ {fmt_rate(w['rx_bps'])}  ↑ {fmt_rate(w['tx_bps'])}  "
+        f"(total ↓ {fmt_bytes(w['rx_total'])} / ↑ {fmt_bytes(w['tx_total'])})"
+    )
+    print(
+        f"  Cellular ({ce['dev']:<4}) [{c_state}] IP {ce['ipv4'] or '-':<15} "
+        f"↓ {fmt_rate(ce['rx_bps'])}  ↑ {fmt_rate(ce['tx_bps'])}  "
+        f"(total ↓ {fmt_bytes(ce['rx_total'])} / ↑ {fmt_bytes(ce['tx_total'])})  [{ce.get('label', '')}]"
+    )
+
+    if snap["running"]:
+        tot = snap["clash_totals"]
+        print(f"  SplitNet Session Routed: ↓ {fmt_bytes(tot['download'])}  ↑ {fmt_bytes(tot['upload'])}")
+        print()
+        print(c("Active Apps (Live Connections)", BOLD))
+        if not snap["apps"]:
+            print("  (no active connections right now)")
+        else:
+            for a in snap["apps"][:15]:
+                tag = c("CELL", CYAN + BOLD) if a["outbound"] == "cellular-out" else c("WIFI", GREEN)
+                hosts = ", ".join(a["hosts"])
+                print(
+                    f"  [{tag}] {a['process']:<22} {a['count']:>2} conn  "
+                    f"↓ {fmt_bytes(a['download']):>9}  ↑ {fmt_bytes(a['upload']):>9}  {DIM}{hosts}{RESET}"
+                )
+
+    if snap["checks"]:
+        print()
+        print(c("Connectivity, DNS & Block Checks", BOLD))
+        ch = snap["checks"]
+        for label, key in (
+            ("Wi-Fi Internet", "wifi_ip"),
+            ("Wi-Fi Ping (1.1.1.1)", "wifi_ping"),
+            ("Wi-Fi DHCP DNS", "wifi_dhcp_dns"),
+            ("Wi-Fi NextDNS DoH", "wifi_nextdns"),
+            ("Cellular Internet", "cell_ip"),
+            ("Cellular Ping (1.1.1.1)", "cell_ping"),
+            ("Cellular NextDNS DoH", "cell_nextdns"),
+            ("Cellular NextDNS Live", "cell_nextdns_live"),
+            ("Steam via Cellular", "steam_cell"),
+        ):
+            if key in ch:
+                mark = c("OK", GREEN) if ch[key]["ok"] else c("FAIL", RED)
+                print(f"  {label:<24} [{mark}]  {ch[key]['detail']}")
+        if "steam_wifi" in ch:
+            sw = ch["steam_wifi"]
+            msg = c("BLOCKED (expected — Wi-Fi blocks Steam)", YELLOW) if sw["blocked"] else c(f"OPEN ({sw['detail']})", GREEN)
+            print(f"  {'Steam via Wi-Fi':<24} [{msg}]")
+        if "system_nextdns" in ch:
+            sn = ch["system_nextdns"]
+            if sn.get("ok"):
+                d = sn["data"]
+                print(
+                    f"  {'System DNS (NextDNS)':<24} [{c('OK', GREEN)}]  "
+                    f"{d.get('protocol')} via {d.get('server')} (exit IP {d.get('srcIP')})"
+                )
+            else:
+                print(f"  {'System DNS (NextDNS)':<24} [{c('FAIL', RED)}]  {sn.get('error')}")
+
+    print()
+    if snap["issues"]:
+        print(c("Issues Detected:", RED + BOLD))
+        for iss in snap["issues"]:
+            print(f"  • {iss}")
+    else:
+        print(c("Issues Detected: None — everything looks healthy!", GREEN + BOLD))
+
+    if snap["log_issues"]:
+        print()
+        print(c("Recent Log Warnings/Errors:", YELLOW))
+        for line in snap["log_issues"]:
+            print(f"  {DIM}{line}{RESET}")
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    try:
+        while True:
+            snap = gather_snapshot(run_network_checks=False)
+            if use_color():
+                sys.stdout.write("\033[2J\033[H")
+            state = c("RUNNING", GREEN + BOLD) if snap["running"] else c("STOPPED", YELLOW + BOLD)
+            w, ce = snap["wifi"], snap["cellular"]
+            print(f"{c('SplitNet Live Monitor', BOLD)}  [{state}]  (Ctrl+C to exit)")
+            print(
+                f"  Wi-Fi    ({w['dev']}): ↓ {fmt_rate(w['rx_bps'])}  ↑ {fmt_rate(w['tx_bps'])}"
+                f"   (total ↓ {fmt_bytes(w['rx_total'])} / ↑ {fmt_bytes(w['tx_total'])})"
+            )
+            print(
+                f"  Cellular ({ce['dev']}): ↓ {fmt_rate(ce['rx_bps'])}  ↑ {fmt_rate(ce['tx_bps'])}"
+                f"   (total ↓ {fmt_bytes(ce['rx_total'])} / ↑ {fmt_bytes(ce['tx_total'])})"
+            )
+            if snap["running"]:
+                tot = snap["clash_totals"]
+                print(f"  Routed Totals:  ↓ {fmt_bytes(tot['download'])}  ↑ {fmt_bytes(tot['upload'])}")
+                print("\nActive Apps:")
+                for a in snap["apps"][:15]:
+                    tag = c("CELL", CYAN + BOLD) if a["outbound"] == "cellular-out" else c("WIFI", GREEN)
+                    print(
+                        f"  [{tag}] {a['process']:<22} {a['count']:>2} conn  "
+                        f"↓ {fmt_bytes(a['download']):>9}  ↑ {fmt_bytes(a['upload']):>9}  {', '.join(a['hosts'])}"
+                    )
+            if snap["issues"]:
+                print(c("\nWarnings:", RED))
+                for iss in snap["issues"]:
+                    print(f"  • {iss}")
+            sys.stdout.flush()
+    except KeyboardInterrupt:
+        print()
+        return 0
+
+
+def cmd_apps(args: argparse.Namespace) -> int:
+    s = load_settings()
+    print(c("Default Cellular Apps & Paths:", BOLD))
+    print("  Processes:", ", ".join(DEFAULT_STEAM_PROCESSES))
+    print("  Paths:    ", ", ".join(DEFAULT_STEAM_PATH_REGEX))
+    print("  Domains:  ", ", ".join(DEFAULT_STEAM_DOMAINS[:8]), f"(+{len(DEFAULT_STEAM_DOMAINS)-8} more)")
+    print()
+    print(c("Custom Cellular Rules (~/.config/sing-box/custom-apps.json):", BOLD))
+    print("  extra_process_names:     ", s["extra_process_names"])
+    print("  extra_process_path_regex:", s["extra_process_path_regex"])
+    print("  extra_domain_suffixes:   ", s["extra_domain_suffixes"])
+    return 0
+
+
+def resolve_app_target(target: str) -> tuple[str | None, str | None]:
+    p = Path(target).expanduser()
+    if p.exists() and p.suffix == ".app":
+        plist_path = p / "Contents" / "Info.plist"
+        proc_name = None
+        if plist_path.exists():
+            try:
+                with open(plist_path, "rb") as f:
+                    pl = plistlib.load(f)
+                proc_name = pl.get("CFBundleExecutable")
+            except Exception:
+                pass
+        escaped = re.escape(str(p.resolve()))
+        return proc_name, f"^{escaped}/.*"
+    return target, None
+
+
+def cmd_add_app(args: argparse.Namespace) -> int:
+    s = load_settings()
+    proc, regex = resolve_app_target(args.target)
+    if proc and proc not in s["extra_process_names"]:
+        s["extra_process_names"].append(proc)
+    if regex and regex not in s["extra_process_path_regex"]:
+        s["extra_process_path_regex"].append(regex)
+    save_settings(s)
+    ok, msg, _ = write_and_check_config(s)
+    if not ok:
+        print(c(f"Config validation failed: {msg}", RED))
+        return 1
+    print(c(f"Added cellular rule: process={proc} path_regex={regex}", GREEN))
+    if singbox_pid() is not None:
+        print("Restart SplitNet (`splitnet restart` or Menu Bar → Restart) to apply.")
+    return 0
+
+
+def cmd_remove_app(args: argparse.Namespace) -> int:
+    s = load_settings()
+    t = args.target
+    s["extra_process_names"] = [x for x in s["extra_process_names"] if x != t]
+    s["extra_process_path_regex"] = [x for x in s["extra_process_path_regex"] if t not in x]
+    save_settings(s)
+    ok, msg, _ = write_and_check_config(s)
+    if not ok:
+        print(c(f"Config validation failed: {msg}", RED))
+        return 1
+    print(c(f"Removed custom app rules matching '{t}'.", GREEN))
+    return 0
+
+
+def cmd_add_domain(args: argparse.Namespace) -> int:
+    s = load_settings()
+    dom = args.domain.strip().lstrip(".").lower()
+    if dom and dom not in s["extra_domain_suffixes"]:
+        s["extra_domain_suffixes"].append(dom)
+    save_settings(s)
+    ok, msg, _ = write_and_check_config(s)
+    if not ok:
+        print(c(f"Config validation failed: {msg}", RED))
+        return 1
+    print(c(f"Added cellular domain suffix: {dom}", GREEN))
+    return 0
+
+
+def cmd_remove_domain(args: argparse.Namespace) -> int:
+    s = load_settings()
+    dom = args.domain.strip().lstrip(".").lower()
+    s["extra_domain_suffixes"] = [x for x in s["extra_domain_suffixes"] if x != dom]
+    save_settings(s)
+    ok, msg, _ = write_and_check_config(s)
+    if not ok:
+        print(c(f"Config validation failed: {msg}", RED))
+        return 1
+    print(c(f"Removed cellular domain suffix: {dom}", GREEN))
+    return 0
+
+
+def cmd_fix_tether(args: argparse.Namespace) -> int:
+    bad = tether_conflicts()
+    if not bad:
+        print(c("Internet Sharing is not sharing to any phone interface. Nothing to fix.", GREEN))
+        return 0
+    if os.geteuid() != 0:
+        if helper_passwordless_ready() and helper_is_current():
+            os.execvp("sudo", ["sudo", "-n", str(HELPER_CTL_PATH), "fix-tether"])
+        os.execvp("sudo", ["sudo", str(_SCRIPT_PATH), "fix-tether"])
+    fixed = fix_tether_sharing()
+    print(c(f"Internet Sharing no longer shares to {', '.join(fixed)}. Unplug and replug the phone.", GREEN))
+    return 0
+
+
+def cmd_learned(args: argparse.Namespace) -> int:
+    db = learned_sites()
+    if not db:
+        print("No sites learned yet. While SplitNet runs, sites Sophos blocks on Wi-Fi are added here.")
+        return 0
+    print(c(f"Sites learned as blocked on Wi-Fi ({len(db)}):", BOLD))
+    for d, info in sorted(db.items(), key=lambda kv: -kv[1].get("learned", 0)):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(info.get("learned", 0)))
+        how = {"sophos": "Sophos certificate", "reset": "connection reset"}.get(info.get("how"), info.get("how"))
+        print(f"  {d:<34} {when}  {how}" + (f", works via {info['confirmed_via']}" if info.get("confirmed_via") else ""))
+    forced = load_settings().get("wifi_domain_suffixes", [])
+    if forced:
+        print(c("Always kept on Wi-Fi:", BOLD), ", ".join(forced))
+    return 0
+
+
+def cmd_keep_on_wifi(args: argparse.Namespace) -> int:
+    s = load_settings()
+    dom = args.domain.strip().lstrip(".").lower()
+    lst = s["wifi_domain_suffixes"]
+    if args.undo:
+        s["wifi_domain_suffixes"] = [x for x in lst if x != dom]
+        msg = f"{dom} may be routed off Wi-Fi again."
+    else:
+        if dom not in lst:
+            lst.append(dom)
+        msg = f"{dom} now always stays on Wi-Fi (even if learned or in a category)."
+    save_settings(s)
+    ok, err, _ = write_and_check_config(s)
+    if not ok:
+        print(c(f"Config check failed: {err}", RED))
+        return 1
+    print(c(msg, GREEN) + (" Restart SplitNet to apply." if singbox_pid() else ""))
+    return 0
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    """Check sites over each link: is it blocked on Wi-Fi?"""
+    settings = load_settings()
+    wifi_dev, cell_dev, _ = detect_interfaces(settings)
+    links = [("Wi-Fi", wifi_dev)]
+    if cell_link_up(cell_dev):
+        links.append(("Cellular", cell_dev))
+    pdev = detect_proton()
+    if pdev:
+        links.append(("Proton", pdev))
+    words = {"open": c("open", GREEN), "sophos": c("BLOCKED (Sophos page)", RED), "reset": c("BLOCKED (reset)", RED), "error": c("no answer", YELLOW)}
+    for host in args.hosts:
+        host = host.replace("https://", "").replace("http://", "").split("/")[0]
+        try:
+            ip = socket.gethostbyname(host)
+        except Exception as e:
+            print(f"{host}: cannot resolve ({e})")
+            continue
+        res = "   ".join(f"{name}: {words[tls_probe(host, ip, dev)]}" for name, dev in links)
+        print(f"{host:<30} {res}")
+    return 0
+
+
+def export_rules() -> dict:
+    """The routing lists in a neutral form, used by the Windows script."""
+    return {
+        "generated_by": f"splitnet {SPLITNET_BUILD}",
+        "steam": {"domains": DEFAULT_STEAM_DOMAINS},
+        "categories": {
+            cat: {
+                "label": CATEGORY_LABELS[cat],
+                "domains": CATEGORY_DOMAINS[cat],
+                "rule_sets": [{"tag": t, "url": RULESET_URL.format(name=n)} for t, (cc, n) in CATEGORY_RULESETS.items() if cc == cat],
+            }
+            for cat in CATEGORY_LABELS
+        },
+    }
+
+
+# Windows has no Python by default, so the Windows script fills in a ready-made sing-box config.
+# Tokens: __WIFI__ / __CELL__ / __PROTON__ are adapter names (the script uses the Wi-Fi name for a
+# link that isn't there), __STEAM_VIA__ / __BLOCKED_VIA__ are outbound tags, __DOH_HOST__ /
+# __DOH_PATH__ pick the DNS-over-HTTPS server, __SECRET__ protects the local stats API.
+WINDOWS_STEAM_PROCESSES = ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe", "gameoverlayui.exe"]
+WINDOWS_STEAM_PATH_REGEX = [r"(?i)\\steamapps\\common\\", r"(?i)\\Steam\\"]
+WINDOWS_APP_PROCESSES = {
+    "games": ["EpicGamesLauncher.exe", "EpicWebHelper.exe", "itch.exe", "butler.exe", "RobloxPlayerBeta.exe",
+              "RobloxStudioBeta.exe", "Battle.net.exe", "EADesktop.exe", "GalaxyClient.exe", "upc.exe",
+              "RiotClientServices.exe", "Minecraft.exe", "MinecraftLauncher.exe", "prismlauncher.exe"],
+    "streaming": ["stremio.exe", "stremio-runtime.exe", "stremio-shell-ng.exe", "vlc.exe", "mpv.exe",
+                  "Plex.exe", "kodi.exe", "PopcornTime.exe"],
+    "torrents": ["qbittorrent.exe", "transmission-qt.exe", "deluge.exe", "tixati.exe", "BiglyBT.exe", "Motrix.exe"],
+}
+WINDOWS_APP_PATH_REGEX = {
+    "games": [r"(?i)\\Epic Games\\", r"(?i)\\itch\\apps\\", r"(?i)\\Roblox\\Versions\\"],
+}
+
+
+def export_windows_config() -> dict:
+    cats = list(CATEGORY_LABELS)
+    domains = sorted({d for c in cats for d in CATEGORY_DOMAINS[c]})
+    procs = sorted({p for c in cats for p in WINDOWS_APP_PROCESSES.get(c, [])})
+    paths = [r for c in cats for r in WINDOWS_APP_PATH_REGEX.get(c, [])]
+    remote = [
+        {"tag": tag, "type": "remote", "format": "binary", "url": RULESET_URL.format(name=name),
+         "download_detour": "blocked-via", "update_interval": "72h"}
+        for tag, (cat, name) in CATEGORY_RULESETS.items()
+    ]
+    blocked_sets = ["curated"] + [r["tag"] for r in remote]
+    wifi_local = LOCAL_DOMAINS + CAPTIVE_DOMAINS + ["msftconnecttest.com", "msftncsi.com"]
+    direct = lambda tag, iface: {"type": "direct", "tag": tag, "bind_interface": iface}
+    return {
+        "log": {"level": "info", "timestamp": True},
+        "dns": {
+            "servers": [
+                {"tag": "local", "type": "local"},
+                {"tag": "doh-wifi", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
+                 "domain_resolver": "local", "detour": "wifi-out"},
+                {"tag": "doh-blocked", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
+                 "domain_resolver": "local", "detour": "blocked-via"},
+                {"tag": "doh-steam", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
+                 "domain_resolver": "local", "detour": "steam-via"},
+            ],
+            "rules": [
+                {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
+                {"domain_suffix": wifi_local, "server": "local"},
+                {"domain_suffix": DEFAULT_STEAM_DOMAINS, "server": "doh-steam"},
+                {"rule_set": blocked_sets, "server": "doh-blocked"},
+            ],
+            "final": "doh-wifi",
+            "strategy": "ipv4_only",
+        },
+        "inbounds": [{
+            "type": "tun", "tag": "tun-in", "interface_name": "SplitNet", "address": ["172.19.0.1/30"],
+            "mtu": 1500, "auto_route": True, "strict_route": True, "stack": "mixed",
+        }],
+        "outbounds": [
+            direct("wifi-out", "__WIFI__"),
+            direct("cellular-out", "__CELL__"),
+            direct("proton-out", "__PROTON__"),
+            {"type": "selector", "tag": "steam-via", "outbounds": ["cellular-out", "proton-out", "wifi-out"],
+             "default": "__STEAM_VIA__"},
+            {"type": "selector", "tag": "blocked-via", "outbounds": ["proton-out", "cellular-out", "wifi-out"],
+             "default": "__BLOCKED_VIA__"},
+        ],
+        "route": {
+            "rules": [
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"ip_is_private": True, "outbound": "wifi-out"},
+                {"domain_suffix": wifi_local, "outbound": "wifi-out"},
+                {"process_name": WINDOWS_STEAM_PROCESSES, "outbound": "steam-via"},
+                {"process_path_regex": WINDOWS_STEAM_PATH_REGEX, "outbound": "steam-via"},
+                {"domain_suffix": DEFAULT_STEAM_DOMAINS, "outbound": "steam-via"},
+                {"process_name": procs, "outbound": "blocked-via"},
+                {"process_path_regex": paths, "outbound": "blocked-via"},
+                {"rule_set": blocked_sets, "outbound": "blocked-via"},
+            ],
+            "rule_set": [{"tag": "curated", "type": "inline", "rules": [{"domain_suffix": domains}]}] + remote,
+            "find_process": True,
+            "auto_detect_interface": True,
+            "default_domain_resolver": {"server": "local"},
+            "final": "wifi-out",
+        },
+        "experimental": {
+            "cache_file": {"enabled": True},
+            "clash_api": {"external_controller": "127.0.0.1:9090", "secret": "__SECRET__"},
+        },
+    }
+
+
+def cmd_install_helper(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", str(Path(__file__).resolve()), "install-helper"])
+
+    HELPER_CTL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    os.chown(HELPER_CTL_PATH.parent, 0, 0)
+    HELPER_CTL_PATH.parent.chmod(0o755)
+
+    HELPER_STATE_DIR.mkdir(parents=True, exist_ok=True)
+    os.chown(HELPER_STATE_DIR, 0, 0)
+    HELPER_STATE_DIR.chmod(0o755)
+
+    src = Path(__file__).resolve().read_text()
+    src = re.sub(r'^DEFAULT_OWNER = .*$', f'DEFAULT_OWNER = {OWNER_USER!r}', src, count=1, flags=re.MULTILINE)
+    tmp_ctl = HELPER_CTL_PATH.with_name(".splitnet-ctl.tmp")
+    tmp_ctl.write_text(src)
+    os.chown(tmp_ctl, 0, 0)
+    tmp_ctl.chmod(0o755)
+    os.replace(tmp_ctl, HELPER_CTL_PATH)
+
+    if not USER_DNS_KEEPER.exists() or USER_DNS_KEEPER.is_symlink():
+        print(c(f"Missing or invalid DNS helper binary: {USER_DNS_KEEPER}", RED))
+        return 1
+    tmp_dns = HELPER_DNS_PATH.with_name(".splitnet-dns.tmp")
+    tmp_dns.write_bytes(USER_DNS_KEEPER.read_bytes())
+    os.chown(tmp_dns, 0, 0)
+    tmp_dns.chmod(0o755)
+    os.replace(tmp_dns, HELPER_DNS_PATH)
+
+    SUDOERS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    rule = (
+        f"{OWNER_USER} ALL=(root) NOPASSWD: "
+        f"{HELPER_CTL_PATH} start, {HELPER_CTL_PATH} stop, {HELPER_CTL_PATH} restart, {HELPER_CTL_PATH} fix-tether\n"
+    )
+    tmp_sudo = HELPER_STATE_DIR / ".sudoers.tmp"
+    tmp_sudo.write_text(rule)
+    tmp_sudo.chmod(0o440)
+    chk = run(["/usr/sbin/visudo", "-cf", str(tmp_sudo)], timeout=5)
+    if chk.returncode != 0:
+        tmp_sudo.unlink(missing_ok=True)
+        print(c(f"visudo validation failed: {chk.stderr or chk.stdout}", RED))
+        return 1
+    os.chown(tmp_sudo, 0, 0)
+    os.replace(tmp_sudo, SUDOERS_PATH)
+    print(c("Installed root-owned SplitNet helper (future Start/Stop needs no password).", GREEN))
+    return 0
+
+
+def cmd_uninstall_helper(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", str(Path(__file__).resolve()), "uninstall-helper"])
+    for p in (SUDOERS_PATH, HELPER_CTL_PATH, HELPER_DNS_PATH):
+        if p.exists():
+            p.unlink()
+    if HELPER_STATE_DIR.exists():
+        shutil.rmtree(HELPER_STATE_DIR, ignore_errors=True)
+    print(c("Removed SplitNet passwordless helper.", YELLOW))
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="splitnet", description="Wi-Fi + Cellular split router controller")
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_stat = sub.add_parser("status", help="Show status, bandwidth, active apps, and block/health checks")
+    p_stat.add_argument("--fast", action="store_true", help="Skip external HTTP/DNS probes")
+    sub.add_parser("watch", help="Live 1s terminal monitor for bandwidth and active apps")
+    sub.add_parser("start", help="Start SplitNet split router")
+    sub.add_parser("stop", help="Stop SplitNet and restore normal NextDNS")
+    sub.add_parser("restart", help="Restart SplitNet")
+    sub.add_parser("sync", help="Regenerate and validate sing-box config")
+    sub.add_parser("apps", help="List apps/domains routed to cellular")
+    sub.add_parser("install-helper", help="One-time install of root helper so Start/Stop needs no password")
+    sub.add_parser("uninstall-helper", help="Remove root helper and restore password prompt")
+    sub.add_parser("helper-status", help="Print helper installation status as JSON")
+    p_watch = sub.add_parser("cell-watch", help="Internal: started by 'start' to follow the phone link")
+    p_watch.add_argument("pid", type=int)
+
+    p_add = sub.add_parser("add-app", help="Route an app (.app bundle or process name) over cellular")
+    p_add.add_argument("target")
+    p_rem = sub.add_parser("remove-app", help="Remove a custom app from cellular routing")
+    p_rem.add_argument("target")
+    p_dom = sub.add_parser("add-domain", help="Route a domain suffix (and its DNS) over cellular")
+    p_dom.add_argument("domain")
+    p_rdom = sub.add_parser("remove-domain", help="Remove a custom domain suffix from cellular routing")
+    p_rdom.add_argument("domain")
+
+    sub.add_parser("fix-tether", help="Stop Internet Sharing from sharing this Mac's connection back to the phone")
+    sub.add_parser("learned", help="List sites learned as blocked on Wi-Fi")
+    p_kw = sub.add_parser("keep-on-wifi", help="Always keep a domain on Wi-Fi (or --undo)")
+    p_kw.add_argument("domain")
+    p_kw.add_argument("--undo", action="store_true")
+    p_pr = sub.add_parser("probe", help="Check whether sites are blocked on Wi-Fi / open on cellular and Proton")
+    p_pr.add_argument("hosts", nargs="+")
+    sub.add_parser("export-rules", help="Print the built-in routing lists as JSON (shared/rules.json)")
+    sub.add_parser("refresh-rules", help="Download the category lists now")
+    sub.add_parser("export-windows", help="Print the Windows sing-box config template (windows/config.template.json)")
+
+    p_json = sub.add_parser("json", help="Print status snapshot as JSON")
+    p_json.add_argument("--checks", action="store_true", help="Include active network/block checks")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "status":
+        return cmd_status(args)
+    if cmd == "watch":
+        return cmd_watch(args)
+    if cmd == "start":
+        return cmd_start(args)
+    if cmd == "stop":
+        return cmd_stop(args)
+    if cmd == "restart":
+        if os.geteuid() != 0:
+            require_sudo(["restart"])
+        _stop_internal()
+        time.sleep(0.4)
+        return cmd_start(args)
+    if cmd == "cell-watch":
+        return cmd_cell_watch(args)
+    if cmd == "install-helper":
+        return cmd_install_helper(args)
+    if cmd == "uninstall-helper":
+        return cmd_uninstall_helper(args)
+    if cmd == "helper-status":
+        pw = helper_passwordless_ready()
+        cur = helper_is_current()
+        print(json.dumps({
+            "installed": HELPER_CTL_PATH.exists(),
+            "passwordless": pw,
+            "up_to_date": cur,
+            "helper_ready": pw and cur,
+        }))
+        return 0
+    if cmd == "sync":
+        ok, msg, meta = write_and_check_config()
+        print(
+            f"Sync {'OK' if ok else 'FAILED'}: {msg} (wifi={meta['wifi_dev']} cell={meta['cell_dev']} "
+            f"cell_up={meta['cell_up']} dhcp_dns={meta['wifi_dns']})"
+        )
+        return 0 if ok else 1
+    if cmd == "apps":
+        return cmd_apps(args)
+    if cmd == "add-app":
+        return cmd_add_app(args)
+    if cmd == "remove-app":
+        return cmd_remove_app(args)
+    if cmd == "add-domain":
+        return cmd_add_domain(args)
+    if cmd == "remove-domain":
+        return cmd_remove_domain(args)
+    if cmd == "fix-tether":
+        return cmd_fix_tether(args)
+    if cmd == "learned":
+        return cmd_learned(args)
+    if cmd == "keep-on-wifi":
+        return cmd_keep_on_wifi(args)
+    if cmd == "probe":
+        return cmd_probe(args)
+    if cmd == "export-windows":
+        print(json.dumps(export_windows_config(), indent=2))
+        return 0
+    if cmd == "export-rules":
+        print(json.dumps(export_rules(), indent=2))
+        return 0
+    if cmd == "refresh-rules":
+        print("Updated: " + (", ".join(refresh_rulesets(force=True)) or "nothing (download failed, old copies kept)"))
+        return 0
+    if cmd == "json":
+        snap = gather_snapshot(run_network_checks=args.checks)
+        print(json.dumps(snap))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

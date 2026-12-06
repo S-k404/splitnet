@@ -1,0 +1,158 @@
+# SplitNet
+
+Use Wi-Fi and your phone's mobile data at the same time on a Mac (or a Windows PC).
+
+Everyday traffic stays on Wi-Fi. Steam, and anything the Wi-Fi network blocks (games, game stores,
+gambling, streaming and torrent sites and apps), goes out through the phone instead. If Proton VPN
+is connected, the blocked stuff goes through Proton, but Steam always stays on the phone.
+
+It is built on [sing-box](https://github.com/SagerNet/sing-box): a local TUN adapter decides, per
+connection, which network to send it out on. It is not a VPN service; nothing leaves your machine
+except your own traffic on your own links.
+
+## What goes where
+
+| Traffic | Phone connected | Phone and Proton connected | Only Proton | Neither |
+|---|---|---|---|---|
+| Steam (client, downloads, games, Wine/CrossOver games) | phone | **phone** | Proton | Wi-Fi |
+| Sites and apps the Wi-Fi blocks | phone | Proton | Proton | Wi-Fi |
+| Everything else, plus LAN, printers and the captive portal | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
+
+Plugging the phone in or out, or turning Proton on or off, switches the routes within a few seconds
+without dropping your other connections. SplitNet reloads its config in place instead of restarting.
+
+To send *everything* through Proton when it's connected (Steam still stays on the phone), set
+`"proton_scope": "all"` in your settings.
+
+### How it decides what's blocked
+
+Four layers, all of which send matching sites **and their DNS lookups** over the alternate link:
+
+1. **Category lists** from [sing-geosite](https://github.com/SagerNet/sing-geosite): games, game
+   download platforms, Twitch and public torrent trackers. They're refreshed every three days, and the
+   last good copy is kept if a download fails.
+2. **A built-in list** of stores, launchers, gambling, streaming and tracker sites that those lists
+   miss, such as itch.io, Epic, GOG, bet365, Stremio and Prime Video (see `shared/rules.json`).
+3. **Apps by location**, so browser-less traffic and helper processes match too. Examples: Epic
+   Games Launcher, Roblox, Prism Launcher, PlayCover, Stremio and its streaming server, VLC, IINA,
+   qBittorrent and Transmission.
+4. **Learning.** While SplitNet runs it watches which sites you open. If a site fails on Wi-Fi with a
+   connection reset or a firewall's block-page certificate (Sophos, for example) and works over the
+   phone or Proton, it's added to the list. The next reload of that tab goes the other way. A site that
+   only *resets* is added only after the other link confirms it opens, so a flaky server isn't
+   mistaken for a block.
+
+Turn whole categories off in settings (`"categories": {"gambling": false}`), or keep one site on
+Wi-Fi with `splitnet keep-on-wifi example.com`.
+
+### DNS
+
+- NextDNS over HTTPS when you set a profile ID; each link uses its own copy, so a blocked site's
+  lookup goes over the same link as the site.
+- If NextDNS stops answering over Wi-Fi (twice in a row), lookups move to the phone, then Proton, then
+  the Wi-Fi's own DNS. They move back when Wi-Fi recovers.
+- Campus and local names use the Wi-Fi's DHCP DNS, so intranet sites and the login portal keep
+  working.
+- The NextDNS app can stay connected alongside SplitNet.
+
+### The phone keeps its own internet
+
+If macOS **Internet Sharing** lists the phone's USB adapter, the Mac shares its connection *back* to
+the phone and the phone loses internet. SplitNet removes phone adapters from Internet Sharing when it
+starts, and checks again every 10 seconds. `splitnet fix-tether` does the same by hand. Internet
+Sharing to other devices (for example over Ethernet) is left alone.
+
+## Phones and computers
+
+| | iPhone | Android |
+|---|---|---|
+| **Mac**, USB | Works. Turn on Personal Hotspot, plug in, and trust the Mac. | Works with phones that tether over **NCM** (most Pixel, Samsung and other Android 11+ phones). Older RNDIS-only phones need Bluetooth tethering instead. |
+| **Mac**, Bluetooth | Works (Bluetooth PAN), but slower. | Works (Bluetooth tethering), but slower. |
+| **Windows**, USB | Works once Apple's driver is installed (from the **Apple Devices** app or iTunes). The adapter is *Apple Mobile Device Ethernet*. | Works natively over RNDIS (*Remote NDIS based Internet Sharing Device*). |
+| **Windows**, Bluetooth | Works (*Bluetooth Device (Personal Area Network)*). | Works. |
+
+A phone's Wi-Fi hotspot can't be used at the same time as the Wi-Fi network on a single Wi-Fi card.
+Use USB or Bluetooth instead.
+
+## macOS
+
+Needs macOS 14 or later, Xcode (or the Command Line Tools), and `brew install sing-box`.
+
+```bash
+./install.sh                                   # CLI, DNS helper and menu bar app, all for your user
+sudo ~/.local/bin/splitnet install-helper      # once: Start/Stop then never ask for a password
+open ~/Applications/SplitNet.app
+```
+
+Put your NextDNS profile ID in `~/.config/sing-box/custom-apps.json` (`"nextdns_id"`). Without one,
+lookups still go over NextDNS's encrypted DNS, just without your profile's filtering.
+
+Phone settings on the Mac: in *System Settings → Network → iPhone USB → Details*, turn **Disable
+unless needed** off. In *Set Service Order*, keep Wi-Fi above the phone.
+
+### Menu bar app
+
+- Live upload and download speeds per link, with a 60-second graph.
+- Ping, jitter and loss for each link.
+- Which apps are using which link: **WI-FI**, **CELL** or **VPN**.
+- Where Steam and blocked sites go right now, whether Proton is connected, and how many sites were
+  learned. Hover to see which.
+- Start/Stop, plus custom app and domain rules.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `splitnet start` / `stop` / `restart` | Turn routing on or off. Stop puts everything back on plain Wi-Fi. |
+| `splitnet status` | Links, routes, DNS, active apps and any problems. |
+| `splitnet watch` | Live speeds and apps in the terminal. |
+| `splitnet probe <site>…` | Is a site blocked on Wi-Fi, and does it open over the phone or Proton? |
+| `splitnet learned` | Sites learned as blocked. |
+| `splitnet keep-on-wifi <domain>` | Never send this domain over the phone (`--undo` to remove). |
+| `splitnet add-app <App.app or name>` / `remove-app` | Send an app over the phone. |
+| `splitnet add-domain <domain>` / `remove-domain` | Send a domain over the phone. |
+| `splitnet fix-tether` | Stop sharing the Mac's connection back to the phone. |
+| `splitnet refresh-rules` | Download the category lists now. |
+
+### Settings (`~/.config/sing-box/custom-apps.json`)
+
+See `config/custom-apps.example.json`. Main keys:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `nextdns_id` | `""` | NextDNS profile ID. Empty means NextDNS without a profile (no filtering). |
+| `categories` | all `true` | `games`, `gambling`, `streaming`, `torrents` |
+| `learn_blocked` | `true` | Learn blocked sites automatically. |
+| `proton` | `"auto"` | `"off"` ignores Proton VPN. |
+| `proton_scope` | `"blocked"` | `"all"` sends all non-Steam traffic through Proton when it's connected. |
+| `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |
+| `wifi_domain_suffixes` | `[]` | Sites that always stay on Wi-Fi. |
+
+## Windows
+
+See [windows/README.md](windows/README.md). It's the same routing in a PowerShell script, using the
+same lists. There's no learning or menu bar app on Windows yet.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `cli/splitnet` | The macOS CLI and background watcher (Python 3.9+, standard library only) |
+| `dns-keeper/SplitNetDNS.swift` | Points macOS DNS at SplitNet while it runs, and cleans up if it crashes |
+| `menubar/` | The menu bar app (SwiftUI), its icon and `Info.plist` |
+| `windows/` | The Windows script and its sing-box config template |
+| `shared/rules.json` | The built-in lists, generated from the CLI (`make rules`) |
+| `tests/` | Routing tests, including `sing-box check` of every link combination |
+
+```bash
+make check test     # static checks and tests
+make build          # build the menu bar app and DNS helper into build/
+make rules          # regenerate shared/rules.json and windows/config.template.json after editing the lists
+```
+
+## Privacy
+
+Nothing is uploaded anywhere. The learned-site list and probe cache stay on your Mac (in
+`/var/db/splitnet` while the root helper runs SplitNet), and probes only make a TLS handshake to sites
+you already opened. The menu bar's stats come from sing-box's local API on `127.0.0.1`, which is
+protected by a random secret.
