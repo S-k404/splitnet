@@ -1358,6 +1358,40 @@ struct BandwidthChartView: View {
 
 // MARK: - Root Popover Container
 
+/// Segmented choice that fills exactly the width it is given. The native segmented picker sizes
+/// itself, which left the settings rows with uneven edges.
+struct SegmentedChoice<Value: Hashable>: View {
+    let options: [(value: Value, title: String)]
+    @Binding var selection: Value
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.value) { option in
+                let selected = selection == option.value
+                Button {
+                    selection = option.value
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 10.5, weight: selected ? .semibold : .medium, design: .rounded))
+                        .foregroundColor(selected ? .white : .white.opacity(0.62))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 20)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.white.opacity(selected ? 0.2 : 0))
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.07)))
+    }
+}
+
 struct SplitNetPopoverView: View {
     @ObservedObject var store: SplitNetStore
     @Namespace private var scopeNS
@@ -2276,13 +2310,10 @@ struct SplitNetPopoverView: View {
                             Text("Menu bar readout")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(.white.opacity(0.55))
-                            Picker("", selection: $store.menuBarStyle) {
-                                ForEach(MenuBarStyle.allCases, id: \.self) { st in
-                                    Text(st.title).tag(st)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
+                            SegmentedChoice(
+                                options: MenuBarStyle.allCases.map { ($0, $0.title) },
+                                selection: $store.menuBarStyle
+                            )
                         }
 
                         HStack {
@@ -2290,14 +2321,11 @@ struct SplitNetPopoverView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.85))
                             Spacer()
-                            Picker("", selection: $store.iconTheme) {
-                                ForEach(IconTheme.allCases, id: \.self) { theme in
-                                    Text(theme.title).tag(theme)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 168)
-                            .labelsHidden()
+                            SegmentedChoice(
+                                options: IconTheme.allCases.map { ($0, $0.title) },
+                                selection: $store.iconTheme
+                            )
+                            .frame(width: 176)
                         }
 
                         HStack {
@@ -2305,13 +2333,11 @@ struct SplitNetPopoverView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.85))
                             Spacer()
-                            Picker("", selection: $store.speedUnit) {
-                                Text("B/s").tag(SpeedUnit.bytes)
-                                Text("bps").tag(SpeedUnit.bits)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 132)
-                            .labelsHidden()
+                            SegmentedChoice(
+                                options: [(SpeedUnit.bytes, "B/s"), (SpeedUnit.bits, "bps")],
+                                selection: $store.speedUnit
+                            )
+                            .frame(width: 176)
                         }
 
                         Toggle(isOn: Binding(
@@ -2789,11 +2815,11 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
         let height = MB.height
 
-        // Colour theme shows every state; monochrome only colours what needs attention.
+        // Colour theme shows every state; monochrome never colours, so warnings are left to the popover.
         let isColour = store.iconTheme == .colour
         let needsAttention = isBusy || (isRunning && hasIssues)
         let isOff = !(isRunning || isBusy)
-        let isTemplate = !isColour && !needsAttention
+        let isTemplate = !isColour
 
         let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
             appearance.performAsCurrentDrawingAppearance {
@@ -2805,7 +2831,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 let glyphRect = NSRect(x: MB.inset, y: (height - MB.glyph) / 2, width: MB.glyph, height: MB.glyph)
                 let glyphColor: NSColor
                 if !isColour {
-                    glyphColor = needsAttention ? NSColor.systemOrange : ink
+                    glyphColor = ink
                 } else if needsAttention {
                     glyphColor = .systemOrange
                 } else if isRunning {
