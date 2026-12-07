@@ -223,6 +223,14 @@ class BuildConfig(Sandbox):
         cfg, _ = self.build(True, True, proton_scope="all")
         self.assertEqual(self.dns_link(cfg, "steam"), "proton-out")  # off the phone, inside Proton
 
+    def test_switching_dns_links_leaves_lookups_in_flight_alone(self):
+        cfg, _ = self.build(True, True)
+        sel = {o["tag"]: o for o in cfg["outbounds"] if o["type"] == "selector"}
+        for tag in ("dns-via", "steam-dns-via", "blocked-dns-via"):
+            self.assertFalse(sel[tag]["interrupt_exist_connections"], tag)
+        for tag in ("steam-via", "blocked-via"):
+            self.assertTrue(sel[tag]["interrupt_exist_connections"], tag)
+
     def test_failed_lookup_lines_are_spotted(self):
         fail = b"+0530 2026-12-07 09:30:01 ERROR [123 5s] dns: exchange failed for x.example. IN A: use of closed network connection\n"
         ok = b"+0530 2026-12-07 09:30:01 INFO [123 5ms] dns: exchanged A x.example. 300 IN A 192.0.2.1\n"

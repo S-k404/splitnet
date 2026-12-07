@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,7 +26,7 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v15"
+SPLITNET_BUILD = "2026-12-07-live-switch-v16"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -711,8 +712,10 @@ def build_config(
     selectors = plan_selectors(settings, cell_up, proton_dev, dns_path)
 
     def selector(tag: str, order: list[str]) -> dict:
+        # Traffic selectors cut old connections so they reconnect on the new link. DNS selectors
+        # don't: a lookup cut mid-flight leaves macOS retrying it into nothing (see ResolverWatch).
         return {"type": "selector", "tag": tag, "outbounds": order, "default": selectors[tag],
-                "interrupt_exist_connections": True}
+                "interrupt_exist_connections": not tag.endswith("dns-via")}
 
     outbounds = [
         {"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev},
@@ -1542,12 +1545,63 @@ def dns_through_tunnel_ok() -> bool:
 
 
 def flush_system_dns() -> None:
-    """Empty macOS's DNS cache and restart its pending lookups. When a lookup gets no answer
-    (sing-box restarting, or a link switch cutting the DNS connection mid-query), mDNSResponder
-    retries that name with a growing delay, and every app asking for it joins the wait: Chrome got
-    "host not found" after 30 s for names that resolved instantly through SplitNet. Needs root."""
+    """Empty macOS's DNS cache (on start and stop, so no answer from before is reused). Needs root."""
     run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)
     run(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3)
+
+
+def refresh_resolver() -> bool:
+    """Make macOS rebuild its DNS sessions to SplitNet: splitnet-dns republishes the resolver on
+    SIGHUP. When a lookup gets no answer (sing-box cancelled it while switching links), mDNSResponder
+    keeps retrying it on the same session, which never gets through again, and every app asking for
+    that name waits on it: Chrome got "host not found" after 30 s for names SplitNet answered in
+    1 ms. Flushing the cache doesn't end those sessions; only a DNS configuration change does."""
+    try:
+        os.kill(int(DNS_PID_PATH.read_text().strip()), signal.SIGHUP)
+        return True
+    except Exception:
+        return False
+
+
+RESOLVER_STUCK = "Penalizing unresponsive server"
+
+
+class ResolverWatch:
+    """Follows mDNSResponder's log for the moment it gives up on a DNS server, which is what a stuck
+    session looks like from outside. Needs root (the watcher runs as root)."""
+
+    def __init__(self) -> None:
+        self.hit = threading.Event()
+        self.proc: subprocess.Popen | None = None
+        self.start()
+
+    def start(self) -> None:
+        try:
+            self.proc = subprocess.Popen(
+                ["/usr/bin/log", "stream", "--level", "debug", "--style", "compact", "--predicate",
+                 f'process == "mDNSResponder" AND eventMessage CONTAINS "{RESOLVER_STUCK}"'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        except Exception:
+            self.proc = None
+            return
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            if RESOLVER_STUCK.encode() in line:
+                self.hit.set()
+
+    def stuck(self) -> bool:
+        if self.proc is None or self.proc.poll() is not None:
+            self.start()
+        if self.hit.is_set():
+            self.hit.clear()
+            return True
+        return False
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
 
 
 DNS_FAIL_RE = re.compile(rb"ERROR \[[^\]]*\] dns: exchange failed for ")
@@ -1642,9 +1696,17 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     tick = 0
     port = 9090
     dns_log = LogTail()
+    resolver = ResolverWatch()
+
+    def on_term(signum, frame):  # `stop` ends the watcher with SIGTERM; take the log reader along
+        resolver.close()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
     dns_flush_due, last_dns_flush = False, 0.0
     while True:
         if not pid_alive(pid):
+            resolver.close()
             supervise_restart("stopped unexpectedly")
             if learner is not None:
                 _save_json(PROBE_CACHE, learner.cache)
@@ -1675,12 +1737,12 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         if tick % 7200 == 0:
             refresh_rulesets()  # every ~6 h; sing-box reloads changed rule files itself
 
-        # A lookup that failed inside sing-box leaves macOS retrying that name slowly (see
-        # flush_system_dns); flush soon after, at most every 30 s while lookups keep failing.
-        if DNS_FAIL_RE.search(dns_log.read()):
+        # A lookup that failed inside sing-box, or macOS giving up on SplitNet's DNS, means some
+        # of macOS's DNS sessions are stuck (see refresh_resolver): rebuild them, at most every 15 s.
+        if DNS_FAIL_RE.search(dns_log.read()) or resolver.stuck():
             dns_flush_due = True
-        if dns_flush_due and time.monotonic() - last_dns_flush >= 30:
-            flush_system_dns()
+        if dns_flush_due and time.monotonic() - last_dns_flush >= 15:
+            refresh_resolver()
             dns_flush_due, last_dns_flush = False, time.monotonic()
 
         # Health, every ~30 s: the API must answer and a fresh lookup through the tunnel must work.

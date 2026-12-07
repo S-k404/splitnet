@@ -40,15 +40,18 @@ let svcDict = [
     "ServiceIndex": 50
 ] as CFDictionary
 
-let dnsDict = [
-    "InterfaceName": ifaceName,
-    "ServerAddresses": [dnsIP],
-    "SupplementalMatchDomains": [""],
-    // Without an explicit order, macOS ranks catch-all resolvers by service order, and a VPN that
-    // marks itself PrimaryRank First (Proton) sorts ahead of SplitNet. Lower wins; services default
-    // to 100000 and up.
-    "SupplementalMatchOrders": [1000]
-] as CFDictionary
+func dnsDict(order: Int) -> CFDictionary {
+    return [
+        "InterfaceName": ifaceName,
+        "ServerAddresses": [dnsIP],
+        "SupplementalMatchDomains": [""],
+        // Without an explicit order, macOS ranks catch-all resolvers by service order, and a VPN that
+        // marks itself PrimaryRank First (Proton) sorts ahead of SplitNet. Lower wins; services
+        // default to 100000 and up.
+        "SupplementalMatchOrders": [order]
+    ] as CFDictionary
+}
+var dnsOrder = 1000
 
 let ipv4Dict = [
     "Addresses": [localIP],
@@ -69,7 +72,7 @@ guard SCDynamicStoreSetValue(store, svcKey, svcDict),
       SCDynamicStoreSetValue(store, ipv4Key, ipv4Dict),
       SCDynamicStoreSetValue(store, proxiesKey, proxiesDict),
       SCDynamicStoreSetValue(store, vpnKey, vpnDict),
-      SCDynamicStoreSetValue(store, dnsKey, dnsDict) else {
+      SCDynamicStoreSetValue(store, dnsKey, dnsDict(order: dnsOrder)) else {
     fputs("Failed to set \(dnsKey) in SCDynamicStore\n", stderr)
     exit(1)
 }
@@ -86,6 +89,19 @@ let shutdown: () -> Void = {
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 signal(SIGHUP, SIG_IGN)
+
+// SIGHUP: publish the resolver again with a slightly different order (1000 <-> 1001, both still
+// ahead of every other service). macOS's resolver only rebuilds its DNS sessions when the DNS
+// configuration changes, and a session that once got no answer (a lookup sing-box cancelled while
+// switching links) keeps retrying into nothing; every app asking for that name then waits ~30 s.
+let sigHupSrc = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+sigHupSrc.setEventHandler {
+    dnsOrder = dnsOrder == 1000 ? 1001 : 1000
+    if !SCDynamicStoreSetValue(store, dnsKey, dnsDict(order: dnsOrder)) {
+        fputs("Failed to refresh \(dnsKey)\n", stderr)
+    }
+}
+sigHupSrc.resume()
 
 let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 sigTermSrc.setEventHandler(handler: shutdown)
