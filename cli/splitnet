@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-phone-5g-v27"
+SPLITNET_BUILD = "2026-12-07-phone-dns-standby-v28"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -689,7 +689,7 @@ def curl_failure(detail: str) -> str:
 
 def phone_internet(dev: str, timeout: float = 6.0) -> tuple[bool, str]:
     """(works, its public IP or what failed). A busy phone link that only manages to connect counts."""
-    ok, detail = curl_check("https://api.ipify.org", iface=dev, timeout=timeout)
+    ok, detail = curl_check(IP_URL, iface=dev, timeout=timeout)
     if not ok and tcp_connects(dev):
         return True, f"busy: a full fetch {curl_failure(detail)}, but it connects"
     return ok, detail
@@ -1693,6 +1693,13 @@ def ping_probe(iface: str, host: str = "1.1.1.1", count: int = 4) -> dict:
     }
 
 
+# Where the checks learn a link's public IP. Cloudflare answers "ip=<address>" from a nearby server
+# in ~90 ms over the campus Wi-Fi; api.ipify.org took ~400 ms, ~270 ms of it the server's own wait,
+# so the app's HTTP Probe showed that server's slowness instead of the link's.
+IP_URL = "https://www.cloudflare.com/cdn-cgi/trace"
+TRACE_IP_RE = re.compile(r"^ip=(\S+)$", re.M)
+
+
 def curl_probe(url: str, iface: str | None = None, head_only: bool = False, timeout: float = 4.0) -> tuple[bool, str, int]:
     cmd = ["curl", "-sS", "-4", "--max-time", str(timeout)]
     if iface:
@@ -1706,7 +1713,13 @@ def curl_probe(url: str, iface: str | None = None, head_only: bool = False, time
     if res.returncode != 0:
         err = (res.stderr or f"exit {res.returncode}").strip().splitlines()[-1]
         return False, err, ms
-    return True, res.stdout.strip(), ms
+    out = res.stdout.strip()
+    if url == IP_URL:
+        m = TRACE_IP_RE.search(out)
+        if not m:
+            return False, "no IP in Cloudflare's answer", ms
+        out = m.group(1)
+    return True, out, ms
 
 
 def curl_check(url: str, iface: str | None = None, head_only: bool = False, timeout: float = 4.0) -> tuple[bool, str]:
@@ -2841,7 +2854,7 @@ def wifi_preflight(wifi_dev: str, attempts: int = 3, pause: float = 1.5) -> tupl
     SplitNet and the first lookup can time out, so a failure is retried before giving up."""
     ok, detail = False, "not checked"
     for attempt in range(attempts):
-        ok, detail = curl_check("https://api.ipify.org", iface=wifi_dev, timeout=4)
+        ok, detail = curl_check(IP_URL, iface=wifi_dev, timeout=4)
         if ok:
             break
         if attempt + 1 < attempts:
@@ -3027,13 +3040,13 @@ def cmd_start(args: argparse.Namespace) -> int:
     nd_test: dict = {"ok": False, "error": "not run"}
     for attempt in range(3):
         time.sleep(0.7 if attempt == 0 else 0.8)
-        post_ip_ok, post_ip = curl_check("https://api.ipify.org", timeout=5)
+        post_ip_ok, post_ip = curl_check(IP_URL, timeout=5)
         nd_test = test_nextdns_live(timeout=5)
         if post_ip_ok and nd_test.get("ok"):
             break
 
     if not post_ip_ok or not nd_test.get("ok"):
-        err_line = f"Post-start DNS/Wi-Fi check failed: ipify={post_ip_ok}:{post_ip} nextdns={nd_test}"
+        err_line = f"Post-start DNS/Wi-Fi check failed: ip={post_ip_ok}:{post_ip} nextdns={nd_test}"
         append_splitnet_log(err_line)
         print(c("Post-start DNS/Wi-Fi check FAILED! Automatically rolling back so Wi-Fi stays working...", RED))
         print(f"  {err_line}")
@@ -3161,7 +3174,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
     append_splitnet_log("Stopped (asked from the menu bar or `splitnet stop`)")
     _stop_internal()
     time.sleep(0.5)
-    ok, ip = curl_check("https://api.ipify.org", timeout=5)
+    ok, ip = curl_check(IP_URL, timeout=5)
     print(c("SplitNet stopped.", YELLOW) + (f" Normal Wi-Fi active ({ip})." if ok else f" Check Wi-Fi: {ip}"))
     return 0
 
@@ -3294,7 +3307,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         dhcp_dns = get_dhcp_dns(wifi_dev)
         before, started = net_bytes(), time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            f_wifi_ip = pool.submit(retry_once, curl_probe, "https://api.ipify.org", wifi_dev, False, 3.5)
+            f_wifi_ip = pool.submit(retry_once, curl_probe, IP_URL, wifi_dev, False, 3.5)
             f_wifi_ping = pool.submit(ping_probe, wifi_dev, "1.1.1.1", 4)
             f_wifi_dns = (pool.submit(retry_once, test_udp_dns, wifi_dev, dhcp_dns[0]) if dhcp_dns else None)
             f_wifi_doh = pool.submit(
@@ -3307,7 +3320,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             )
             f_sys_nd = pool.submit(retry_once, test_nextdns_live, 4.0)
             if cell_stats["active"]:
-                f_cell_ip = pool.submit(retry_once, curl_probe, "https://api.ipify.org", cell_dev, False, 6.0)
+                f_cell_ip = pool.submit(retry_once, curl_probe, IP_URL, cell_dev, False, 6.0)
                 f_cell_ping = pool.submit(ping_probe, cell_dev, "1.1.1.1", 4)
                 f_cell_doh = pool.submit(
                     retry_once,
@@ -3370,9 +3383,23 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
 
             checks["cell_ping"] = f_cell_ping.result()
 
+            # Lookups use the phone only when NextDNS can't be reached over Wi-Fi (see plan_selectors).
+            # Otherwise NextDNS failing over the phone is the phone's own trouble, which its other checks
+            # report, and DNS is fine: on 2026-12-07 the app showed it as a DNS warning while every
+            # lookup worked, because new connections over the phone failed under a Steam download.
+            dns_on_phone = not wdoh_ok or bool(mode and mode.get("dns") not in (None, "wifi"))
+
+            def cell_dns_failed(check: dict) -> bool:
+                if check["ok"] or excused_as_busy(check, cell_busy) or phone_dead:
+                    return False
+                if not dns_on_phone:
+                    check["standby"] = True  # a fallback not in use: shown, not warned about
+                    return False
+                return True
+
             cdoh_ok, cdoh_msg, cdoh_ms = f_cell_doh.result()
             checks["cell_nextdns"] = {"ok": cdoh_ok, "detail": f"OK ({cdoh_ms}ms)" if cdoh_ok else cdoh_msg, "latency_ms": cdoh_ms}
-            if not cdoh_ok and not excused_as_busy(checks["cell_nextdns"], cell_busy) and not phone_dead:
+            if cell_dns_failed(checks["cell_nextdns"]):
                 issues.append(f"NextDNS DoH over Cellular ({cell_dev}) failed: {cdoh_msg}")
 
             cnd_live = f_cell_nd_live.result()
@@ -3390,7 +3417,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
                     "detail": cnd_live.get("error", "failed"),
                     "latency_ms": cnd_live.get("latency_ms"),
                 }
-                if not excused_as_busy(checks["cell_nextdns_live"], cell_busy) and not phone_dead:
+                if cell_dns_failed(checks["cell_nextdns_live"]):
                     issues.append(f"Cellular NextDNS ({settings['nextdns_id']}) check failed: {checks['cell_nextdns_live']['detail']}")
 
             st_cell_ok, st_cell_code, st_cell_ms = f_st_cell.result()
@@ -3568,8 +3595,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-LTE_TIP = ("On the phone: Settings → Mobile Service (or Mobile Data) → Mobile Data Options → Voice & Data → "
-           "LTE keeps it off 5G")
+# The user keeps 5G (unlimited plan). 5G Auto drops to LTE whenever 5G isn't clearly faster and the USB
+# link restarted on the switches back to 5G; 5G On stays on 5G wherever there is 5G.
+FIVE_G_TIP = ("On the phone: Settings → Mobile Service (or Mobile Data) → Mobile Data Options → Voice & Data → "
+              "5G On (not 5G Auto) stops it switching between 5G and LTE")
 
 
 def print_phone_outages(net: dict | None, limit: int = 6) -> None:
@@ -3589,7 +3618,7 @@ def print_phone_outages(net: dict | None, limit: int = 6) -> None:
         five_g_drops = [o for o in outs if o["to_5g"] or (o["net"] or "").startswith("5G")]
         if on_5g and five_g_drops:
             print("  " + c(f"{len(five_g_drops)} of the phone's {len(outs)} drops in the last day came on 5G or "
-                             "right after a switch to it.", YELLOW) + f" {LTE_TIP}.")
+                             "right after a switch to it.", YELLOW) + f" {FIVE_G_TIP}.")
     if not outs:
         return
     since = now - 24 * 3600
