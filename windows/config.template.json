@@ -24,14 +24,6 @@
         "path": "__DOH_PATH__",
         "domain_resolver": "local",
         "detour": "blocked-via"
-      },
-      {
-        "tag": "doh-steam",
-        "type": "https",
-        "server": "__DOH_HOST__",
-        "path": "__DOH_PATH__",
-        "domain_resolver": "local",
-        "detour": "steam-via"
       }
     ],
     "rules": [
@@ -74,7 +66,7 @@
           "steambroadcast.akamaized.net",
           "steambroadcastchat.akamaized.net"
         ],
-        "server": "doh-steam"
+        "server": "doh-wifi"
       },
       {
         "rule_set": [

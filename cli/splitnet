@@ -25,7 +25,7 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v14"
+SPLITNET_BUILD = "2026-12-07-live-switch-v15"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -613,6 +613,18 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
         sel["general-via"] = "proton-out" if proton_dev else "wifi-out"
         if proton_dev and dns_link == "wifi":
             sel["dns-via"] = "proton-out"  # everyday traffic is in Proton, so its lookups are too
+
+    # Lookups are encrypted (DoH to NextDNS), so the Wi-Fi's firewall can't read them, and they don't
+    # need to share the phone link with a big Steam download. Steam's and blocked sites' lookups use
+    # the everyday DNS link, except: a site sent through Proton is looked up through Proton, so it
+    # stays private; and if NextDNS can't be reached over Wi-Fi ("dhcp"), they follow their traffic.
+    def lookups_for(route_out: str) -> str:
+        if route_out == "proton-out":
+            return "proton-out"
+        return route_out if dns_path == "dhcp" else sel["dns-via"]
+
+    sel["steam-dns-via"] = lookups_for(sel["steam-via"])
+    sel["blocked-dns-via"] = lookups_for(sel["blocked-via"])
     return sel
 
 
@@ -679,10 +691,10 @@ def build_config(
     blocked_sets = [r["tag"] for r in rule_sets]
     blocked_paths = [p for c in cats for p in CATEGORY_APP_PATHS.get(c, [])]
 
-    # NextDNS once per route: everyday lookups follow dns-via, Steam's follow steam-via and blocked
-    # sites' follow blocked-via. So a lookup leaves on the same link as the traffic it is for: a site
-    # sent through Proton is looked up through Proton too, and Wi-Fi never sees it. Each detour is a
-    # selector, so switching links (or a DNS fallback) still needs no reload.
+    # NextDNS once per kind of lookup, each with its own connection: everyday lookups follow dns-via,
+    # Steam's steam-dns-via and blocked sites' blocked-dns-via (see plan_selectors: a site sent
+    # through Proton is looked up through Proton, the rest stay off the busy phone link). Each detour
+    # is a selector, so switching links (or a DNS fallback) still needs no reload.
     def nextdns(tag: str, via: str) -> dict:
         return {"tag": tag, "type": "https", "server": "dns.nextdns.io", "server_port": 443,
                 "path": f"/{nextdns_id}", "domain_resolver": "nextdns-hosts", "detour": via}
@@ -691,8 +703,8 @@ def build_config(
         {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53, "bind_interface": wifi_dev},
         {"tag": "nextdns-hosts", "type": "hosts", "predefined": {"dns.nextdns.io": nextdns_ips}},
         nextdns("nextdns", "dns-via"),
-        nextdns("nextdns-steam", "steam-via"),
-        nextdns("nextdns-blocked", "blocked-via"),
+        nextdns("nextdns-steam", "steam-dns-via"),
+        nextdns("nextdns-blocked", "blocked-dns-via"),
     ]
     general_dns = "wifi-dhcp" if dns_path == "dhcp" else "nextdns"
     proton_bind = proton_dev or proton_iface or PROTON_PLACEHOLDER
@@ -709,6 +721,8 @@ def build_config(
         selector("steam-via", ["cellular-out", "proton-out", "wifi-out"]),
         selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),
         selector("dns-via", ["wifi-out", "cellular-out", "proton-out"]),
+        selector("steam-dns-via", ["wifi-out", "cellular-out", "proton-out"]),
+        selector("blocked-dns-via", ["proton-out", "wifi-out", "cellular-out"]),
     ]
     if "general-via" in selectors:
         outbounds.append(selector("general-via", ["proton-out", "wifi-out"]))
@@ -1527,6 +1541,39 @@ def dns_through_tunnel_ok() -> bool:
     return res.returncode == 0 and bool(re.search(r"\d+\.\d+\.\d+\.\d+", res.stdout or ""))
 
 
+def flush_system_dns() -> None:
+    """Empty macOS's DNS cache and restart its pending lookups. When a lookup gets no answer
+    (sing-box restarting, or a link switch cutting the DNS connection mid-query), mDNSResponder
+    retries that name with a growing delay, and every app asking for it joins the wait: Chrome got
+    "host not found" after 30 s for names that resolved instantly through SplitNet. Needs root."""
+    run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)
+    run(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3)
+
+
+DNS_FAIL_RE = re.compile(rb"ERROR \[[^\]]*\] dns: exchange failed for ")
+
+
+class LogTail:
+    """Reads what sing-box appended to its log since the last call."""
+
+    def __init__(self) -> None:
+        self.offset = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+
+    def read(self, cap: int = 4 * 1024 * 1024) -> bytes:
+        try:
+            size = LOG_PATH.stat().st_size
+        except OSError:
+            return b""
+        if size < self.offset:
+            self.offset = 0  # rotated
+        start = max(self.offset, size - cap)
+        with open(LOG_PATH, "rb") as f:
+            f.seek(start)
+            chunk = f.read(size - start)
+        self.offset = size
+        return chunk
+
+
 def reload_singbox(pid: int, port: int) -> bool:
     """SIGHUP, then wait for the API to answer again. False if sing-box died doing it (sing-box 1.14
     can exit with "bind: address already in use" on its own API port when it reloads)."""
@@ -1594,6 +1641,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     learner = None
     tick = 0
     port = 9090
+    dns_log = LogTail()
+    dns_flush_due, last_dns_flush = False, 0.0
     while True:
         if not pid_alive(pid):
             supervise_restart("stopped unexpectedly")
@@ -1626,6 +1675,14 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         if tick % 7200 == 0:
             refresh_rulesets()  # every ~6 h; sing-box reloads changed rule files itself
 
+        # A lookup that failed inside sing-box leaves macOS retrying that name slowly (see
+        # flush_system_dns); flush soon after, at most every 30 s while lookups keep failing.
+        if DNS_FAIL_RE.search(dns_log.read()):
+            dns_flush_due = True
+        if dns_flush_due and time.monotonic() - last_dns_flush >= 30:
+            flush_system_dns()
+            dns_flush_due, last_dns_flush = False, time.monotonic()
+
         # Health, every ~30 s: the API must answer and a fresh lookup through the tunnel must work.
         if tick % 10 == 5:
             if clash_get("/version", port=port, timeout=2.0) is None:
@@ -1649,6 +1706,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 tunnel_dns_fail = 0
                 if not reload_singbox(pid, port):
                     continue
+                dns_flush_due = True
 
         # NextDNS over Wi-Fi: two failures in a row switch general DNS to another link, two
         # successes switch it back. Checked every ~15 s.
@@ -1717,6 +1775,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             if not reload_singbox(pid, port):
                 continue  # died while reloading; the next pass restarts it
         shape = meta["shape"]
+        dns_flush_due = True  # lookups in flight on the old link were cut
         write_mode(state_record(meta, want))
         append_splitnet_log(
             f"links changed [{want}], {how}: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
@@ -1904,8 +1963,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         chown_to_owner(WATCH_PID_PATH)
 
     # Flush macOS DNS cache so NextDNS.app's old resolver isn't reused after switching to utun19
-    run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)
-    run(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3)
+    flush_system_dns()
 
     # Post-start safety verification: Wi-Fi & NextDNS MUST still work!
     post_ip_ok, post_ip = False, ""
@@ -2027,8 +2085,7 @@ def _stop_internal(keep_pins: bool = False) -> bool:
             pass
     if need_restore:
         run_as_owner(["/usr/sbin/scutil", "--nc", "start", "NextDNS"])
-    run(["/usr/bin/dscacheutil", "-flushcache"], timeout=3)
-    run(["/usr/bin/killall", "-HUP", "mDNSResponder"], timeout=3)
+    flush_system_dns()
     return stopped
 
 
@@ -2670,13 +2727,12 @@ def export_windows_config() -> dict:
                  "domain_resolver": "local", "detour": "wifi-out"},
                 {"tag": "doh-blocked", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
                  "domain_resolver": "local", "detour": "blocked-via"},
-                {"tag": "doh-steam", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
-                 "domain_resolver": "local", "detour": "steam-via"},
             ],
             "rules": [
                 {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
                 {"domain_suffix": wifi_local, "server": "local"},
-                {"domain_suffix": DEFAULT_STEAM_DOMAINS, "server": "doh-steam"},
+                # Encrypted, so Steam's lookups can use Wi-Fi and stay off the busy phone link.
+                {"domain_suffix": DEFAULT_STEAM_DOMAINS, "server": "doh-wifi"},
                 {"rule_set": blocked_sets, "server": "doh-blocked"},
             ],
             "final": "doh-wifi",

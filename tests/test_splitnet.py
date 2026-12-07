@@ -128,7 +128,8 @@ class BuildConfig(Sandbox):
                 cfg, meta = self.build(cell, proton)
                 outs = {o["tag"]: o for o in cfg["outbounds"]}
                 # Every link's outbound always exists, so a link coming or going needs no reload.
-                for tag in ("wifi-out", "cellular-out", "proton-out", "steam-via", "blocked-via", "dns-via"):
+                for tag in ("wifi-out", "cellular-out", "proton-out", "steam-via", "blocked-via", "dns-via",
+                            "steam-dns-via", "blocked-dns-via"):
                     self.assertIn(tag, outs)
                 for o in outs.values():
                     if o["type"] == "selector":
@@ -191,11 +192,13 @@ class BuildConfig(Sandbox):
         srv = next(x for x in cfg["dns"]["servers"] if x["tag"] == rule["server"])
         return self.selected(cfg, srv["detour"])
 
-    def test_lookups_leave_on_the_same_link_as_the_traffic(self):
-        # (phone link up, Proton connected) -> (Steam lookups, blocked-site lookups)
+    def test_lookups_stay_off_the_busy_phone_link(self):
+        # (phone link up, Proton connected) -> (Steam lookups, blocked-site lookups). Lookups are
+        # encrypted, so they use Wi-Fi even when the traffic uses the phone; a site sent through
+        # Proton is looked up through Proton so it stays private.
         expect = {
-            (True, True): ("cellular-out", "proton-out"),
-            (True, False): ("cellular-out", "cellular-out"),
+            (True, True): ("wifi-out", "proton-out"),
+            (True, False): ("wifi-out", "wifi-out"),
             (False, True): ("proton-out", "proton-out"),
             (False, False): ("wifi-out", "wifi-out"),
         }
@@ -205,11 +208,26 @@ class BuildConfig(Sandbox):
             self.assertEqual(self.dns_link(cfg, "rule_set"), blocked, (cell, proton))
             self.assertEqual(self.selected(cfg, "dns-via"), "wifi-out", (cell, proton))
 
+    def test_lookups_follow_their_traffic_when_nextdns_is_down_on_wifi(self):
+        cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="dhcp")
+        self.assertEqual(self.dns_link(cfg, "steam"), "cellular-out")
+        self.assertEqual(self.dns_link(cfg, "rule_set"), "cellular-out")
+        cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="cellular")
+        self.assertEqual(self.dns_link(cfg, "steam"), "cellular-out")
+
     def test_proton_scope_all_moves_everyday_lookups_too(self):
         cfg, _ = self.build(True, True, proton_scope="all")
         self.assertEqual(self.selected(cfg, "dns-via"), "proton-out")
         cfg, _ = self.build(True, False, proton_scope="all")
         self.assertEqual(self.selected(cfg, "dns-via"), "wifi-out")
+        cfg, _ = self.build(True, True, proton_scope="all")
+        self.assertEqual(self.dns_link(cfg, "steam"), "proton-out")  # off the phone, inside Proton
+
+    def test_failed_lookup_lines_are_spotted(self):
+        fail = b"+0530 2026-12-07 09:30:01 ERROR [123 5s] dns: exchange failed for x.example. IN A: use of closed network connection\n"
+        ok = b"+0530 2026-12-07 09:30:01 INFO [123 5ms] dns: exchanged A x.example. 300 IN A 192.0.2.1\n"
+        self.assertTrue(sn.DNS_FAIL_RE.search(ok + fail))
+        self.assertFalse(sn.DNS_FAIL_RE.search(ok))
 
     def test_keep_on_wifi_wins(self):
         cfg, _ = self.build(True, False, wifi_domain_suffixes=["itch.io"])
