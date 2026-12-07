@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-phone-only-games-v20"
+SPLITNET_BUILD = "2026-12-07-quiet-log-v21"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -1572,6 +1572,16 @@ def append_splitnet_log(msg: str) -> None:
         pass
 
 
+# sing-box logs these at ERROR level, but they're routine, so status doesn't list them:
+# an app or server closed a connection while data was still moving, or a phone-only app (Steam)
+# tried to connect while the phone is unplugged, which status already reports on its own.
+LOG_NOISE = (
+    "connection download closed",
+    "connection upload closed",
+    "no such network interface",
+)
+
+
 def recent_log_issues(limit: int = 8) -> list[str]:
     lpath = active_log_path()
     if not lpath.exists():
@@ -1581,6 +1591,8 @@ def recent_log_issues(limit: int = 8) -> list[str]:
         lines = lpath.read_text(errors="replace").splitlines()[-200:]
         for line in lines:
             low = line.lower()
+            if any(k in low for k in LOG_NOISE):
+                continue
             if any(k in low for k in ("error", "fatal", "timeout", "unreachable", "refused", "failed")):
                 issues.append(line)
     except Exception:

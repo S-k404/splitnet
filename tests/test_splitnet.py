@@ -622,6 +622,41 @@ class BusyLink(unittest.TestCase):
         self.assertEqual(self.check("HTTP 403", True), (False, "HTTP 403"))
 
 
+class RecentLogIssues(unittest.TestCase):
+    LINES = [
+        "+0530 2026-12-07 17:00:00 INFO [1 2ms] inbound/tun[tun-in]: inbound connection to 192.0.2.1:443",
+        "+0530 2026-12-07 17:00:01 ERROR [2 954ms] connection: connection download closed: "
+        "close tcp 172.19.0.1:52550->192.0.2.2:443: endpoint not connected",
+        "+0530 2026-12-07 17:00:02 ERROR [3 1s] connection: connection upload closed: broken pipe",
+        "+0530 2026-12-07 17:00:03 ERROR [4 0ms] connection: open connection to 192.0.2.3:443 using "
+        "outbound/direct[cellular-out]: dial tcp 192.0.2.3:443: route ip+net : no such network interface",
+        "+0530 2026-12-07 17:00:04 ERROR [5 5.1s] connection: open connection to 192.0.2.4:443 using "
+        "outbound/direct[wifi-out]: dial tcp 192.0.2.4:443: i/o timeout",
+        "+0530 2026-12-07 17:00:05 ERROR [6 2m7s] connection: report handshake success: operation timed out",
+        "[splitnet] 2026-12-07 17:00:06 sing-box failed to start before Clash API ready",
+    ]
+
+    def issues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "splitnet.log"
+            log.write_text("\n".join(self.LINES) + "\n")
+            with mock.patch.object(sn, "active_log_path", lambda: log):
+                return sn.recent_log_issues(10)
+
+    def test_routine_closes_and_a_missing_phone_are_not_listed(self):
+        issues = "\n".join(self.issues())
+        self.assertNotIn("download closed", issues)
+        self.assertNotIn("upload closed", issues)
+        self.assertNotIn("no such network interface", issues)
+
+    def test_real_failures_are_still_listed(self):
+        issues = self.issues()
+        self.assertEqual(len(issues), 3, issues)
+        self.assertIn("i/o timeout", issues[0])
+        self.assertIn("report handshake success", issues[1])
+        self.assertIn("sing-box failed to start", issues[2])
+
+
 class DefaultResolver(unittest.TestCase):
     # Shaped like `scutil --dns` with a VPN that is the primary service: it is printed first, but
     # SplitNet's resolver has the lower order, so it is the one macOS uses.

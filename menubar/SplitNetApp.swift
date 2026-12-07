@@ -1144,6 +1144,12 @@ private let cellCyan = Color(red: 0.24, green: 0.85, blue: 0.96)
 
 // MARK: - Smooth Live Bandwidth Graph & UI Micro-Interactions
 
+/// A view's own on/off flag. Used instead of `@State`, which the macOS 27 SDK makes a macro whose
+/// plugin only ships with Xcode, so the app still builds with just the Command Line Tools.
+final class ViewFlag: ObservableObject {
+    @Published var on = false
+}
+
 struct SplitButtonStyle: ButtonStyle {
     var pressScale: CGFloat = 0.97
 
@@ -1154,17 +1160,17 @@ struct SplitButtonStyle: ButtonStyle {
     private struct HoverLabel: View {
         let configuration: Configuration
         let pressScale: CGFloat
-        @State private var isHovered = false
+        @StateObject private var hovered = ViewFlag()
 
         var body: some View {
             configuration.label
                 .contentShape(Rectangle())
-                .brightness(isHovered ? 0.06 : 0.0)
+                .brightness(hovered.on ? 0.06 : 0.0)
                 .scaleEffect(configuration.isPressed ? pressScale : 1.0)
                 .animation(.spring(response: 0.20, dampingFraction: 0.78), value: configuration.isPressed)
-                .animation(.easeOut(duration: 0.14), value: isHovered)
+                .animation(.easeOut(duration: 0.14), value: hovered.on)
                 .onHover { hovering in
-                    isHovered = hovering
+                    hovered.on = hovering
                 }
         }
     }
@@ -1194,16 +1200,16 @@ struct LivePulseDot: View {
 private struct PulseRing: View {
     let color: Color
     let size: CGFloat
-    @State private var expanded = false
+    @StateObject private var expanded = ViewFlag()
 
     var body: some View {
         Circle()
-            .fill(color.opacity(expanded ? 0.0 : 0.45))
+            .fill(color.opacity(expanded.on ? 0.0 : 0.45))
             .frame(width: size, height: size)
-            .scaleEffect(expanded ? 2.35 : 1.0)
+            .scaleEffect(expanded.on ? 2.35 : 1.0)
             .onAppear {
                 withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
-                    expanded = true
+                    expanded.on = true
                 }
             }
     }

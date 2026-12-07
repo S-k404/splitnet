@@ -21,7 +21,7 @@ fi
 
 SDK_DEV="${DEVELOPER_DIR:-}"
 if [[ -z "$SDK_DEV" && -d /Applications/Xcode.app/Contents/Developer ]]; then
-  SDK_DEV="/Applications/Xcode.app/Contents/Developer"   # the Command Line Tools lack the SwiftUI macro plugin
+  SDK_DEV="/Applications/Xcode.app/Contents/Developer"   # used when present; the Command Line Tools work too
 fi
 run_swiftc() {
   if [[ -n "$SDK_DEV" ]]; then DEVELOPER_DIR="$SDK_DEV" xcrun swiftc "$@"; else swiftc "$@"; fi

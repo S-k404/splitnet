@@ -78,7 +78,9 @@ Wi-Fi with `splitnet keep-on-wifi example.com`.
 If macOS **Internet Sharing** lists the phone's USB adapter, the Mac shares its connection *back* to
 the phone and the phone loses internet. SplitNet removes phone adapters from Internet Sharing when it
 starts, and checks again every 10 seconds. `splitnet fix-tether` does the same by hand. Internet
-Sharing to other devices (for example over Ethernet) is left alone.
+Sharing to other devices (for example a Raspberry Pi over Ethernet) is left alone. macOS forwards
+their traffic itself, outside SplitNet's tunnel, so it always leaves over the Mac's Wi-Fi and never
+uses the phone or Proton.
 
 ## Phones and computers
 
@@ -94,8 +96,10 @@ Use USB or Bluetooth instead.
 
 ## macOS
 
-Needs macOS 14 or later, Apple's Command Line Tools (`xcode-select --install`; Xcode alone is not
-enough), and `brew install sing-box`.
+Needs macOS 14 or later, Apple's Command Line Tools (`xcode-select --install`), and
+`brew install sing-box`. The Command Line Tools are enough to build everything; Xcode is used
+instead when it's installed. Xcode alone is not enough, because the root helper runs the Command Line
+Tools' Python.
 
 ```bash
 ./install.sh                                   # CLI, DNS helper and menu bar app, all for your user
@@ -106,13 +110,40 @@ open ~/Applications/SplitNet.app
 The root helper (`/usr/local/libexec/splitnet-ctl`) runs nothing your account can change: Apple's
 Python from the Command Line Tools in isolated mode (`-I`), its own copy of sing-box
 (`/usr/local/libexec/splitnet/sing-box`), system commands only, and runtime files in `/var/db/splitnet`.
-Run `install-helper` again after updating SplitNet or sing-box.
 
 Put your NextDNS profile ID in `~/.config/sing-box/custom-apps.json` (`"nextdns_id"`). Without one,
 lookups still go over NextDNS's encrypted DNS, just without your profile's filtering.
 
 Phone settings on the Mac: in *System Settings → Network → iPhone USB → Details*, turn **Disable
 unless needed** off. In *Set Service Order*, keep Wi-Fi above the phone.
+
+The menu bar app opens at login, but SplitNet itself stays off until you press **Start** (or run
+`splitnet start`), so a reboot always leaves you on plain Wi-Fi.
+
+#### Updating
+
+After pulling changes, or after `brew upgrade sing-box`, install again and refresh the root helper
+(it keeps its own copies, so it won't pick up the new version by itself):
+
+```bash
+./install.sh
+sudo ~/.local/bin/splitnet install-helper
+splitnet restart
+```
+
+Then quit the menu bar app and open it again to load its new build.
+
+#### Uninstalling
+
+```bash
+splitnet stop
+sudo ~/.local/bin/splitnet uninstall-helper    # also deletes /var/db/splitnet (log, learned sites)
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/local.splitnet.menubar.plist
+rm -rf ~/Applications/SplitNet.app ~/Library/LaunchAgents/local.splitnet.menubar.plist \
+       ~/.local/bin/splitnet ~/.local/libexec/splitnet-dns
+```
+
+Your settings stay in `~/.config/sing-box/custom-apps.json`; delete it too if you won't reinstall.
 
 ### Menu bar app
 
@@ -130,8 +161,9 @@ unless needed** off. In *Set Service Order*, keep Wi-Fi above the phone.
 | Command | What it does |
 |---|---|
 | `splitnet start` / `stop` / `restart` | Turn routing on or off. Stop puts everything back on plain Wi-Fi. |
-| `splitnet status` | Links, routes, DNS, active apps and any problems. |
+| `splitnet status` | Links, routes, DNS, active apps and any problems (`--fast` skips the network checks). |
 | `splitnet watch` | Live speeds and apps in the terminal. |
+| `splitnet apps` | The apps and domains sent over the phone. |
 | `splitnet probe <site>…` | Is a site blocked on Wi-Fi, and does it open over the phone or Proton? |
 | `splitnet learned` | Sites learned as blocked. |
 | `splitnet keep-on-wifi <domain>` | Never send this domain over the phone (`--undo` to remove). |
@@ -139,6 +171,8 @@ unless needed** off. In *Set Service Order*, keep Wi-Fi above the phone.
 | `splitnet add-domain <domain>` / `remove-domain` | Send a domain over the phone. |
 | `splitnet fix-tether` | Stop sharing the Mac's connection back to the phone. |
 | `splitnet refresh-rules` | Download the category lists now. |
+| `splitnet sync` | Rebuild and check the sing-box config from your settings. |
+| `splitnet install-helper` / `uninstall-helper` | Install or remove the root helper. |
 
 ### Settings (`~/.config/sing-box/custom-apps.json`)
 
@@ -150,11 +184,22 @@ See `config/custom-apps.example.json`. Main keys:
 | `categories` | all `true` | `games` (stores phone only, with Steam; engines phone first), `gambling`, `streaming`, `torrents` |
 | `learn_blocked` | `true` | Learn blocked sites automatically. |
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
-| `proton_scope` | `"blocked"` | `"all"` sends all non-Steam traffic through Proton when it's connected. |
+| `proton_scope` | `"blocked"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected. |
 | `fallback_dns` | `"cloudflare"` | Encrypted DNS used over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton is connected: `"cloudflare"`, `"quad9"`, or `"off"` to go straight to the Wi-Fi's own DNS. |
 | `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |
 | `wifi_domain_suffixes` | `[]` | Sites that always stay on Wi-Fi. |
 | `wifi_pinned_cidrs` | `[]` | IP ranges kept on Wi-Fi and outside the tunnel entirely: public IPv4 networks written like `"160.79.104.0/23"`, `/16` or narrower, at most 32. Anything else is ignored and listed by `splitnet status`. |
+
+### Troubleshooting
+
+- **Run `splitnet status` first.** It checks every link and DNS and lists anything wrong. The full
+  log is `/var/db/splitnet/splitnet.log`.
+- **Steam or a game store won't connect:** they only use the phone. Check that the phone is plugged in
+  with Personal Hotspot (or USB tethering) on, and that *Disable unless needed* is off for its network
+  service.
+- **Sites fail in one app but work in others:** turn off Proton VPN's Split Tunneling (see DNS above).
+- **The phone has no internet while plugged in:** run `splitnet fix-tether`.
+- **The menu bar shows old labels after an update:** quit it and open it again.
 
 ## Windows
 
@@ -169,6 +214,8 @@ engines go the blocked-sites way. There's no learning or menu bar app on Windows
 | `cli/splitnet` | The macOS CLI and background watcher (Python 3.9+, standard library only) |
 | `dns-keeper/SplitNetDNS.swift` | Points macOS DNS at SplitNet while it runs, and cleans up if it crashes |
 | `menubar/` | The menu bar app (SwiftUI), its icon and `Info.plist` |
+| `config/custom-apps.example.json` | The starting settings file that `install.sh` copies |
+| `install.sh`, `Makefile` | Install for your user; checks, tests and builds |
 | `windows/` | The Windows script and its sing-box config template |
 | `shared/rules.json` | The built-in lists, generated from the CLI (`make rules`) |
 | `tests/` | Routing tests, including `sing-box check` of every link combination |
