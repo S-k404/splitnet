@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-steam-cellular-v24"
+SPLITNET_BUILD = "2026-12-07-phone-check-logs-v25"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -606,6 +606,14 @@ def resolve_nextdns_ips(iface: str | None = None) -> list[str]:
     return ips
 
 
+def is_ip(text: str) -> bool:
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        return False
+
+
 def cell_link_up(dev: str | None) -> bool:
     """True when the cellular interface exists, is up, has an IPv4 address and a scoped default route."""
     if not dev:
@@ -645,11 +653,16 @@ def tcp_connects(dev: str, hosts: tuple[str, ...] = ("1.1.1.1", "8.8.8.8"), time
     return False
 
 
+def curl_failure(detail: str) -> str:
+    """"curl: (28) Operation timed out after 6001 milliseconds with 0 bytes" -> "operation timed out"."""
+    return re.sub(r"^curl: \(\d+\)\s*", "", detail).split(" after ")[0].strip().lower() or "failed"
+
+
 def phone_internet(dev: str, timeout: float = 6.0) -> tuple[bool, str]:
     """(works, its public IP or what failed). A busy phone link that only manages to connect counts."""
     ok, detail = curl_check("https://api.ipify.org", iface=dev, timeout=timeout)
     if not ok and tcp_connects(dev):
-        return True, f"busy ({detail.split(':', 1)[0]} on a full fetch, but it connects)"
+        return True, f"busy: a full fetch {curl_failure(detail)}, but it connects"
     return ok, detail
 
 
@@ -2610,7 +2623,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             c_ok, c_ip = phone_internet(cell_dev, timeout=6)
             if not c_ok:
                 # Link is up but nothing gets through (hotspot still coming up, or no signal): Steam
-                # and games wait until the checks above see the phone's data working.
+                # and games wait until the checks above see the phone's data working. Said in the
+                # log, or the next "getting through again" follows another with nothing between.
+                append_splitnet_log(PHONE_NO_DATA.format(dev=cell_dev) + f" (the full check: {curl_failure(c_ip)})")
                 cell_up, no_data, phone_bad, phone_good = False, True, 0, 0
                 want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data)
                 if want == applied and not force_reload:
@@ -2647,7 +2662,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         append_splitnet_log(
             f"{what} [{want}], {how}: Steam and games via {steam_route_label(meta)}, "
             f"blocked sites via {meta['routes']['blocked']}"
-            + (f" (cellular IP {c_ip})" if c_ip != "-" else "")
+            + ("" if c_ip == "-" else f" (cellular IP {c_ip})" if is_ip(c_ip) else f" (cellular {c_ip})")
         )
         applied, pending, seen, force_reload = want, None, 0, False
         time.sleep(3)
@@ -2885,7 +2900,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
 
     phone_route = meta.get("cell_up") or meta.get("wifi_phone")
-    steam_ok, steam_code = False, "offline (no phone)"
+    steam_ok, steam_code = False, ("offline (waiting for the phone's mobile data)" if meta.get("phone_no_data")
+                                   else "offline (no phone)")
     if phone_route:
         steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=12)
     cell_text = (c_ip if meta.get("cell_up") else
@@ -3001,6 +3017,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
         return 0
     if pid is not None or not AS_ROOT:
         require_sudo(["stop"])
+    append_splitnet_log("Stopped (asked from the menu bar or `splitnet stop`)")
     _stop_internal()
     time.sleep(0.5)
     ok, ip = curl_check("https://api.ipify.org", timeout=5)
@@ -3933,6 +3950,8 @@ def main() -> int:
     if cmd == "restart":
         if not AS_ROOT:
             require_sudo(["restart"])
+        if singbox_pid() is not None:  # the watcher's own restarts log why (supervise_restart)
+            append_splitnet_log("Restarting (asked from the menu bar or `splitnet restart`)")
         _stop_internal()
         time.sleep(0.4)
         return cmd_start(args)
