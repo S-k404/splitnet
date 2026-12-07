@@ -113,10 +113,10 @@ class RoutePlan(unittest.TestCase):
             r = sn.plan_routes(cell, "utun5" if proton else None)
             self.assertEqual((r["steam"], r["blocked"]), (steam, blocked), (cell, proton))
 
-    def test_game_engines_use_the_phone_but_never_go_offline(self):
-        # Unity and Godot go with the games over the phone, but their sites, sign-in and license
-        # checks must keep working without it: then Proton, then Wi-Fi.
-        expect = {(True, True): "cellular", (True, False): "cellular", (False, True): "proton", (False, False): "wifi"}
+    def test_game_engines_use_proton_then_the_phone_and_never_go_offline(self):
+        # Asked for on 2026-12-07: apps other than Steam use Proton while it's connected, leaving the
+        # phone to Steam, and the phone again when Proton stops. Without either, the Wi-Fi.
+        expect = {(True, True): "proton", (True, False): "cellular", (False, True): "proton", (False, False): "wifi"}
         for (cell, proton), engines in expect.items():
             self.assertEqual(sn.plan_routes(cell, "utun5" if proton else None)["engines"], engines, (cell, proton))
 
@@ -125,23 +125,19 @@ class RoutePlan(unittest.TestCase):
         r = sn.plan_routes(False, None, wifi_phone=True)
         self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "wifi", "wifi"))
         r = sn.plan_routes(False, "utun5", wifi_phone=True)
-        self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "wifi", "proton"))
+        self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "proton", "proton"))
         r = sn.plan_routes(True, None, wifi_phone=True)
         self.assertEqual((r["steam"], r["engines"]), ("cellular", "cellular"))
         self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", True)["steam-via"], "wifi-out")
         self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", False)["steam-via"], "cellular-out")
 
-    def test_a_phone_without_data_sends_steam_over_the_wifi(self):
-        # 2026-12-07 17:49: the phone's mobile data died for minutes while it stayed plugged in, and
-        # Steam's download stopped. Asked for: Steam over the Wi-Fi until the phone's data is back.
-        r = sn.plan_routes(False, None, phone_no_data=True)
-        self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "wifi", "wifi"))
-        r = sn.plan_routes(False, "utun5", phone_no_data=True)
-        self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "proton", "proton"))
-        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", phone_no_data=True)["steam-via"],
-                         "wifi-out")
-        # No phone at all: still offline, as asked for in v20.
-        self.assertEqual(sn.plan_routes(False, None)["steam"], "none")
+    def test_steam_never_uses_the_wifi_or_proton(self):
+        # 2026-12-07: Steam over the Wi-Fi, or over Proton (which runs over the Wi-Fi), gets the Mac
+        # thrown off the campus network. Without the phone it waits, whatever else is connected.
+        for proton in ("utun5", None):
+            self.assertEqual(sn.plan_routes(False, proton)["steam"], "none")
+            self.assertEqual(sn.plan_selectors(settings(), False, proton, "wifi")["steam-via"], "cellular-out")
+        self.assertEqual(sn.plan_selectors(settings(), True, "utun5", "wifi")["steam-via"], "cellular-out")
 
     def test_link_signature_marks_a_phone_without_data(self):
         self.assertEqual(sn.link_sig(None, None, "wifi", phone_no_data=True), "cell=- proton=- dns=wifi phone=nodata")
@@ -342,10 +338,11 @@ class BuildConfig(Sandbox):
         cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=True)
         self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")  # a plugged-in phone first
 
-    def test_a_phone_without_data_leaves_steam_on_the_wifi(self):
+    def test_a_phone_without_data_keeps_steam_waiting_on_it(self):
         cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=False, phone_no_data=True)
-        self.assertEqual(self.selected(cfg, "steam-via"), "wifi-out")
-        self.assertEqual(sn.steam_route_label(meta), "the Wi-Fi (the phone has no data)")
+        self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
+        self.assertEqual(self.selected(cfg, "blocked-via"), "wifi-out")
+        self.assertEqual(sn.steam_route_label(meta), "nothing (waiting for the phone's mobile data)")
         self.assertTrue(sn.state_record(meta, "sig")["phone_no_data"])
         # Same shape as with the phone working, so the watcher switches it live.
         _, with_phone = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False)
@@ -433,7 +430,7 @@ class BuildConfig(Sandbox):
         for tag in ("geo-games", "geo-game-downloads"):
             (self.tmp / "rules").mkdir(exist_ok=True)
             (self.tmp / "rules" / f"{tag}.srs").write_bytes(b"x" * 32)
-        for (cell, proton), want in {(True, True): "cellular-out", (True, False): "cellular-out",
+        for (cell, proton), want in {(True, True): "proton-out", (True, False): "cellular-out",
                                      (False, True): "proton-out", (False, False): "wifi-out"}.items():
             cfg, _ = self.build(cell, proton)
             rules, doms, apps = self.engine_rules(cfg)
@@ -983,10 +980,10 @@ class WifiOutage(unittest.TestCase):
         self.assertEqual([c["wifi_phone"] for c in configs], [True])
         self.assertEqual(len(selected), 1)  # switched live, not reloaded
 
-    def test_phone_data_dropping_moves_steam_to_the_wifi_and_back(self):
-        # 2026-12-07 17:49: the phone stayed plugged in but its mobile data died; Steam's download
-        # stopped and the icon went yellow. Now Steam moves to the Wi-Fi live, and back to the phone
-        # once its data gets through again. One failed check is not enough.
+    def test_phone_data_dropping_is_noticed_and_its_return_too(self):
+        # 2026-12-07 17:49: the phone stayed plugged in but its mobile data died for minutes. The
+        # watcher now notices (blocked sites and engines leave it, live; Steam waits on it) and
+        # notices the data coming back. One failed check is not enough.
         configs, selected, logs = [], [], []
         phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": True}
         passes = ([phone] * 6 + [dict(phone, data=False)] * 4 + [phone] * 2  # one bad check
