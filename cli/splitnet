@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-log-trim-v26"
+SPLITNET_BUILD = "2026-12-07-phone-5g-v27"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -625,8 +625,10 @@ def cell_link_up(dev: str | None) -> bool:
 # The phone is plugged in (or paired) and its link is up, but nothing gets through it to the internet:
 # its mobile data dropped (no signal, or the plan's data or speed limit). Seen 2026-12-07 from 17:49:
 # the iPhone answered over USB in 1 ms while every connection out through it timed out for minutes.
-PHONE_NO_DATA = ("The phone ({dev}) is connected, but its mobile data isn't getting through: "
-                 "check its signal and data plan; Steam and games wait for it")
+# The phone has lost its own data connection (on 2026-12-07 its carrier prefix was new when it came
+# back), so restarting SplitNet can't help; turning Airplane mode on and off makes the phone connect again.
+PHONE_NO_DATA = ("The phone ({dev}) is connected, but its mobile data isn't getting through: toggle "
+                 "Airplane mode on the phone (restarting SplitNet won't help); Steam and games wait for it")
 
 IP_BOUND_IF = 25  # <netinet/in.h>: send this socket's packets out of one interface only
 
@@ -651,6 +653,33 @@ def tcp_connects(dev: str, hosts: tuple[str, ...] = ("1.1.1.1", "8.8.8.8"), time
         finally:
             s.close()
     return False
+
+
+HOTSPOT_NET_RE = re.compile(r"network type: ([^,]+), signal strength: (\d+), group: \d+, model (iPhone[\w,]*)")
+LOG_TIME_RE = re.compile(r"^\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d)")
+
+
+def parse_phone_network(text: str) -> dict | None:
+    """The iPhone's last {"type": "5G"/"LTE"/..., "signal": 0-4, "at": "HH:MM:SS"} in sharingd's log."""
+    last, at = None, None
+    for line in text.splitlines():
+        if m := LOG_TIME_RE.match(line):
+            at = m.group(1)
+        for d in HOTSPOT_NET_RE.finditer(line):
+            last = {"type": d.group(1).strip(), "signal": int(d.group(2)), "at": at}
+    return last
+
+
+def phone_network(window: str = "1h") -> dict | None:
+    """What the iPhone reports about its mobile network: over USB the Mac learns nothing of it, but
+    the phone's Instant Hotspot Bluetooth advertisement carries its network type and signal (the
+    Wi-Fi menu shows them), and sharingd logs each change. None if nothing in `window` (Bluetooth
+    off, or no iPhone on this Mac's Apple Account). On 2026-12-07 the phone went between 5G and
+    LTE about 8 times an hour on 1-3 bars, its USB link restarted on switches to 5G (18:44, 18:48),
+    and its data stalled for 10+ minutes twice while it showed 5G (17:50, 21:51)."""
+    res = run(["/usr/bin/log", "show", "--style", "compact", "--last", window, "--predicate",
+               'process == "sharingd" AND eventMessage CONTAINS "network type:"'], timeout=20)
+    return parse_phone_network(res.stdout) if res.returncode == 0 else None
 
 
 def curl_failure(detail: str) -> str:
@@ -1734,22 +1763,123 @@ def retry_once(probe, *args, passed=probe_passed):
 BUSY_LINK_BYTES_PER_SEC = 1_000_000
 
 
+# How a new connection fails on a phone link that a download fills: on 2026-12-07 at 22:20, with
+# Steam pulling 4.6 MB/s, new TCP connections over the phone timed out (IPv4 and IPv6 alike) and
+# TLS to dns.nextdns.io was cut mid-handshake (SSL_ERROR_SYSCALL), while ping still answered.
+BUSY_LINK_FAILURES = ("timed out", "ssl_error_syscall", "connection reset", "recv failure", "empty reply")
+
+
 def excused_as_busy(check: dict, busy: bool) -> bool:
-    """A timeout on a link that is busy moving data means it is slow to answer, not down."""
-    if busy and not check["ok"] and "timed out" in check["detail"]:
+    """A connection failing on a link that is busy moving data means it is slow to answer, not down.
+    An answer that came back wrong (an HTTP status, a bad DNS reply) still warns."""
+    if busy and not check["ok"] and any(k in str(check["detail"]).lower() for k in BUSY_LINK_FAILURES):
         check["busy"] = True
         check["detail"] = "Link busy, check timed out"
     return check.get("busy", False)
 
 
 def append_splitnet_log(msg: str) -> None:
+    """Writes to the log and to events.log (see trim_events)."""
+    line = f"[splitnet] {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n"
+    events = LOG_PATH.with_name("events.log")
     try:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_PATH, "a") as f:
-            f.write(f"[splitnet] {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
-        LOG_PATH.chmod(0o644)
+        if not events.exists():  # the first time, start from the events still in the log
+            events.write_bytes(b"".join(
+                ln for p in (LOG_PATH.with_suffix(".log.1"), LOG_PATH) if p.exists()
+                for ln in p.read_bytes().splitlines(keepends=True) if ln.startswith(b"[splitnet] ")))
     except Exception:
         pass
+    for path in (LOG_PATH, events):
+        try:
+            with open(path, "a") as f:
+                f.write(line)
+            path.chmod(0o644)
+        except Exception:
+            pass
+    trim_events(events)
+
+
+def trim_events(path: Path, limit: int = 1024 * 1024, keep: int = 256 * 1024) -> None:
+    """events.log holds only SplitNet's own lines. sing-box writes a few MB an hour to the log, so
+    each trim of it took the history of phone drops along (on 2026-12-07 at 22:00 only the last
+    15 minutes were left). Past `limit` it keeps its last `keep` bytes, from a whole line: weeks."""
+    try:
+        if path.stat().st_size <= limit:
+            return
+        with open(path, "r+b") as f:
+            f.seek(-keep, os.SEEK_END)
+            tail = f.read()
+            tail = tail[tail.find(b"\n") + 1:]
+            f.seek(0)
+            f.truncate()
+            f.write(tail)
+    except Exception:
+        pass
+
+
+EVENT_LINE_RE = re.compile(r"^\[splitnet\] (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) (.*)$")
+LINK_SIG_RE = re.compile(r"\[cell=(\S+) proton=\S+ dns=\S+([^\]]*)\]")
+NET_EVENT_RE = re.compile(r"^Phone network: (.+?) -> (.+?) \(signal \d/4(?:, at (\d\d:\d\d:\d\d))?\)")
+NEAR_SWITCH = 120  # s: the phone's network is read about once a minute, after sharingd logs it
+
+
+def phone_outages(lines: list[str], now: float, hours: float = 24) -> list[dict]:
+    """The times Steam couldn't use the phone, oldest first, from SplitNet's events: the phone gone
+    (unplugged, or iOS restarting its hotspot, as it does when the phone's mobile data drops) or
+    connected without mobile data (no_data). One ends when Steam is back on the phone or SplitNet
+    is stopped; the last may still be going on (end None). Only those in the last `hours`. Each
+    has the phone's network when it began ("net", None if unknown) and whether the phone moved
+    onto 5G within NEAR_SWITCH seconds of it ("to_5g")."""
+    out, cur, nets = [], None, []  # nets: (when, old, new) from "Phone network" events
+    for raw in lines:
+        m = EVENT_LINE_RE.match(raw)
+        if not m:
+            continue
+        try:
+            t = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            continue
+        msg = m.group(2)
+        if nm := NET_EVENT_RE.match(msg):
+            at = t
+            if nm.group(3):  # sharingd's own time of the change, up to a minute before this line
+                at = time.mktime(time.strptime(m.group(1)[:11] + nm.group(3), "%Y-%m-%d %H:%M:%S"))
+                at -= 86400 if at > t + 60 else 0
+            nets.append((at, nm.group(1), nm.group(2)))
+            continue
+        if msg.startswith("Stopped ("):
+            up = True  # SplitNet is off: nothing more is known about the phone
+        elif sig := LINK_SIG_RE.search(msg):
+            up = sig.group(1) != "-" or "wifi=phone" in sig.group(2)
+        elif msg.startswith("Started cleanly ("):
+            up = "cell=down" not in msg
+        elif "mobile data isn't getting through" in msg:
+            up = False
+        else:
+            continue
+        if up:
+            if cur:
+                out.append(dict(cur, end=t))
+            cur = None
+            continue
+        if cur is None:
+            cur = {"start": t, "end": None, "no_data": False}
+        cur["no_data"] = cur["no_data"] or "mobile data isn't getting through" in msg or "phone=nodata" in msg
+    if cur:
+        out.append(cur)
+    for o in out:
+        before = [n for n in nets if n[0] <= o["start"]]
+        o["net"] = before[-1][2] if before else None
+        o["to_5g"] = any(abs(at - o["start"]) <= NEAR_SWITCH and new.startswith("5G") and not old.startswith("5G")
+                         and old != "?" for at, old, new in nets)
+    since = now - hours * 3600
+    return [o for o in out if (o["end"] or now) >= since]
+
+
+def fmt_span(secs: float) -> str:
+    m = int(secs // 60)
+    return f"{int(secs)}s" if secs < 60 else f"{m}m" if m < 60 else f"{m // 60}h{m % 60:02d}m"
 
 
 # sing-box logs these at ERROR level, but they're routine, so status doesn't list them:
@@ -2446,6 +2576,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         return dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev, alt_ok)
 
     learner = None
+    phone_net: str | None = None
     tick = 0
     port = 9090
     dns_log = LogTail()
@@ -2484,6 +2615,15 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             append_splitnet_log(f"watch: check failed: {e}")
             time.sleep(5)
             continue
+
+        # The phone's network (5G or LTE), about once a minute while it's connected: each change goes
+        # in the log, so status can tell which network the phone was on when its data dropped.
+        if (cell_up or wifi_phone) and tick % 20 == 2:
+            net = phone_network("3m" if phone_net else "1h")
+            if net and net["type"] != phone_net:
+                append_splitnet_log(f"Phone network: {phone_net or '?'} -> {net['type']} "
+                                    f"(signal {net['signal']}/4, at {net['at']})")
+                phone_net = net["type"]
 
         # A plain connect, so a phone full of a Steam download still passes (see tcp_connects).
         if not cell_up:
@@ -3410,6 +3550,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             else:
                 print(f"  {'System DNS (NextDNS)':<24} [{c('FAIL', RED)}]  {sn.get('error')}")
 
+    print_phone_outages(None if getattr(args, "fast", False) else phone_network())
+
     print()
     if snap["issues"]:
         print(c("Issues Detected:", RED + BOLD))
@@ -3424,6 +3566,48 @@ def cmd_status(args: argparse.Namespace) -> int:
         for line in snap["log_issues"]:
             print(f"  {DIM}{line}{RESET}")
     return 0
+
+
+LTE_TIP = ("On the phone: Settings → Mobile Service (or Mobile Data) → Mobile Data Options → Voice & Data → "
+           "LTE keeps it off 5G")
+
+
+def print_phone_outages(net: dict | None, limit: int = 6) -> None:
+    """The phone's network now (`net`, see phone_network) and its last day, so a flaky phone shows
+    as one (see phone_outages)."""
+    try:
+        lines = active_log_path().with_name("events.log").read_text(errors="replace").splitlines()
+    except OSError:
+        lines = []
+    now = time.time()
+    outs = phone_outages(lines, now)
+    on_5g = bool(net and net["type"].startswith("5G"))
+    if net:
+        print()
+        print(f"{c('Phone Network', BOLD)}  {c(net['type'], YELLOW if on_5g else GREEN)}, "
+              f"signal {net['signal']}/4 (reported {net['at']})")
+        five_g_drops = [o for o in outs if o["to_5g"] or (o["net"] or "").startswith("5G")]
+        if on_5g and five_g_drops:
+            print("  " + c(f"{len(five_g_drops)} of the phone's {len(outs)} drops in the last day came on 5G or "
+                             "right after a switch to it.", YELLOW) + f" {LTE_TIP}.")
+    if not outs:
+        return
+    since = now - 24 * 3600
+    total = sum((o["end"] or now) - max(o["start"], since) for o in outs)
+    today = time.strftime("%Y-%m-%d")
+
+    def when(t: float) -> str:
+        return time.strftime("%H:%M" if time.strftime("%Y-%m-%d", time.localtime(t)) == today else "%a %H:%M",
+                             time.localtime(t))
+
+    print()
+    print(c("Phone Link, last 24 h", BOLD) + f"  ({len(outs)} time{'s' * (len(outs) != 1)} without it, "
+          f"{fmt_span(total)} in all)")
+    for o in outs[-limit:]:
+        end = when(o["end"]) if o["end"] else c("now", YELLOW)
+        why = "mobile data down" if o["no_data"] else "phone not connected"
+        on = ("  right after a switch to 5G" if o["to_5g"] else f"  on {o['net']}" if o["net"] else "")
+        print(f"  {when(o['start']):>9} → {end:<9} {fmt_span((o['end'] or now) - o['start']):>6}  {why}{on}")
 
 
 def cmd_watch(args: argparse.Namespace) -> int:

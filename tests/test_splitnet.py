@@ -781,6 +781,13 @@ class BusyLink(unittest.TestCase):
     def test_other_errors_warn_even_when_busy(self):
         self.assertEqual(self.check("HTTP 403", True), (False, "HTTP 403"))
 
+    def test_a_cut_handshake_on_a_busy_link_is_not_a_warning(self):
+        # 2026-12-07 22:20: Steam filled the phone and NextDNS's handshake over it was cut; the menu
+        # bar warned "NextDNS DoH over Cellular failed" although DNS (over Wi-Fi) was fine.
+        cut = "curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to dns.nextdns.io:443"
+        self.assertEqual(self.check(cut, True), (True, "Link busy, check timed out"))
+        self.assertEqual(self.check(cut, False), (False, cut))
+
 
 class RecentLogIssues(unittest.TestCase):
     LINES = [
@@ -894,7 +901,7 @@ class WifiOutage(unittest.TestCase):
         phone's hotspot ("hotspot"), whether the phone's link is up ("phone") and whether its data
         gets through ("data", default yes), whether a full fetch does ("fetch", default: as "data")
         and what a good one returns ("detail", default an IP). A key stays set until a later pass
-        changes it. Fallback probes are appended to `probes`, each written
+        changes it. "net" is what phone_network reports (default None). Fallback probes are appended to `probes`, each written
         config's arguments to `configs`, log lines to `logs`. config_changed, when given, is what each written config reports
         (default: changed); `shape` is the shape it reports. Returns (restarts, dns_path written)."""
 
@@ -949,6 +956,7 @@ class WifiOutage(unittest.TestCase):
             "pid_alive": lambda pid: True,
             "rotate_log_if_big": lambda: None,
             "fix_tether_sharing": lambda: [],
+            "phone_network": lambda window="1h": state.get("net"),
             "pin_wifi_routes": lambda s, d: None,
             "clash_get": lambda *a, **k: {"version": "1.14"},
             "dns_through_tunnel_ok": lambda: state["ip"] is not None,
@@ -1016,6 +1024,26 @@ class WifiOutage(unittest.TestCase):
         failed = [m for m in logs if "isn't getting through" in m]
         self.assertTrue(failed[-1].endswith("(the full check: operation timed out)"), failed)
         self.assertEqual([(c["cell_up"], c["phone_no_data"]) for c in configs], [(True, False)])
+
+    def test_the_phones_network_changes_are_logged(self):
+        # 2026-12-07: the phone's data stalled on 5G and its USB link restarted on switches to it.
+        # The watcher reads the phone's network about once a minute and logs each change only.
+        logs = []
+        lte = {"type": "LTE", "signal": 2, "at": "18:43:55"}
+        five_g = {"type": "5G", "signal": 1, "at": "18:44:26"}
+        on = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}
+        passes = [dict(on, net=lte)] * 45 + [dict(on, net=five_g)] * 45
+        self.run_passes(passes, config_changed=False, selected=[], start_sig="cell=en7 proton=- dns=wifi",
+                        logs=logs)
+        nets = [m for m in logs if m.startswith("Phone network")]
+        self.assertEqual(nets, ["Phone network: ? -> LTE (signal 2/4, at 18:43:55)",
+                                "Phone network: LTE -> 5G (signal 1/4, at 18:44:26)"])
+
+    def test_the_phones_network_is_not_read_without_the_phone(self):
+        logs = []
+        passes = [{"ip": self.IP, "nextdns": True, "alt": False, "net": {"type": "5G", "signal": 3, "at": "1"}}] * 45
+        self.run_passes(passes, config_changed=False, selected=[], logs=logs)
+        self.assertFalse([m for m in logs if m.startswith("Phone network")], logs)
 
     def test_a_busy_phone_is_not_logged_as_an_ip(self):
         phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}
@@ -1886,6 +1914,116 @@ class LogTrim(Sandbox):
         self.assertIn("rotate_log_if_big(limit=5 * 1024 * 1024)", start)
         self.assertNotIn("LOG_PATH.unlink()", start)
 
+
+
+class PhoneHistory(Sandbox):
+    def append(self, msg):
+        self.saved["append_splitnet_log"](msg)
+
+    def test_events_survive_the_log_being_trimmed(self):
+        # 2026-12-07 22:00: sing-box's lines had pushed all but the last 15 minutes of SplitNet's
+        # own out of the log. They now also go to events.log, which starts from what the log has.
+        sn.LOG_PATH.with_suffix(".log.1").write_text("[splitnet] 2026-12-07 21:46:55 older\nsing-box line\n")
+        sn.LOG_PATH.write_text("+0530 2026-12-07 21:50:00 INFO router: noise\n[splitnet] 2026-12-07 21:50:57 old\n")
+        self.append("new")
+        events = (self.tmp / "events.log").read_text().splitlines()
+        self.assertEqual(len(events), 3)
+        self.assertTrue(events[0].endswith(" older") and events[1].endswith(" old") and events[2].endswith(" new"))
+        sn.LOG_PATH.write_text("")  # trimmed
+        sn.rotate_log_if_big(limit=0)
+        self.append("newer")
+        self.assertEqual(len((self.tmp / "events.log").read_text().splitlines()), 4)
+
+    def test_events_log_keeps_its_last_whole_lines(self):
+        path = self.tmp / "events.log"
+        path.write_bytes(b"".join(b"[splitnet] 2026-12-07 10:00:00 line %06d\n" % i for i in range(40000)))
+        sn.trim_events(path, limit=1024 * 1024, keep=256 * 1024)
+        data = path.read_bytes()
+        self.assertLessEqual(len(data), 256 * 1024)
+        self.assertTrue(data.startswith(b"[splitnet] "))
+        self.assertTrue(data.endswith(b"line 039999\n"))
+        sn.trim_events(path, limit=1024 * 1024)
+        self.assertEqual(path.read_bytes(), data)
+
+    # SplitNet's events on 2026-12-07 from 21:46 to 22:03, with the phone's network as sharingd logged it.
+    DAY = """[splitnet] 2026-12-07 21:40:00 Phone network: ? -> 5G (signal 3/4, at 21:39:42)
+[splitnet] 2026-12-07 21:46:55 links changed [cell=en7 proton=utun7 dns=wifi], switched live: Steam and games via cellular, blocked sites via proton (cellular IP 203.0.113.1)
+[splitnet] 2026-12-07 21:48:00 Phone network: 5G -> LTE (signal 2/4, at 21:47:47)
+[splitnet] 2026-12-07 21:49:30 Phone network: LTE -> 5G (signal 3/4, at 21:48:46)
+[splitnet] 2026-12-07 21:50:57 links changed [cell=- proton=utun7 dns=wifi], switched live: Steam and games via nothing (no phone), blocked sites via proton
+[splitnet] 2026-12-07 21:51:23 The phone (en7) is connected, but its mobile data isn't getting through: toggle Airplane mode on the phone (restarting SplitNet won't help); Steam and games wait for it (the full check: connection timed out)
+[splitnet] 2026-12-07 21:51:24 links changed [cell=- proton=utun7 dns=wifi phone=nodata], switched live: Steam and games via nothing (waiting for the phone's mobile data), blocked sites via proton
+[splitnet] 2026-12-07 22:00:02 Restarting (asked from the menu bar or `splitnet restart`)
+[splitnet] 2026-12-07 22:00:18 Started cleanly (wifi=192.0.2.5, cell=down: The phone (en7) is connected, but its mobile data isn't getting through: check its signal and data plan; Steam and games wait for it, steam=offline (waiting for the phone's mobile data))
+[splitnet] 2026-12-07 22:02:32 The phone's (en7) mobile data is getting through again
+[splitnet] 2026-12-07 22:02:39 links changed [cell=- proton=utun7 dns=wifi], switched live: Steam and games via nothing (no phone), blocked sites via proton
+[splitnet] 2026-12-07 22:02:46 links changed [cell=en7 proton=utun7 dns=wifi], switched live: Steam and games via cellular, blocked sites via proton (cellular IP 203.0.113.2)
+[splitnet] 2026-12-07 22:05:00 Phone network: 5G -> LTE (signal 2/4, at 22:03:15)
+[splitnet] 2026-12-07 22:06:00 links changed [cell=- proton=utun7 dns=wifi], switched live: Steam and games via nothing (no phone), blocked sites via proton
+[splitnet] 2026-12-07 22:07:00 Stopped (asked from the menu bar or `splitnet stop`)
+[splitnet] 2026-12-07 22:08:00 Started cleanly (wifi=192.0.2.5, cell=down: no phone, steam=offline (no phone))
+""".splitlines()
+
+    @staticmethod
+    def at(hms):
+        return sn.time.mktime(sn.time.strptime("2026-12-07 " + hms, "%Y-%m-%d %H:%M:%S"))
+
+    def test_outages_from_the_events(self):
+        outs = sn.phone_outages(self.DAY, now=self.at("22:10:00"))
+        got = [(o["start"], o["end"], o["no_data"], o["net"], o["to_5g"]) for o in outs]
+        self.assertEqual(got, [
+            # gone at 21:50:57 on 5G (switched 2 min 11 s before: not "right after"); then up without
+            # data until 22:02:46
+            (self.at("21:50:57"), self.at("22:02:46"), True, "5G", False),
+            # unplugged at 22:06 on LTE; ended by `stop`
+            (self.at("22:06:00"), self.at("22:07:00"), False, "LTE", False),
+            # started without the phone and still going
+            (self.at("22:08:00"), None, False, "LTE", False),
+        ])
+
+    def test_a_drop_right_after_a_switch_to_5g(self):
+        # 18:44 that day: the USB link restarted at 18:44:19, sharingd said 5G at 18:44:26, and the
+        # watcher, reading it about once a minute, logged that after the phone was back.
+        lines = """[splitnet] 2026-12-07 18:44:00 Phone network: ? -> LTE (signal 2/4, at 18:43:55)
+[splitnet] 2026-12-07 18:44:19 links changed [cell=- proton=- dns=wifi], switched live: x
+[splitnet] 2026-12-07 18:44:30 links changed [cell=en7 proton=- dns=wifi], switched live: x
+[splitnet] 2026-12-07 18:45:00 Phone network: LTE -> 5G (signal 1/4, at 18:44:26)""".splitlines()
+        outs = sn.phone_outages(lines, now=self.at("19:00:00"))
+        self.assertEqual([(o["net"], o["to_5g"]) for o in outs], [("LTE", True)])
+
+    def test_old_outages_are_left_out(self):
+        outs = sn.phone_outages(self.DAY, now=self.at("22:10:00") + 24 * 3600, hours=24)
+        self.assertEqual([o["start"] for o in outs], [self.at("22:08:00")])  # still going
+
+    def test_phone_network_from_sharingd(self):
+        log = """2026-12-07 22:02:51.136 Df sharingd[785:4118b7] [com.apple.sharing:TetheringAgent] Devices changed: yes {
+    "AAAA" : <SFRemoteHotspotDevice: 0xc0, name: Phone, identifier: AAAA, battery life: 75, network type: 5G, signal strength: 2, group: 1, model iPhone14,7, has duplicates: no,
+    "77AA" : <SFRemoteHotspotDevice: 0xd0, name: Tablet, identifier: 77AA, battery life: 40, network type: 4G, signal strength: 4, group: 1, model iPad13,1, has duplicates: no,
+2026-12-07 22:03:37.564 Df sharingd[785:4130a4] [com.apple.sharing:TetheringAgent] Devices changed: yes {
+    "AAAA" : <SFRemoteHotspotDevice: 0x40, name: Phone, identifier: AAAA, battery life: 75, network type: LTE, signal strength: 1, group: 1, model iPhone14,7, has duplicates: no
+"""
+        self.assertEqual(sn.parse_phone_network(log), {"type": "LTE", "signal": 1, "at": "22:03:37"})
+        self.assertIsNone(sn.parse_phone_network("Filtering the log data using ...\n"))
+
+    def test_status_shows_the_5g_tip_only_with_drops(self):
+        five_g = {"type": "5G", "signal": 2, "at": "22:09:54"}
+        events = self.tmp / "events.log"
+        events.write_text("\n".join(self.DAY) + "\n")
+        with mock.patch.object(sn, "active_log_path", lambda: sn.LOG_PATH), \
+                mock.patch.object(sn.time, "time", lambda: self.at("22:10:00")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sn.print_phone_outages(five_g)
+            text = out.getvalue()
+            self.assertIn("Voice & Data", text)
+            self.assertIn("1 of the phone's 3 drops", text)
+            self.assertIn("mobile data down  on 5G", text)
+            events.write_text("")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sn.print_phone_outages(five_g)
+            self.assertIn("5G", out.getvalue())
+            self.assertNotIn("Voice & Data", out.getvalue())
 
 if __name__ == "__main__":
     unittest.main()
