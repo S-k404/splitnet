@@ -211,7 +211,7 @@ class PhoneLink(unittest.TestCase):
                 mock.patch.object(sn, "tcp_connects", return_value=True):
             ok, detail = sn.phone_internet("en7")
         self.assertTrue(ok)
-        self.assertIn("busy", detail)
+        self.assertEqual(detail, "busy: a full fetch operation timed out, but it connects")
         with mock.patch.object(sn, "curl_check", return_value=slow), \
                 mock.patch.object(sn, "tcp_connects", return_value=False):
             self.assertEqual(sn.phone_internet("en7"), slow)
@@ -892,7 +892,9 @@ class WifiOutage(unittest.TestCase):
         """Like run_watcher, but each pass says Wi-Fi's address and whether NextDNS ("nextdns") and
         the encrypted fallback ("alt") answer over Wi-Fi, and optionally whether the Wi-Fi is the
         phone's hotspot ("hotspot"), whether the phone's link is up ("phone") and whether its data
-        gets through ("data", default yes). Fallback probes are appended to `probes`, each written
+        gets through ("data", default yes), whether a full fetch does ("fetch", default: as "data")
+        and what a good one returns ("detail", default an IP). A key stays set until a later pass
+        changes it. Fallback probes are appended to `probes`, each written
         config's arguments to `configs`, log lines to `logs`. config_changed, when given, is what each written config reports
         (default: changed); `shape` is the shape it reports. Returns (restarts, dns_path written)."""
 
@@ -939,7 +941,9 @@ class WifiOutage(unittest.TestCase):
             "detect_interfaces": lambda s: ("en0", "en7", "iPhone USB"),
             "cell_link_up": lambda dev: bool(state.get("phone")),
             "tcp_connects": lambda dev, *a, **k: state.get("data", True),
-            "phone_internet": lambda dev, *a, **k: (state.get("data", True), "203.0.113.9"),
+            "phone_internet": lambda dev, *a, **k: ((True, state.get("detail", "203.0.113.9"))
+                                                    if state.get("fetch", state.get("data", True))
+                                                    else (False, "curl: (28) Operation timed out")),
             "detect_proton": lambda: None,
             "iface_info": iface_info,
             "pid_alive": lambda pid: True,
@@ -995,6 +999,35 @@ class WifiOutage(unittest.TestCase):
         self.assertEqual(len(selected), 2)  # both switched live
         self.assertTrue(any("mobile data isn't getting through" in m for m in logs), logs)
         self.assertTrue(any("getting through again" in m for m in logs), logs)
+
+    def test_a_failed_check_before_switching_back_is_logged(self):
+        # 2026-12-07 18:14-18:15: two good connects logged "getting through again", the full check
+        # before switching back failed and silently marked the phone dead again, and the next two
+        # good connects logged "getting through again" a second time with nothing in between.
+        configs, logs = [], []
+        dead = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": False}
+        back = dict(dead, data=True, fetch=False)
+        passes = [dead] * 4 + [back] * 12 + [dict(back, fetch=True)] * 40  # each pass updates the last
+        self.run_passes(passes, configs=configs, config_changed=False, selected=[],
+                        start_sig="cell=- proton=- dns=wifi phone=nodata", logs=logs)
+        events = ["back" if "getting through again" in m else "dead" for m in logs if "mobile data" in m]
+        self.assertIn(["back", "dead", "back"], [events[i:i + 3] for i in range(len(events))], events)
+        self.assertNotIn(["back", "back"], [events[i:i + 2] for i in range(len(events))], events)
+        failed = [m for m in logs if "isn't getting through" in m]
+        self.assertTrue(failed[-1].endswith("(the full check: operation timed out)"), failed)
+        self.assertEqual([(c["cell_up"], c["phone_no_data"]) for c in configs], [(True, False)])
+
+    def test_a_busy_phone_is_not_logged_as_an_ip(self):
+        phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}
+        busy = "busy: a full fetch operation timed out, but it connects"
+        self.assertEqual(sn.is_ip("198.51.100.7"), True)
+        self.assertEqual(sn.is_ip("2001:db8::1"), True)
+        self.assertEqual(sn.is_ip(busy), False)
+        for detail, said in (("203.0.113.9", "(cellular IP 203.0.113.9)"), (busy, f"(cellular {busy})")):
+            logs = []
+            self.run_passes([dict(phone, detail=detail)] * 8, config_changed=False, selected=[], logs=logs)
+            switched = [m for m in logs if m.startswith("links changed")]
+            self.assertTrue(switched and switched[0].endswith(said), logs)
 
     def test_a_phone_unplugged_without_data_takes_steam_offline(self):
         configs = []

@@ -208,7 +208,8 @@ See `config/custom-apps.example.json`. Main keys:
 ### Troubleshooting
 
 - **Run `splitnet status` first.** It checks every link and DNS and lists anything wrong. The full
-  log is `/var/db/splitnet/splitnet.log`.
+  log is `/var/db/splitnet/splitnet.log`. It also notes each stop and restart and who asked for it,
+  and why a check of the phone's data failed.
 - **Steam or a game store won't connect:** they only use the phone. Check that the phone is plugged in
   with Personal Hotspot (or USB tethering) on, and that *Disable unless needed* is off for its network
   service.
