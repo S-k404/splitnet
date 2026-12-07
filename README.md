@@ -3,10 +3,11 @@
 Use Wi-Fi and your phone's mobile data at the same time on a Mac (or a Windows PC).
 
 Everyday traffic stays on Wi-Fi. Steam and the other game stores and launchers go out through the
-phone, and only the phone: without it they're offline, never on Proton or the Wi-Fi. Anything else
-the Wi-Fi network blocks (gambling, streaming and torrent sites and apps) goes through the phone too,
-or through Proton VPN when it's connected. Game engines (Unity, Godot) use the phone as well, but
-carry on over Proton or the Wi-Fi without it.
+phone, and only the phone: without it (or its mobile data) they wait, offline, never on Proton or
+the Wi-Fi. A game download over the Wi-Fi, even inside Proton, can get the Mac thrown off a campus
+network. Anything else the Wi-Fi network blocks (gambling, streaming and torrent sites and apps),
+and game engines (Unity, Godot), go through Proton VPN while it's connected, which leaves the
+phone's bandwidth to Steam, and through the phone when it isn't.
 
 It is built on [sing-box](https://github.com/SagerNet/sing-box): a local TUN adapter decides, per
 connection, which network to send it out on. It is not a VPN service; nothing leaves your machine
@@ -17,14 +18,22 @@ except your own traffic on your own links.
 | Traffic | Phone connected | Phone and Proton connected | Only Proton | Neither |
 |---|---|---|---|---|
 | Steam (client, downloads, games, Wine/CrossOver games), other game stores and launchers (Epic and Unreal, GOG, itch.io, Battle.net, EA, Ubisoft, Riot, Roblox, Minecraft…) and your custom apps | phone | **phone** | offline | offline |
-| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | phone | **phone** | Proton | Wi-Fi |
+| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | phone | Proton | Proton | Wi-Fi |
 | Other sites and apps the Wi-Fi blocks | phone | Proton | Proton | Wi-Fi |
-| Everything else, plus LAN, printers, the captive portal and Microsoft's download servers | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
+| Everything else, plus LAN, printers, the captive portal, Microsoft's download servers, and GitHub (app updates such as Bridgeplay's) | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
 
 Plugging the phone in or out, or turning Proton on or off, switches the routes within a few seconds
 without a reload, so your other connections stay up. Without the phone, Steam's and the games'
 connections fail at once, so they go offline instead of hanging. If sing-box ever stops, SplitNet
-starts it again by itself.
+starts it again by itself. The phone moving to another adapter (USB to Bluetooth, say) needs a new
+config, and then SplitNet restarts, which drops open connections once.
+
+A phone plugged in while a Steam download fills it is still counted as working: SplitNet checks that
+connections open through it, not just that a page loads in a few seconds. SplitNet checks this every
+15 seconds or so. When two checks in a row fail, the phone's mobile data has really stopped (no
+signal, or the plan's limit): `splitnet status` and the menu bar say so, blocked sites and engines
+move to Proton or the Wi-Fi, and Steam stays on the phone and waits. Two good checks bring the
+rest back, and Steam's download carries on.
 
 Some addresses always stay on Wi-Fi, outside the tunnel, so they survive SplitNet starting, stopping
 and switching: Anthropic's API (`160.79.104.0/23`, so Claude sessions don't drop), plus anything you
@@ -91,8 +100,14 @@ uses the phone or Proton.
 | **Windows**, USB | Works once Apple's driver is installed (from the **Apple Devices** app or iTunes). The adapter is *Apple Mobile Device Ethernet*. | Works natively over RNDIS (*Remote NDIS based Internet Sharing Device*). |
 | **Windows**, Bluetooth | Works (*Bluetooth Device (Personal Area Network)*). | Works. |
 
-A phone's Wi-Fi hotspot can't be used at the same time as the Wi-Fi network on a single Wi-Fi card.
-Use USB or Bluetooth instead.
+SplitNet finds the phone by itself: first an adapter macOS names after a phone (*iPhone USB*, an
+Android phone's name), then any other wired adapter macOS marks as a metered phone connection, then
+Bluetooth. Other Ethernet adapters,
+Thunderbolt ports and adapters shared by Internet Sharing are never picked.
+
+If the Mac's Wi-Fi itself is joined to the phone's hotspot, there is no other Wi-Fi to split from:
+SplitNet sees that, and Steam and the games use the Wi-Fi (the phone) instead of going offline. A
+phone plugged in as well is still preferred.
 
 ## macOS
 
@@ -197,6 +212,12 @@ See `config/custom-apps.example.json`. Main keys:
 - **Steam or a game store won't connect:** they only use the phone. Check that the phone is plugged in
   with Personal Hotspot (or USB tethering) on, and that *Disable unless needed* is off for its network
   service.
+- **The icon turns yellow and status says the phone *is connected, but its mobile data isn't getting
+  through*:** the phone itself has lost its data (signal, or the plan's daily limit): open a page on
+  the phone to check. Steam waits for it, and SplitNet picks the phone up again when its data
+  returns.
+- **Steam pages (store, Community) are slow while a game downloads:** both share the phone. Set a
+  limit in *Steam → Settings → Downloads → Limit bandwidth to* to leave room.
 - **Sites fail in one app but work in others:** turn off Proton VPN's Split Tunneling (see DNS above).
 - **The phone has no internet while plugged in:** run `splitnet fix-tether`.
 - **The menu bar shows old labels after an update:** quit it and open it again.

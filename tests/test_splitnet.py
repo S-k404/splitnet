@@ -79,6 +79,9 @@ class Sandbox(unittest.TestCase):
             "LOG_PATH": self.tmp / "splitnet.log",
             "CONFIG_PATH": self.tmp / "config.json",
             "detect_interfaces": lambda s: ("en0", "en7", "iPhone USB"),
+            "wifi_is_phone": lambda dev, ipv4=None: False,
+            "iface_info": lambda dev: {"exists": True, "active": True, "ipv6": [],
+                                       "ipv4": sn.PROTON_WG_ADDR if dev.startswith("utun") else "192.0.2.5"},
             "get_dhcp_dns": lambda dev: ["192.0.2.53"],
             "get_dhcp_domain": lambda dev: "campus.example",
             "get_scoped_dns": lambda dev: ["192.0.2.1"],
@@ -110,12 +113,112 @@ class RoutePlan(unittest.TestCase):
             r = sn.plan_routes(cell, "utun5" if proton else None)
             self.assertEqual((r["steam"], r["blocked"]), (steam, blocked), (cell, proton))
 
-    def test_game_engines_use_the_phone_but_never_go_offline(self):
-        # Unity and Godot go with the games over the phone, but their sites, sign-in and license
-        # checks must keep working without it: then Proton, then Wi-Fi.
-        expect = {(True, True): "cellular", (True, False): "cellular", (False, True): "proton", (False, False): "wifi"}
+    def test_game_engines_use_proton_then_the_phone_and_never_go_offline(self):
+        # Asked for on 2026-12-07: apps other than Steam use Proton while it's connected, leaving the
+        # phone to Steam, and the phone again when Proton stops. Without either, the Wi-Fi.
+        expect = {(True, True): "proton", (True, False): "cellular", (False, True): "proton", (False, False): "wifi"}
         for (cell, proton), engines in expect.items():
             self.assertEqual(sn.plan_routes(cell, "utun5" if proton else None)["engines"], engines, (cell, proton))
+
+
+    def test_wifi_on_the_phones_hotspot_is_the_phone(self):
+        r = sn.plan_routes(False, None, wifi_phone=True)
+        self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "wifi", "wifi"))
+        r = sn.plan_routes(False, "utun5", wifi_phone=True)
+        self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "proton", "proton"))
+        r = sn.plan_routes(True, None, wifi_phone=True)
+        self.assertEqual((r["steam"], r["engines"]), ("cellular", "cellular"))
+        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", True)["steam-via"], "wifi-out")
+        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", False)["steam-via"], "cellular-out")
+
+    def test_steam_never_uses_the_wifi_or_proton(self):
+        # 2026-12-07: Steam over the Wi-Fi, or over Proton (which runs over the Wi-Fi), gets the Mac
+        # thrown off the campus network. Without the phone it waits, whatever else is connected.
+        for proton in ("utun5", None):
+            self.assertEqual(sn.plan_routes(False, proton)["steam"], "none")
+            self.assertEqual(sn.plan_selectors(settings(), False, proton, "wifi")["steam-via"], "cellular-out")
+        self.assertEqual(sn.plan_selectors(settings(), True, "utun5", "wifi")["steam-via"], "cellular-out")
+
+    def test_link_signature_marks_a_phone_without_data(self):
+        self.assertEqual(sn.link_sig(None, None, "wifi", phone_no_data=True), "cell=- proton=- dns=wifi phone=nodata")
+        self.assertEqual(sn.link_sig("en7", None, "wifi", phone_no_data=True), "cell=en7 proton=- dns=wifi")
+
+
+class PhoneLink(unittest.TestCase):
+    """Picking the phone's link: by name, then any link macOS marks as a phone's, then Bluetooth."""
+
+    PORTS = [("Ethernet Adapter (en3)", "en3"), ("USB 10/100/1G/2.5G LAN", "en8"), ("Thunderbolt Bridge", "bridge0"),
+             ("Wi-Fi", "en0"), ("Thunderbolt 1", "en1"), ("iPhone USB", "en7"), ("Bluetooth PAN", "en9")]
+
+    def pick(self, up, metered=(), ports=None):
+        """`up`: devices with an address; `metered`: those macOS marks as a phone's."""
+        table = {dev: {"active": dev in up, "ipv4": "192.0.2.9" if dev in up else None}
+                 for _, dev in (ports or self.PORTS)}
+        table["en8"] = {"active": True, "ipv4": None}  # the Raspberry Pi's adapter, shared by Internet Sharing
+        if "en8" in up:
+            table["en8"]["ipv4"] = "192.0.2.8"
+        asked = []
+
+        def is_metered(dev):
+            asked.append(dev)
+            return dev in metered
+
+        with mock.patch.object(sn, "iface_is_metered", is_metered):
+            return sn.pick_phone_link(ports or self.PORTS, "en0", table), asked
+
+    def test_iphone_usb_first(self):
+        self.assertEqual(self.pick({"en7", "en9", "en0"})[0], ("en7", "iPhone USB"))
+
+    def test_android_usb_by_its_name(self):
+        ports = self.PORTS + [("Pixel 8", "en11")]
+        self.assertEqual(self.pick({"en11"}, ports=ports)[0], ("en11", "Pixel 8"))
+
+    def test_a_tether_with_a_generic_name_is_found_by_macos_marking_it(self):
+        (dev, label), _ = self.pick({"en8"}, metered={"en8"})
+        self.assertEqual((dev, label), ("en8", "USB 10/100/1G/2.5G LAN"))
+
+    def test_other_ethernet_is_never_the_phone(self):
+        # A wired network that isn't metered, and the Pi's shared adapter (no address of its own).
+        (dev, label), asked = self.pick({"en3", "en0"})
+        self.assertEqual((dev, label), ("en7", "iPhone USB"))  # nothing up: stays bound to the iPhone's port
+        self.assertNotIn("en8", asked)
+        self.assertNotIn("en0", asked)  # the Wi-Fi is handled by wifi_is_phone
+
+    def test_bluetooth_when_nothing_wired_is_up(self):
+        self.assertEqual(self.pick({"en9"})[0], ("en9", "Bluetooth PAN"))
+        self.assertEqual(self.pick({"en9", "en7"})[0], ("en7", "iPhone USB"))
+
+    def test_no_phone_port_at_all(self):
+        self.assertEqual(self.pick(set(), ports=[("Wi-Fi", "en0")])[0], (None, "iPhone USB"))
+
+    def summary(self, text):
+        with mock.patch.object(sn, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, text, "")):
+            return sn.iface_is_metered("en0")
+
+    def test_metered_links(self):
+        self.assertTrue(self.summary("  InterfaceType : Ethernet\n  IsExpensive : TRUE\n"))  # iPhone USB, seen live
+        self.assertTrue(self.summary("      Router : 172.20.10.1\n"))  # an iPhone's Personal Hotspot
+        self.assertTrue(self.summary("vendor_encapsulated_options (opaque): ANDROID_METERED\n"))
+        campus = "router (ip_mult): {10.2.0.1}\n      Router : 10.2.0.1\n  InterfaceType : WiFi\n"
+        self.assertFalse(self.summary(campus))
+        self.assertFalse(self.summary("  IsExpensive : FALSE\n"))
+
+    def test_a_busy_phone_still_counts_as_online(self):
+        # 2026-12-07 17:45-17:50: a Steam download filled the phone; the 4-6 s fetch timed out on
+        # every check, so Steam showed offline although connections opened in under a second.
+        slow = (False, "curl: (28) Operation timed out after 6001 milliseconds")
+        with mock.patch.object(sn, "curl_check", return_value=slow), \
+                mock.patch.object(sn, "tcp_connects", return_value=True):
+            ok, detail = sn.phone_internet("en7")
+        self.assertTrue(ok)
+        self.assertIn("busy", detail)
+        with mock.patch.object(sn, "curl_check", return_value=slow), \
+                mock.patch.object(sn, "tcp_connects", return_value=False):
+            self.assertEqual(sn.phone_internet("en7"), slow)
+        with mock.patch.object(sn, "curl_check", return_value=(True, "203.0.113.7")), \
+                mock.patch.object(sn, "tcp_connects") as connects:
+            self.assertEqual(sn.phone_internet("en7"), (True, "203.0.113.7"))
+        connects.assert_not_called()
 
 
 class SiteKey(unittest.TestCase):
@@ -162,7 +265,8 @@ class BuildConfig(Sandbox):
                         self.assertIn(o["default"], o["outbounds"])
                         for t in o["outbounds"]:
                             self.assertIn(t, outs)
-                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out"])  # the phone or nothing
+                # The phone or nothing; the Wi-Fi only when it is the phone's hotspot (not here).
+                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out", "wifi-out"])
                 self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
                 self.assertEqual(self.selected(cfg, "blocked-via"), sn.OUT_FOR[meta["routes"]["blocked"]])
                 dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
@@ -183,15 +287,69 @@ class BuildConfig(Sandbox):
         for cell in (True, False):
             for proton in (True, False):
                 _, meta = sn.build_config(settings(), cell_up=cell, proton_dev="utun5" if proton else None,
-                                          proton_iface="utun5")
+                                          proton_iface=sn.PROTON_WG_ADDR)  # what the last config bound
                 shapes.add(meta["shape"])
         self.assertEqual(len(shapes), 1)
         _, a = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="wifi")
         _, b = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="cellular")
         self.assertEqual(a["shape"], b["shape"])
-        # A new Proton interface name does need a reload.
-        _, c = sn.build_config(settings(), cell_up=True, proton_dev="utun7", proton_iface="utun5")
-        self.assertNotEqual(a["shape"], c["shape"])
+        # Proton is bound by its WireGuard address, so a new utun number needs no reload either
+        # (2026-12-07 17:31: Proton came up on utun7 and sing-box died reloading for it).
+        _, c = sn.build_config(settings(), cell_up=True, proton_dev="utun7", proton_iface=sn.PROTON_WG_ADDR)
+        self.assertEqual(a["shape"], c["shape"])
+        # The Wi-Fi turning out to be the phone's hotspot is a selector switch too.
+        _, d = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=True)
+        self.assertEqual(a["shape"], d["shape"])
+
+    def test_proton_is_bound_by_its_address(self):
+        cfg, meta = self.build(True, True)
+        proton = next(o for o in cfg["outbounds"] if o["tag"] == "proton-out")
+        self.assertEqual(proton, {"type": "direct", "tag": "proton-out", "inet4_bind_address": "10.2.0.2"})
+        cfg, _ = self.build(True, False)
+        self.assertEqual(next(o for o in cfg["outbounds"] if o["tag"] == "proton-out")["inet4_bind_address"],
+                         "10.2.0.2")  # never connected yet: fails at once, and isn't selected
+        # Another protocol's address: bound by name, and kept bound by name while Proton is off.
+        with mock.patch.object(sn, "iface_info", lambda dev: {"ipv4": "10.96.0.5"}):
+            _, other = sn.build_config(settings(), cell_up=True, proton_dev="utun9")
+        self.assertEqual(other["proton_bind"], "utun9")
+        self.assertEqual(sn.proton_binding(None, "utun9"), ({"bind_interface": "utun9"}, "utun9"))
+        self.assertEqual(sn.proton_binding(None, "10.2.0.2")[1], "10.2.0.2")
+        self.assertEqual(sn.proton_binding(None, sn.PROTON_PLACEHOLDER)[1], "10.2.0.2")
+
+    def test_app_updates_from_github_use_everyday_traffic(self):
+        # Bridgeplay matches the game launchers (phone only) by its app path, and its Sparkle update
+        # check timed out behind a Steam download on the phone (2026-12-07 17:43).
+        for scope, want in (("blocked", "wifi-out"), ("all", "general-via")):
+            cfg, _ = self.build(True, True, proton_scope=scope)
+            rules = cfg["route"]["rules"]
+            gh = next(i for i, r in enumerate(rules) if "github.com" in r.get("domain_suffix", []))
+            self.assertEqual(rules[gh]["outbound"], want)
+            self.assertIn("githubusercontent.com", rules[gh]["domain_suffix"])
+            later = [r.get("outbound") for r in rules[gh + 1:]]
+            self.assertIn("steam-via", later)  # ahead of every Steam and launcher rule
+            self.assertNotIn("steam-via", [r.get("outbound") for r in rules[:gh]])
+
+    def test_hotspot_wifi_carries_steam(self):
+        cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=True)
+        self.assertEqual(self.selected(cfg, "steam-via"), "wifi-out")
+        self.assertEqual(self.selected(cfg, "engines-via"), "wifi-out")
+        self.assertEqual(meta["routes"]["steam"], "wifi")
+        self.assertTrue(meta["wifi_phone"])
+        cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=True)
+        self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")  # a plugged-in phone first
+
+    def test_a_phone_without_data_keeps_steam_waiting_on_it(self):
+        cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=False, phone_no_data=True)
+        self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
+        self.assertEqual(self.selected(cfg, "blocked-via"), "wifi-out")
+        self.assertEqual(sn.steam_route_label(meta), "nothing (waiting for the phone's mobile data)")
+        self.assertTrue(sn.state_record(meta, "sig")["phone_no_data"])
+        # Same shape as with the phone working, so the watcher switches it live.
+        _, with_phone = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False)
+        self.assertEqual(meta["shape"], with_phone["shape"])
+        # A phone with data wins, whatever the caller said.
+        cfg, meta = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False, phone_no_data=True)
+        self.assertEqual((self.selected(cfg, "steam-via"), meta["phone_no_data"]), ("cellular-out", False))
 
     def test_anthropic_stays_out_of_the_tunnel(self):
         cfg, _ = self.build(True, False)
@@ -213,13 +371,15 @@ class BuildConfig(Sandbox):
         for cell in (True, False):
             for proton in (True, False):
                 cfg, _ = self.build(cell, proton)
-                for key in ("process_name", "process_path_regex", "domain_suffix"):
+                for key in ("process_name", "process_path_regex"):
                     out = self.outbound_for_rule(cfg, key)
                     self.assertEqual(out, "steam-via", key)
+                steam_sites = next(r for r in cfg["route"]["rules"] if "steamcommunity.com" in r.get("domain_suffix", []))
+                self.assertEqual(steam_sites["outbound"], "steam-via")
                 self.assertEqual(self.game_rule(cfg, "rule_set")["outbound"], "steam-via")
                 self.assertEqual(self.game_rule(cfg, "process_path_regex")["outbound"], "steam-via")
                 sel = next(o for o in cfg["outbounds"] if o["tag"] == "steam-via")
-                self.assertEqual((sel["outbounds"], sel["default"]), (["cellular-out"], "cellular-out"))
+                self.assertEqual((sel["outbounds"], sel["default"]), (["cellular-out", "wifi-out"], "cellular-out"))
                 # Gambling, streaming and torrents (and learned sites) still go the blocked-sites way.
                 rs = next(r for r in cfg["route"]["rules"] if "curated" in r.get("rule_set", []))
                 self.assertEqual(rs["outbound"], "blocked-via")
@@ -270,7 +430,7 @@ class BuildConfig(Sandbox):
         for tag in ("geo-games", "geo-game-downloads"):
             (self.tmp / "rules").mkdir(exist_ok=True)
             (self.tmp / "rules" / f"{tag}.srs").write_bytes(b"x" * 32)
-        for (cell, proton), want in {(True, True): "cellular-out", (True, False): "cellular-out",
+        for (cell, proton), want in {(True, True): "proton-out", (True, False): "cellular-out",
                                      (False, True): "proton-out", (False, False): "wifi-out"}.items():
             cfg, _ = self.build(cell, proton)
             rules, doms, apps = self.engine_rules(cfg)
@@ -727,10 +887,14 @@ class WifiOutage(unittest.TestCase):
         side effect faked, and returns (reload calls, dns_path of every config written)."""
         return self.run_passes([{"ip": ip, "nextdns": ip is not None, "alt": False} for ip in ips])
 
-    def run_passes(self, passes, probes=None, config_changed=None):
+    def run_passes(self, passes, probes=None, config_changed=None, configs=None, shape="S", selected=None,
+                   start_sig="cell=- proton=- dns=wifi", logs=None):
         """Like run_watcher, but each pass says Wi-Fi's address and whether NextDNS ("nextdns") and
-        the encrypted fallback ("alt") answer over Wi-Fi. Fallback probes are appended to `probes`.
-        config_changed, when given, is what each written config reports (default: changed)."""
+        the encrypted fallback ("alt") answer over Wi-Fi, and optionally whether the Wi-Fi is the
+        phone's hotspot ("hotspot"), whether the phone's link is up ("phone") and whether its data
+        gets through ("data", default yes). Fallback probes are appended to `probes`, each written
+        config's arguments to `configs`, log lines to `logs`. config_changed, when given, is what each written config reports
+        (default: changed); `shape` is the shape it reports. Returns (restarts, dns_path written)."""
 
         class Done(BaseException):
             pass
@@ -752,21 +916,30 @@ class WifiOutage(unittest.TestCase):
         def iface_info(dev):
             return {"exists": True, "active": True, "ipv4": state["ip"], "ipv6": []}
 
-        meta = {"shape": "S", "selectors": {}, "routes": {"steam": "wifi", "blocked": "wifi"}, "cell_dev": "en7"}
+        meta = {"shape": shape, "selectors": {}, "routes": {"steam": "wifi", "blocked": "wifi"}, "cell_dev": "en7"}
         if config_changed is not None:
             meta["config_changed"] = config_changed
         written = []
 
         def write_config(settings_, **kw):
             written.append(kw["dns_path"])
+            if configs is not None:
+                configs.append(kw)
             return True, "OK", meta
 
-        reloads = mock.Mock(return_value=True)
+        def apply_selectors(sel, port=9090):
+            if selected is not None:
+                selected.append(sel)
+            return True
+
+        restarts = mock.Mock()
         fakes = {
-            "read_mode": lambda: {"sig": "cell=- proton=- dns=wifi", "shape": "S", "dns": "wifi"},
+            "read_mode": lambda: {"sig": start_sig, "shape": "S", "dns": "wifi"},
             "load_settings": lambda: settings(learn_blocked=False),
             "detect_interfaces": lambda s: ("en0", "en7", "iPhone USB"),
-            "cell_link_up": lambda dev: False,
+            "cell_link_up": lambda dev: bool(state.get("phone")),
+            "tcp_connects": lambda dev, *a, **k: state.get("data", True),
+            "phone_internet": lambda dev, *a, **k: (state.get("data", True), "203.0.113.9"),
             "detect_proton": lambda: None,
             "iface_info": iface_info,
             "pid_alive": lambda pid: True,
@@ -779,19 +952,64 @@ class WifiOutage(unittest.TestCase):
             "fallback_doh_ok": fallback_doh_ok,
             "get_dhcp_dns": lambda dev: ["10.0.58.108"],
             "write_and_check_config": write_config,
-            "apply_selectors": lambda sel, port=9090: True,
-            "reload_singbox": reloads,
+            "apply_selectors": apply_selectors,
+            "supervise_restart": restarts,
+            "wifi_is_phone": lambda dev, ipv4=None: bool(state.get("hotspot")),
             "write_mode": lambda m: None,
             "refresh_resolver": lambda: True,
-            "append_splitnet_log": lambda m: None,
+            "append_splitnet_log": lambda m: logs.append(m) if logs is not None else None,
             "LogTail": lambda: mock.Mock(read=lambda: b""),
             "ResolverWatch": lambda: mock.Mock(stuck=lambda: False),
         }
         with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep", side_effect=next_pass), \
                 mock.patch.object(sn.signal, "signal"):
-            with self.assertRaises(Done):
+            try:
                 sn.cmd_cell_watch(mock.Mock(pid=1234))
-        return reloads.call_count, written
+            except Done:
+                pass
+            else:  # the watcher only ends by handing over to a restarted SplitNet
+                self.assertEqual(restarts.call_count, 1)
+        return restarts.call_count, written
+
+    def test_joining_the_phones_hotspot_switches_steam_live(self):
+        configs, selected = [], []
+        passes = [{"ip": self.IP, "nextdns": True, "alt": False}] * 3 + \
+                 [{"ip": "172.20.10.3", "nextdns": True, "alt": False, "hotspot": True}] * 8
+        restarts, _ = self.run_passes(passes, configs=configs, config_changed=False, selected=selected)
+        self.assertEqual(restarts, 0)
+        self.assertEqual([c["wifi_phone"] for c in configs], [True])
+        self.assertEqual(len(selected), 1)  # switched live, not reloaded
+
+    def test_phone_data_dropping_is_noticed_and_its_return_too(self):
+        # 2026-12-07 17:49: the phone stayed plugged in but its mobile data died for minutes. The
+        # watcher now notices (blocked sites and engines leave it, live; Steam waits on it) and
+        # notices the data coming back. One failed check is not enough.
+        configs, selected, logs = [], [], []
+        phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": True}
+        passes = ([phone] * 6 + [dict(phone, data=False)] * 4 + [phone] * 2  # one bad check
+                  + [dict(phone, data=False)] * 14 + [phone] * 16)
+        restarts, _ = self.run_passes(passes, configs=configs, config_changed=False, selected=selected,
+                                      start_sig="cell=en7 proton=- dns=wifi", logs=logs)
+        self.assertEqual(restarts, 0)
+        self.assertEqual([(c["cell_up"], c["phone_no_data"]) for c in configs], [(False, True), (True, False)])
+        self.assertEqual(len(selected), 2)  # both switched live
+        self.assertTrue(any("mobile data isn't getting through" in m for m in logs), logs)
+        self.assertTrue(any("getting through again" in m for m in logs), logs)
+
+    def test_a_phone_unplugged_without_data_takes_steam_offline(self):
+        configs = []
+        phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": False}
+        passes = [phone] * 4 + [dict(phone, phone=False)] * 6
+        self.run_passes(passes, configs=configs, config_changed=False, selected=[],
+                        start_sig="cell=- proton=- dns=wifi phone=nodata")
+        self.assertEqual([(c["cell_up"], c["phone_no_data"]) for c in configs], [(False, False)])
+
+    def test_a_new_interface_restarts_instead_of_reloading(self):
+        # sing-box's own reload (SIGHUP) died every time on 2026-12-07; the watcher restarted after.
+        passes = [{"ip": self.IP, "nextdns": True, "alt": False}] * 3 + \
+                 [{"ip": self.IP, "nextdns": True, "alt": False, "hotspot": True}] * 8
+        restarts, written = self.run_passes(passes, shape="new interfaces")
+        self.assertEqual((restarts, written), (1, ["wifi"]))
 
     def test_no_reloads_while_wifi_has_no_address_then_one_when_it_is_back(self):
         # 2026-12-07 10:08-10:28: Wi-Fi lost its address. DNS was switched to a "dhcp" fallback

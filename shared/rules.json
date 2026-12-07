@@ -1,5 +1,5 @@
 {
-  "generated_by": "splitnet 2026-12-07-quiet-log-v21",
+  "generated_by": "splitnet 2026-12-07-steam-cellular-v24",
   "steam": {
     "domains": [
       "steampowered.com",
@@ -13,7 +13,11 @@
       "steambeta.net",
       "steam.tv",
       "steam-api.com",
+      "steam-chat.com",
+      "s.team",
       "steamcommunity-a.akamaihd.net",
+      "steamcdn-a.akamaihd.net",
+      "steamstore-a.akamaihd.net",
       "steamuserimages-a.akamaihd.net",
       "steamvideo-a.akamaihd.net",
       "steambroadcast.akamaized.net",
