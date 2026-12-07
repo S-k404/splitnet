@@ -214,6 +214,47 @@ class BuildConfig(Sandbox):
                 self.assertEqual(res.returncode, 0, f"cell={cell} proton={proton}: {res.stderr}")
 
 
+class PinnedRoutes(unittest.TestCase):
+    """Anthropic's range must leave through Wi-Fi even when a VPN grabs the gateway's address."""
+
+    def fake_route(self, state):
+        calls = []
+
+        def run(cmd, timeout=None):
+            calls.append(cmd)
+            out = ""
+            if cmd[:4] == ["/sbin/route", "-n", "get", "-ifscope"]:
+                out = "gateway: 192.0.2.1\ninterface: en0\n"
+            elif cmd[:3] == ["/sbin/route", "-n", "get"]:
+                out = state["get"]
+            elif cmd[:3] == ["/sbin/route", "-n", "add"]:
+                state["get"] = "destination: 160.79.104.0\ngateway: 192.0.2.1\ninterface: en0\n"
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        return run, calls
+
+    def pin(self, state):
+        run, calls = self.fake_route(state)
+        old_run, old_log = sn.run, sn.append_splitnet_log
+        sn.run, sn.append_splitnet_log = run, lambda m: None
+        try:
+            sn.pin_wifi_routes({}, "en0")
+        finally:
+            sn.run, sn.append_splitnet_log = old_run, old_log
+        return [c for c in calls if c[2] in ("add", "delete")]
+
+    def test_repins_when_route_leaves_through_a_tunnel(self):
+        state = {"get": "destination: 160.79.104.0\ngateway: 192.0.2.1\ninterface: utun4\n"}
+        changes = self.pin(state)
+        self.assertEqual(changes[0][2], "delete")
+        self.assertIn("-ifp", changes[1])
+        self.assertEqual(changes[1][changes[1].index("-ifp") + 1], "en0")
+
+    def test_leaves_a_good_pin_alone(self):
+        state = {"get": "destination: 160.79.104.0\ngateway: 192.0.2.1\ninterface: en0\n"}
+        self.assertEqual(self.pin(state), [])
+
+
 class TetherSharing(Sandbox):
     def test_phone_in_internet_sharing_is_reported(self):
         plist = self.tmp / "nat.plist"

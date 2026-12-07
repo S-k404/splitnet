@@ -25,7 +25,7 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v10"
+SPLITNET_BUILD = "2026-12-07-live-switch-v11"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -890,22 +890,36 @@ def wifi_gateway(dev: str) -> str | None:
 def pin_wifi_routes(settings: dict, wifi_dev: str) -> None:
     """Routes the pinned ranges (Anthropic by default) straight to the Wi-Fi gateway, ahead of the
     tunnel and of Proton, so they keep working through SplitNet or Proton connecting and disconnecting.
-    Re-pins when the Wi-Fi gateway changes. Root only."""
+    The route names the Wi-Fi interface itself (-ifp), so it stays on Wi-Fi even if a VPN claims the
+    gateway's address (Proton's tunnel uses 10.2.0.x, which some Wi-Fi networks use too). Re-pinned
+    whenever the gateway changes or the route no longer leaves through Wi-Fi. Root only."""
     gw = wifi_gateway(wifi_dev)
     for cidr in pinned_cidrs(settings):
         net, _, bits = cidr.partition("/")
         cur = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
         dest = re.search(r"destination:\s*(\S+)", cur)
         cur_gw = re.search(r"gateway:\s*(\S+)", cur)
+        cur_if = re.search(r"interface:\s*(\S+)", cur)
         pinned = bool(dest and dest.group(1) == net)
-        if gw and pinned and cur_gw and cur_gw.group(1) == gw:
+        if (gw and pinned and cur_gw and cur_gw.group(1) == gw
+                and cur_if and cur_if.group(1) == wifi_dev):
             continue
         if pinned:
             run(["/sbin/route", "-n", "delete", "-net", net + "/" + bits], timeout=2.0)
-        if gw:
+        if not gw:
+            continue
+        res = run(["/sbin/route", "-n", "add", "-net", net + "/" + bits, gw, "-ifp", wifi_dev], timeout=2.0)
+        if res.returncode != 0:
             res = run(["/sbin/route", "-n", "add", "-net", net + "/" + bits, gw], timeout=2.0)
-            if res.returncode == 0:
-                append_splitnet_log(f"{cidr} pinned to Wi-Fi ({wifi_dev} via {gw})")
+        after = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
+        out_if = re.search(r"interface:\s*(\S+)", after)
+        if res.returncode == 0 and out_if and out_if.group(1) == wifi_dev:
+            append_splitnet_log(f"{cidr} pinned to Wi-Fi ({wifi_dev} via {gw})")
+        else:
+            append_splitnet_log(
+                f"could not pin {cidr} to Wi-Fi: it leaves via {out_if.group(1) if out_if else '?'} "
+                f"({(res.stderr or res.stdout or '').strip()[:120]})"
+            )
 
 
 def unpin_wifi_routes(settings: dict) -> None:
