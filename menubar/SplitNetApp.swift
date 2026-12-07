@@ -25,6 +25,18 @@ enum MenuBarStyle: String, CaseIterable {
     }
 }
 
+enum IconTheme: String, CaseIterable {
+    case colour
+    case mono
+
+    var title: String {
+        switch self {
+        case .colour: return "Colour"
+        case .mono: return "Monochrome"
+        }
+    }
+}
+
 enum ChartScope: String, CaseIterable {
     case combined = "All"
     case wifi = "Wi-Fi"
@@ -150,6 +162,12 @@ final class SplitNetStore: ObservableObject {
             onMenuBarNeedsRedraw?()
         }
     }
+    @Published var iconTheme: IconTheme {
+        didSet {
+            UserDefaults.standard.set(iconTheme.rawValue, forKey: "iconTheme")
+            onMenuBarNeedsRedraw?()
+        }
+    }
     @Published var launchAtLogin: Bool = false
 
     var onMenuBarNeedsRedraw: (() -> Void)?
@@ -189,6 +207,7 @@ final class SplitNetStore: ObservableObject {
         self.speedUnit = savedUnit
         let savedStyle = UserDefaults.standard.string(forKey: "menuBarStyle").flatMap(MenuBarStyle.init(rawValue:)) ?? .iconOnly
         self.menuBarStyle = savedStyle
+        self.iconTheme = UserDefaults.standard.string(forKey: "iconTheme").flatMap(IconTheme.init(rawValue:)) ?? .colour
         self.launchAtLogin = FileManager.default.fileExists(atPath: "\(homeDir)/Library/LaunchAgents/local.splitnet.menubar.plist")
         self.helperReady = Self.isHelperReady()
         reloadCustomAppsLocal()
@@ -2267,6 +2286,21 @@ struct SplitNetPopoverView: View {
                         }
 
                         HStack {
+                            Text("Icon theme")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.85))
+                            Spacer()
+                            Picker("", selection: $store.iconTheme) {
+                                ForEach(IconTheme.allCases, id: \.self) { theme in
+                                    Text(theme.title).tag(theme)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 168)
+                            .labelsHidden()
+                        }
+
+                        HStack {
                             Text("Speed units")
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.85))
@@ -2640,12 +2674,29 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         menu.addItem(NSMenuItem(title: "Test Connections Now", action: #selector(menuTestNow), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Live Terminal Monitor", action: #selector(menuWatch), keyEquivalent: ""))
         menu.addItem(.separator())
+        let themeItem = NSMenuItem(title: "Icon Theme", action: nil, keyEquivalent: "")
+        let themeMenu = NSMenu()
+        for theme in IconTheme.allCases {
+            let item = NSMenuItem(title: theme.title, action: #selector(menuSetIconTheme(_:)), keyEquivalent: "")
+            item.representedObject = theme.rawValue
+            item.state = store.iconTheme == theme ? .on : .off
+            themeMenu.addItem(item)
+        }
+        themeItem.submenu = themeMenu
+        menu.addItem(themeItem)
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit SplitNet Menu", action: #selector(quitApp), keyEquivalent: "q"))
         NSMenu.popUpContextMenu(menu, with: event, for: sender)
     }
 
     @objc private func menuToggleSplit() {
         if store.running { store.stopSplitNet() } else { store.startSplitNet() }
+    }
+
+    @objc private func menuSetIconTheme(_ sender: NSMenuItem) {
+        if let theme = (sender.representedObject as? String).flatMap(IconTheme.init(rawValue:)) {
+            store.iconTheme = theme
+        }
     }
 
     @objc private func menuTestNow() { store.runHealthCheckAsync() }
@@ -2738,22 +2789,35 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
         let height = MB.height
 
-        // Monochrome like the system's own items; colour only when something needs attention.
+        // Colour theme shows every state; monochrome only colours what needs attention.
+        let isColour = store.iconTheme == .colour
         let needsAttention = isBusy || (isRunning && hasIssues)
         let isOff = !(isRunning || isBusy)
+        let isTemplate = !isColour && !needsAttention
 
         let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
             appearance.performAsCurrentDrawingAppearance {
                 // A template image is tinted by macOS, so only its alpha matters. A coloured one has to
                 // pick black or white for the text itself.
                 let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                let ink = needsAttention && isDark ? NSColor.white : NSColor.black
+                let ink = !isTemplate && isDark ? NSColor.white : NSColor.black
 
                 let glyphRect = NSRect(x: MB.inset, y: (height - MB.glyph) / 2, width: MB.glyph, height: MB.glyph)
-                let glyphColor = needsAttention ? NSColor.systemOrange : ink
+                let glyphColor: NSColor
+                if !isColour {
+                    glyphColor = needsAttention ? NSColor.systemOrange : ink
+                } else if needsAttention {
+                    glyphColor = .systemOrange
+                } else if isRunning {
+                    glyphColor = isDark
+                        ? NSColor(srgbRed: 0.24, green: 0.90, blue: 0.48, alpha: 1.0)
+                        : NSColor(srgbRed: 0.08, green: 0.65, blue: 0.30, alpha: 1.0)
+                } else {
+                    glyphColor = .systemRed
+                }
                 if let ctx = NSGraphicsContext.current?.cgContext {
                     ctx.saveGState()
-                    ctx.setAlpha(isOff ? 0.45 : 1.0)
+                    ctx.setAlpha(isOff && !isColour ? 0.45 : 1.0)
                     ctx.beginTransparencyLayer(auxiliaryInfo: nil)
                     SplitGlyph.draw(in: glyphRect, color: glyphColor, cellularColor: glyphColor,
                                     cellularOff: isOff, lineWidth: 1.6)
@@ -2782,7 +2846,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             }
             return true
         }
-        img.isTemplate = !needsAttention
+        img.isTemplate = isTemplate
         img.accessibilityDescription = isOff ? "SplitNet, off" : "SplitNet"
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
