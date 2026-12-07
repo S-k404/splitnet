@@ -124,6 +124,7 @@ final class SplitNetStore: ObservableObject {
 
     // Verification & DNS health
     @Published var nextdnsID: String = ""
+    @Published var steam5GOnly: Bool = false
     @Published var nextdnsAppState: String = "Checking…"
     @Published var nextdnsOk: Bool? = nil
     @Published var nextdnsSummary: String = "Checking…"
@@ -735,6 +736,7 @@ final class SplitNetStore: ObservableObject {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         var updated = rules
         if let nd = obj["nextdns_id"] as? String { nextdnsID = nd }
+        steam5GOnly = obj["steam_5g_only"] as? Bool ?? false
         updated.extraProcessNames = obj["extra_process_names"] as? [String] ?? []
         updated.extraPathRegex = obj["extra_process_path_regex"] as? [String] ?? []
         updated.extraDomainSuffixes = obj["extra_domain_suffixes"] as? [String] ?? []
@@ -859,6 +861,13 @@ final class SplitNetStore: ObservableObject {
         reloadCustomAppsLocal()
         statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
         if running { needsRestartNotice = true }
+    }
+
+    /// The watcher re-reads the setting every few seconds, so no restart is needed.
+    func setSteam5GOnly(_ on: Bool) {
+        let out = Self.runCmd(splitnetBin, ["steam-5g-only", on ? "on" : "off"], timeout: 10)
+        reloadCustomAppsLocal()
+        statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func removeCustomApp(_ target: String) {
@@ -2439,6 +2448,21 @@ struct SplitNetPopoverView: View {
                             )
                             .frame(width: 176)
                         }
+
+                        Toggle(isOn: Binding(
+                            get: { store.steam5GOnly },
+                            set: { store.setSteam5GOnly($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Steam Only on 5G")
+                                    .font(.system(size: 11.5))
+                                Text("Steam and games wait while the phone is on LTE")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.white.opacity(0.48))
+                            }
+                        }
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
 
                         Toggle(isOn: Binding(
                             get: { store.launchAtLogin },

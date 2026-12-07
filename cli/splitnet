@@ -310,6 +310,7 @@ def load_settings() -> dict:
         "wifi_domain_suffixes": [d.strip(".").lower() for d in clean_str_list("wifi_domain_suffixes")],
         "categories": {k: bool(cats.get(k, True)) for k in ("games", "gambling", "streaming", "torrents")},
         "learn_blocked": bool(raw.get("learn_blocked", True)),
+        "steam_5g_only": bool(raw.get("steam_5g_only", False)),
         "proton": "off" if raw.get("proton") == "off" else "auto",
         "proton_scope": "all" if raw.get("proton_scope") == "all" else "blocked",
         "wifi_pinned_cidrs": pins,
@@ -668,6 +669,11 @@ def parse_phone_network(text: str) -> dict | None:
         for d in HOTSPOT_NET_RE.finditer(line):
             last = {"type": d.group(1).strip(), "signal": int(d.group(2)), "at": at}
     return last
+
+
+# How long a reported phone network counts for steam_5g_only. The phone reports about once a
+# minute while connected; the longest gap on 2026-12-08 was 8 minutes.
+PHONE_NET_FRESH = 15 * 60
 
 
 def phone_network(window: str = "1h") -> dict | None:
@@ -1051,13 +1057,15 @@ def build_config(
     proton_iface: str | None = None,
     wifi_phone: bool | None = None,
     phone_no_data: bool = False,
+    phone_not_5g: bool = False,
 ) -> tuple[dict, dict]:
     """proton_dev=True means detect it now; pass a name or None to force. dns_path picks where
     general DNS goes: "wifi" (NextDNS over Wi-Fi), or a fallback the watcher chose when that broke.
     proton_iface is how proton-out was bound last time (see proton_binding). wifi_phone says the
     Wi-Fi is the phone's hotspot (None: check now). phone_no_data says the phone is connected but its
     data isn't getting through (with cell_up False); it changes only what status says, as Steam waits
-    for the phone either way. use_phone_local is accepted for old callers and ignored."""
+    for the phone either way. phone_not_5g, likewise only for status, says the phone is held back
+    because it isn't on 5G and steam_5g_only is on. use_phone_local is accepted for old callers and ignored."""
     if settings is None:
         settings = load_settings()
     wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
@@ -1082,6 +1090,7 @@ def build_config(
     phone_dns_list = get_scoped_dns(cell_dev) if cell_up else []
     phone_dns = phone_dns_list[0] if phone_dns_list else None
     phone_no_data = bool(phone_no_data) and not cell_up
+    phone_not_5g = bool(phone_not_5g) and not cell_up and not wifi_phone
     routes = plan_routes(cell_up, proton_dev, wifi_phone)
 
     local_suffixes = list(LOCAL_DOMAINS)
@@ -1280,6 +1289,7 @@ def build_config(
         "cell_up": cell_up,
         "wifi_phone": wifi_phone,
         "phone_no_data": phone_no_data,
+        "phone_not_5g": phone_not_5g,
         "proton_dev": proton_dev,
         "routes": routes,
         "dns_path": dns_path,
@@ -1299,13 +1309,14 @@ def write_and_check_config(
     proton_iface: str | None = None,
     wifi_phone: bool | None = None,
     phone_no_data: bool = False,
+    phone_not_5g: bool = False,
 ) -> tuple[bool, str, dict]:
     """Writes the config only if sing-box accepts it, so a reload never picks up a broken file.
     meta["config_changed"] says whether the file differs from the one it replaced."""
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev,
                              dns_path=dns_path, proton_iface=proton_iface, wifi_phone=wifi_phone,
-                             phone_no_data=phone_no_data)
+                             phone_no_data=phone_no_data, phone_not_5g=phone_not_5g)
     text = json.dumps(cfg, indent=2) + "\n"
     try:
         meta["config_changed"] = CONFIG_PATH.read_text() != text
@@ -1625,6 +1636,25 @@ def primary_default_dev() -> str | None:
         if s.startswith("interface:"):
             return s.split(":", 1)[1].strip()
     return None
+
+
+# A phone that says it's on 5G but whose data hasn't got through for PHONE_BOUNCE_AFTER seconds gets
+# its network service turned off and on (at most every PHONE_BOUNCE_GAP seconds). On 2026-12-07 the
+# data stalled for 10+ minutes twice while the phone showed 5G (17:50, 21:51); the radio was fine.
+PHONE_BOUNCE_AFTER = 120
+PHONE_BOUNCE_GAP = 600
+
+
+def bounce_phone_service(dev: str) -> str | None:
+    """Turns the network service on `dev` (e.g. "iPhone USB") off and on, so macOS brings the phone's
+    link up afresh. Returns the service's name, or None if no service uses dev."""
+    svc = next((name for name, d in service_order_list() if d == dev), None)
+    if not svc:
+        return None
+    run(["networksetup", "-setnetworkserviceenabled", svc, "off"])
+    time.sleep(3)
+    run(["networksetup", "-setnetworkserviceenabled", svc, "on"])
+    return svc
 
 
 def service_order_list() -> list[tuple[str, str]]:
@@ -2517,10 +2547,11 @@ class LogTail:
 
 
 def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_phone: bool = False,
-             phone_no_data: bool = False) -> str:
+             phone_no_data: bool = False, phone_not_5g: bool = False) -> str:
     """The links in use, as the watcher compares them from one pass to the next."""
     return (f"cell={cell_dev or '-'} proton={proton_dev or '-'} dns={dns_path}" + (" wifi=phone" if wifi_phone else "")
-            + (" phone=nodata" if phone_no_data and not cell_dev else ""))
+            + (" phone=nodata" if phone_no_data and not cell_dev else "")
+            + (" phone=not5g" if phone_not_5g and not cell_dev and not wifi_phone else ""))
 
 
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
@@ -2590,6 +2621,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
 
     learner = None
     phone_net: str | None = None
+    net_seen = 0.0  # when the phone last reported its network (monotonic)
+    not_5g = False
+    no_data_since = last_bounce = 0.0
     tick = 0
     port = 9090
     dns_log = LogTail()
@@ -2629,10 +2663,14 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             time.sleep(5)
             continue
 
-        # The phone's network (5G or LTE), about once a minute while it's connected: each change goes
-        # in the log, so status can tell which network the phone was on when its data dropped.
-        if (cell_up or wifi_phone) and tick % 20 == 2:
+        # The phone's network (5G or LTE), about once a minute while it's connected (every ~15 s with
+        # steam_5g_only on): each change goes in the log, so status can tell which network the phone
+        # was on when its data dropped.
+        five_g_only = settings.get("steam_5g_only", False)
+        if (cell_up or wifi_phone) and tick % (5 if five_g_only else 20) == 2:
             net = phone_network("3m" if phone_net else "1h")
+            if net:
+                net_seen = time.monotonic()
             if net and net["type"] != phone_net:
                 append_splitnet_log(f"Phone network: {phone_net or '?'} -> {net['type']} "
                                     f"(signal {net['signal']}/4, at {net['at']})")
@@ -2653,6 +2691,36 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 no_data = False
                 append_splitnet_log(f"The phone's ({cell_dev}) mobile data is getting through again")
         cell_up = cell_up and not no_data
+
+        # Stuck on 5G: the phone says 5G (recently) but its data hasn't got through for a while, so
+        # the radio is fine and the USB link is what's stuck. Turn its service off and on.
+        now = time.monotonic()
+        no_data_since = (no_data_since or now) if no_data else 0.0
+        if (no_data and phone_net and phone_net.startswith("5G") and now - net_seen < PHONE_NET_FRESH
+                and now - no_data_since >= PHONE_BOUNCE_AFTER
+                and (not last_bounce or now - last_bounce >= PHONE_BOUNCE_GAP)):
+            last_bounce = now
+            try:
+                svc = bounce_phone_service(cell_dev)
+            except Exception as e:
+                svc = None
+                append_splitnet_log(f"watch: turning the phone's service off and on failed: {e}")
+            if svc:
+                append_splitnet_log(f"The phone shows 5G but its data has been stuck for {int(now - no_data_since)} s; "
+                                    f"turned {svc} off and on")
+
+        # Steam on 5G only (steam_5g_only): while the phone says it's on anything else, it counts as
+        # gone, so Steam waits (live, no restart) and other traffic uses Proton or the Wi-Fi. A
+        # network not heard of for PHONE_NET_FRESH (Bluetooth off) doesn't hold Steam back.
+        was_not_5g = not_5g
+        not_5g = bool(five_g_only and (cell_up or wifi_phone) and phone_net and not phone_net.startswith("5G")
+                      and time.monotonic() - net_seen < PHONE_NET_FRESH)
+        if not_5g != was_not_5g:
+            append_splitnet_log(f"Steam only on 5G: the phone is on {phone_net}; Steam waits for 5G" if not_5g
+                                else f"Steam only on 5G: the phone is on {phone_net or 'an unknown network'}; "
+                                     "Steam may use it again")
+        if not_5g:
+            cell_up = wifi_phone = False
 
         # Wi-Fi losing its address (it dropped, or the Mac slept) makes every lookup fail until it
         # is back. When it comes back or changes (roaming, another network), sing-box's connections
@@ -2756,7 +2824,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             except Exception as e:
                 append_splitnet_log(f"watch: learning step failed: {e}")
 
-        want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data)
+        want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data, not_5g)
         if want == applied and not force_reload:
             pending, seen = None, 0
             time.sleep(3)
@@ -2781,14 +2849,14 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 # log, or the next "getting through again" follows another with nothing between.
                 append_splitnet_log(PHONE_NO_DATA.format(dev=cell_dev) + f" (the full check: {curl_failure(c_ip)})")
                 cell_up, no_data, phone_bad, phone_good = False, True, 0, 0
-                want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data)
+                want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data, not_5g)
                 if want == applied and not force_reload:
                     pending, seen = None, 0
                     time.sleep(5)
                     continue
         ok, msg, meta = write_and_check_config(
             settings, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path, proton_iface=proton_bind,
-            wifi_phone=wifi_phone, phone_no_data=no_data,
+            wifi_phone=wifi_phone, phone_no_data=no_data, phone_not_5g=not_5g,
         )
         if not ok:
             append_splitnet_log(f"watch: config for [{want}] failed check: {msg}")
@@ -2827,6 +2895,8 @@ def steam_route_label(meta: dict) -> str:
     steam = meta["routes"]["steam"]
     if steam == "none" and meta.get("phone_no_data"):
         return "nothing (waiting for the phone's mobile data)"
+    if steam == "none" and meta.get("phone_not_5g"):
+        return "nothing (the phone isn't on 5G; Steam only on 5G is on)"
     return {"none": "nothing (no phone)", "wifi": "the Wi-Fi (the phone's hotspot)"}.get(steam, steam)
 
 
@@ -2836,6 +2906,7 @@ def state_record(meta: dict, sig: str) -> dict:
         "cell": meta["cell_dev"] if meta.get("cell_up") else None,
         "wifi_phone": bool(meta.get("wifi_phone")),
         "phone_no_data": bool(meta.get("phone_no_data")),
+        "phone_not_5g": bool(meta.get("phone_not_5g")),
         "cell_label": meta.get("cell_label"),
         "proton": meta.get("proton_dev"),
         "dns": meta.get("dns_path", "wifi"),
@@ -3451,7 +3522,8 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "routes": (
             {"steam": mode.get("steam"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
              "dns": mode.get("dns", "wifi"), "wifi_phone": bool(mode.get("wifi_phone")),
-             "phone_no_data": bool(mode.get("phone_no_data"))}
+             "phone_no_data": bool(mode.get("phone_no_data")),
+             "phone_not_5g": bool(mode.get("phone_not_5g"))}
             if mode and "steam" in mode
             else plan_routes(cell_stats["active"] and cell_stats["ifscope_ok"], proton_dev)
         ),
@@ -3497,7 +3569,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                  "none": c("nothing: offline until the iPhone is connected (phone only)", YELLOW)}
         phone_names = (dict(names, wifi=c("Wi-Fi (the phone's hotspot)", CYAN)) if r.get("wifi_phone") else
                        dict(names, none=c("nothing: waiting for the phone's mobile data (phone only)", YELLOW))
-                       if r.get("phone_no_data") else names)
+                       if r.get("phone_no_data") else
+                       dict(names, none=c("nothing: the phone isn't on 5G (Steam only on 5G is on)", YELLOW))
+                       if r.get("phone_not_5g") else names)
         print(f"  Steam & games go via:  {phone_names.get(r.get('steam'), r.get('steam'))}")
         if r.get("engines") and "games" in snap["categories"]:
             print(f"  Unity & Godot go via:  {phone_names.get(r['engines'], r['engines'])}")
@@ -3810,6 +3884,19 @@ def cmd_keep_on_wifi(args: argparse.Namespace) -> int:
         print(c(f"Config check failed: {err}", RED))
         return 1
     print(c(msg, GREEN) + (" Restart SplitNet to apply." if singbox_pid() else ""))
+    return 0
+
+
+def cmd_steam_5g_only(args: argparse.Namespace) -> int:
+    s = load_settings()
+    if args.state is None:
+        print("on" if s["steam_5g_only"] else "off")
+        return 0
+    s["steam_5g_only"] = args.state == "on"
+    save_settings(s)
+    print(c("Steam and games now use the phone only while it's on 5G; on LTE they wait." if s["steam_5g_only"]
+            else "Steam and games use the phone on any network again.", GREEN)
+          + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
     return 0
 
 
@@ -4136,6 +4223,8 @@ def main() -> int:
 
     sub.add_parser("fix-tether", help="Stop Internet Sharing from sharing this Mac's connection back to the phone")
     sub.add_parser("learned", help="List sites learned as blocked on Wi-Fi")
+    p_5g = sub.add_parser("steam-5g-only", help="Let Steam and games use the phone only while it's on 5G (on/off)")
+    p_5g.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
     p_kw = sub.add_parser("keep-on-wifi", help="Always keep a domain on Wi-Fi (or --undo)")
     p_kw.add_argument("domain")
     p_kw.add_argument("--undo", action="store_true")
@@ -4208,6 +4297,8 @@ def main() -> int:
         return cmd_learned(args)
     if cmd == "keep-on-wifi":
         return cmd_keep_on_wifi(args)
+    if cmd == "steam-5g-only":
+        return cmd_steam_5g_only(args)
     if cmd == "probe":
         return cmd_probe(args)
     if cmd == "export-windows":
