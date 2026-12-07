@@ -1638,6 +1638,25 @@ def primary_default_dev() -> str | None:
     return None
 
 
+# A phone that says it's on 5G but whose data hasn't got through for PHONE_BOUNCE_AFTER seconds gets
+# its network service turned off and on (at most every PHONE_BOUNCE_GAP seconds). On 2026-12-07 the
+# data stalled for 10+ minutes twice while the phone showed 5G (17:50, 21:51); the radio was fine.
+PHONE_BOUNCE_AFTER = 120
+PHONE_BOUNCE_GAP = 600
+
+
+def bounce_phone_service(dev: str) -> str | None:
+    """Turns the network service on `dev` (e.g. "iPhone USB") off and on, so macOS brings the phone's
+    link up afresh. Returns the service's name, or None if no service uses dev."""
+    svc = next((name for name, d in service_order_list() if d == dev), None)
+    if not svc:
+        return None
+    run(["networksetup", "-setnetworkserviceenabled", svc, "off"])
+    time.sleep(3)
+    run(["networksetup", "-setnetworkserviceenabled", svc, "on"])
+    return svc
+
+
 def service_order_list() -> list[tuple[str, str]]:
     res = run(["networksetup", "-listnetworkserviceorder"])
     items = []
@@ -2604,6 +2623,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     phone_net: str | None = None
     net_seen = 0.0  # when the phone last reported its network (monotonic)
     not_5g = False
+    no_data_since = last_bounce = 0.0
     tick = 0
     port = 9090
     dns_log = LogTail()
@@ -2671,6 +2691,23 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 no_data = False
                 append_splitnet_log(f"The phone's ({cell_dev}) mobile data is getting through again")
         cell_up = cell_up and not no_data
+
+        # Stuck on 5G: the phone says 5G (recently) but its data hasn't got through for a while, so
+        # the radio is fine and the USB link is what's stuck. Turn its service off and on.
+        now = time.monotonic()
+        no_data_since = (no_data_since or now) if no_data else 0.0
+        if (no_data and phone_net and phone_net.startswith("5G") and now - net_seen < PHONE_NET_FRESH
+                and now - no_data_since >= PHONE_BOUNCE_AFTER
+                and (not last_bounce or now - last_bounce >= PHONE_BOUNCE_GAP)):
+            last_bounce = now
+            try:
+                svc = bounce_phone_service(cell_dev)
+            except Exception as e:
+                svc = None
+                append_splitnet_log(f"watch: turning the phone's service off and on failed: {e}")
+            if svc:
+                append_splitnet_log(f"The phone shows 5G but its data has been stuck for {int(now - no_data_since)} s; "
+                                    f"turned {svc} off and on")
 
         # Steam on 5G only (steam_5g_only): while the phone says it's on anything else, it counts as
         # gone, so Steam waits (live, no restart) and other traffic uses Proton or the Wi-Fi. A

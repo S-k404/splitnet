@@ -1080,6 +1080,35 @@ class WifiOutage(unittest.TestCase):
                         start_sig="cell=en7 proton=- dns=wifi", five_g_only=True)
         self.assertEqual(configs, [])
 
+    def bounces(self, net, passes=30):
+        logs, bounced = [], []
+        stuck = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": False, "net": net}
+        with mock.patch.object(sn, "PHONE_BOUNCE_AFTER", 0), \
+                mock.patch.object(sn, "bounce_phone_service", lambda dev: bounced.append(dev) or "iPhone USB"):
+            self.run_passes([stuck] * passes, config_changed=False, selected=[],
+                            start_sig="cell=en7 proton=- dns=wifi", logs=logs)
+        return bounced, logs
+
+    def test_a_phone_stuck_on_5g_gets_its_service_turned_off_and_on(self):
+        bounced, logs = self.bounces({"type": "5G", "signal": 2, "at": "00:50:37"})
+        self.assertEqual(bounced, ["en7"])  # once: not again within PHONE_BOUNCE_GAP
+        self.assertTrue(any(m.startswith("The phone shows 5G but its data has been stuck") and
+                            m.endswith("turned iPhone USB off and on") for m in logs), logs)
+
+    def test_a_phone_without_data_on_lte_or_unknown_is_left_alone(self):
+        self.assertEqual(self.bounces({"type": "LTE", "signal": 2, "at": "00:33:10"})[0], [])
+        self.assertEqual(self.bounces(None)[0], [])
+
+    def test_the_phones_service_is_found_by_its_device(self):
+        order = [("Wi-Fi", "en0"), ("iPhone USB", "en7")]
+        calls = []
+        with mock.patch.object(sn, "service_order_list", lambda: order), \
+                mock.patch.object(sn, "run", lambda cmd, **k: calls.append(cmd)), mock.patch.object(sn.time, "sleep"):
+            self.assertEqual(sn.bounce_phone_service("en7"), "iPhone USB")
+            self.assertIsNone(sn.bounce_phone_service("en9"))
+        self.assertEqual([c[-1] for c in calls], ["off", "on"])
+        self.assertTrue(all(c[:3] == ["networksetup", "-setnetworkserviceenabled", "iPhone USB"] for c in calls))
+
     def test_the_phones_network_is_not_read_without_the_phone(self):
         logs = []
         passes = [{"ip": self.IP, "nextdns": True, "alt": False, "net": {"type": "5G", "signal": 3, "at": "1"}}] * 45

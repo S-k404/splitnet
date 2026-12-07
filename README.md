@@ -222,6 +222,9 @@ See `config/custom-apps.example.json`. Main keys:
   come back by themselves within about 15 seconds of 5G returning; blocked sites and game engines use
   Proton or the Wi-Fi meanwhile. It needs the same Bluetooth report as *Phone Network*: with no report
   for 15 minutes, Steam isn't held back.
+- **Phone stuck on 5G:** if the phone says it's on 5G but its data hasn't got through for 2 minutes,
+  SplitNet turns its network service (*iPhone USB*) off and on, at most every 10 minutes, and logs it.
+  If the phone is on LTE or its network isn't known, it's left alone: toggle Airplane Mode on the phone.
 - **Steam downloads are slow on a good phone link:** Steam can hand out download servers far away,
   even for the nearest *Download Region*, and every extra 100 ms of round trip slows each download.
   The server names in Steam's `logs/content_log.txt` carry airport codes (`hkg`, `sgp`, `bom`...);
