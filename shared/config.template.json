@@ -1,0 +1,627 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true,
+    "output": "__LOG__"
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "wifi-dns",
+        "type": "udp",
+        "server": "__WIFI_DNS__",
+        "server_port": 53,
+        "bind_interface": "__WIFI__"
+      },
+      {
+        "tag": "doh",
+        "type": "https",
+        "server": "__DOH_HOST__",
+        "server_port": 443,
+        "path": "__DOH_PATH__",
+        "domain_resolver": "wifi-dns",
+        "detour": "dns-via"
+      },
+      {
+        "tag": "doh-steam",
+        "type": "https",
+        "server": "__DOH_HOST__",
+        "server_port": 443,
+        "path": "__DOH_PATH__",
+        "domain_resolver": "wifi-dns",
+        "detour": "steam-dns-via"
+      },
+      {
+        "tag": "doh-blocked",
+        "type": "https",
+        "server": "__DOH_HOST__",
+        "server_port": 443,
+        "path": "__DOH_PATH__",
+        "domain_resolver": "wifi-dns",
+        "detour": "blocked-dns-via"
+      }
+    ],
+    "rules": [
+      {
+        "query_type": [
+          "AAAA"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      },
+      {
+        "domain_suffix": [
+          "local",
+          "lan",
+          "home.arpa",
+          "internal",
+          "captive.apple.com",
+          "connectivitycheck.gstatic.com",
+          "msftconnecttest.com",
+          "msftncsi.com",
+          "connectivity-check.ubuntu.com",
+          "nmcheck.gnome.org",
+          "network-test.debian.org",
+          "fedoraproject.org",
+          "detectportal.firefox.com"
+        ],
+        "server": "wifi-dns"
+      },
+      {
+        "domain_suffix": [
+          "__X_WIFI_DOMAINS__",
+          "github.com",
+          "githubusercontent.com",
+          "unity.com",
+          "unity3d.com",
+          "godotengine.org"
+        ],
+        "server": "doh"
+      },
+      {
+        "domain": [
+          "dl.delivery.mp.microsoft.com",
+          "tlu.dl.delivery.mp.microsoft.com"
+        ],
+        "server": "doh"
+      },
+      {
+        "domain_suffix": [
+          "steampowered.com",
+          "steamcommunity.com",
+          "steamcontent.com",
+          "steamstatic.com",
+          "steamserver.net",
+          "steamusercontent.com",
+          "steamgames.com",
+          "valvesoftware.com",
+          "steambeta.net",
+          "steam.tv",
+          "steam-api.com",
+          "steam-chat.com",
+          "s.team",
+          "steamcommunity-a.akamaihd.net",
+          "steamcdn-a.akamaihd.net",
+          "steamstore-a.akamaihd.net",
+          "steamuserimages-a.akamaihd.net",
+          "steamvideo-a.akamaihd.net",
+          "steambroadcast.akamaized.net",
+          "steambroadcastchat.akamaized.net",
+          "steampipe.akamaized.net",
+          "__X_STEAM_DOMAINS__"
+        ],
+        "server": "doh-steam"
+      },
+      {
+        "rule_set": [
+          "curated-games",
+          "geo-games",
+          "geo-game-downloads"
+        ],
+        "server": "doh-steam"
+      },
+      {
+        "rule_set": [
+          "curated",
+          "geo-twitch",
+          "geo-trackers"
+        ],
+        "server": "doh-blocked"
+      }
+    ],
+    "final": "doh",
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "__TUN__",
+      "address": [
+        "198.18.0.1/30"
+      ],
+      "mtu": 1500,
+      "auto_route": true,
+      "strict_route": true,
+      "stack": "mixed",
+      "route_exclude_address": [
+        "160.79.104.0/23"
+      ]
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "wifi-out",
+      "bind_interface": "__WIFI__"
+    },
+    {
+      "type": "direct",
+      "tag": "cellular-out",
+      "bind_interface": "__CELL__"
+    },
+    {
+      "type": "direct",
+      "tag": "proton-out",
+      "bind_interface": "__PROTON__"
+    },
+    {
+      "type": "selector",
+      "tag": "steam-via",
+      "outbounds": [
+        "cellular-out",
+        "wifi-out"
+      ],
+      "default": "__STEAM_VIA__",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "selector",
+      "tag": "engines-via",
+      "outbounds": [
+        "cellular-out",
+        "proton-out",
+        "wifi-out"
+      ],
+      "default": "__ENGINES_VIA__",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "selector",
+      "tag": "blocked-via",
+      "outbounds": [
+        "proton-out",
+        "cellular-out",
+        "wifi-out"
+      ],
+      "default": "__BLOCKED_VIA__",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "selector",
+      "tag": "general-via",
+      "outbounds": [
+        "wifi-out",
+        "proton-out",
+        "cellular-out"
+      ],
+      "default": "__GENERAL_VIA__",
+      "interrupt_exist_connections": true
+    },
+    {
+      "type": "selector",
+      "tag": "dns-via",
+      "outbounds": [
+        "wifi-out",
+        "cellular-out",
+        "proton-out"
+      ],
+      "default": "__DNS_VIA__",
+      "interrupt_exist_connections": false
+    },
+    {
+      "type": "selector",
+      "tag": "steam-dns-via",
+      "outbounds": [
+        "wifi-out",
+        "cellular-out",
+        "proton-out"
+      ],
+      "default": "__STEAM_DNS_VIA__",
+      "interrupt_exist_connections": false
+    },
+    {
+      "type": "selector",
+      "tag": "blocked-dns-via",
+      "outbounds": [
+        "proton-out",
+        "wifi-out",
+        "cellular-out"
+      ],
+      "default": "__BLOCKED_DNS_VIA__",
+      "interrupt_exist_connections": false
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "wifi-out"
+      },
+      {
+        "domain_suffix": [
+          "local",
+          "lan",
+          "home.arpa",
+          "internal",
+          "captive.apple.com",
+          "connectivitycheck.gstatic.com",
+          "msftconnecttest.com",
+          "msftncsi.com",
+          "connectivity-check.ubuntu.com",
+          "nmcheck.gnome.org",
+          "network-test.debian.org",
+          "fedoraproject.org",
+          "detectportal.firefox.com",
+          "__X_WIFI_DOMAINS__"
+        ],
+        "outbound": "wifi-out"
+      },
+      {
+        "domain_suffix": [
+          "github.com",
+          "githubusercontent.com"
+        ],
+        "outbound": "general-via"
+      },
+      {
+        "process_name": [
+          "steam.exe",
+          "steamwebhelper.exe",
+          "steamservice.exe",
+          "steamerrorreporter.exe",
+          "gameoverlayui.exe",
+          "steam",
+          "steamwebhelper",
+          "steam-runtime-launcher-service",
+          "reaper",
+          "pressure-vessel-wrap",
+          "srt-bwrap",
+          "gameoverlayui",
+          "steamerrorreporter",
+          "__X_STEAM_PROCS__"
+        ],
+        "outbound": "steam-via"
+      },
+      {
+        "process_path_regex": [
+          "(?i)\\\\steamapps\\\\common\\\\",
+          "(?i)\\\\Steam\\\\",
+          "^.*/\\.local/share/Steam/.*",
+          "^.*/\\.steam/.*",
+          "^.*/steamapps/common/.*",
+          "^.*/com\\.valvesoftware\\.Steam/.*",
+          "^/usr/lib(?:32|64)?/steam/.*",
+          "^/snap/steam/.*"
+        ],
+        "outbound": "steam-via"
+      },
+      {
+        "domain_suffix": [
+          "steampowered.com",
+          "steamcommunity.com",
+          "steamcontent.com",
+          "steamstatic.com",
+          "steamserver.net",
+          "steamusercontent.com",
+          "steamgames.com",
+          "valvesoftware.com",
+          "steambeta.net",
+          "steam.tv",
+          "steam-api.com",
+          "steam-chat.com",
+          "s.team",
+          "steamcommunity-a.akamaihd.net",
+          "steamcdn-a.akamaihd.net",
+          "steamstore-a.akamaihd.net",
+          "steamuserimages-a.akamaihd.net",
+          "steamvideo-a.akamaihd.net",
+          "steambroadcast.akamaized.net",
+          "steambroadcastchat.akamaized.net",
+          "steampipe.akamaized.net",
+          "__X_STEAM_DOMAINS__"
+        ],
+        "outbound": "steam-via"
+      },
+      {
+        "process_path_regex": [
+          "(?i)\\\\Unity Hub\\\\",
+          "(?i)\\\\Unity\\\\Hub\\\\Editor\\\\",
+          "(?i)\\\\Godot[^\\\\]*\\.exe$",
+          "^/opt/unityhub/.*",
+          "^.*/Unity/Hub/Editor/.*",
+          "^.*/org\\.godotengine\\.Godot/.*",
+          "(?i)^.*/godot[^/]*$"
+        ],
+        "outbound": "engines-via"
+      },
+      {
+        "domain_suffix": [
+          "unity.com",
+          "unity3d.com",
+          "godotengine.org"
+        ],
+        "outbound": "engines-via"
+      },
+      {
+        "domain": [
+          "dl.delivery.mp.microsoft.com",
+          "tlu.dl.delivery.mp.microsoft.com"
+        ],
+        "outbound": "general-via"
+      },
+      {
+        "process_name": [
+          "EpicGamesLauncher.exe",
+          "EpicWebHelper.exe",
+          "itch.exe",
+          "butler.exe",
+          "RobloxPlayerBeta.exe",
+          "RobloxStudioBeta.exe",
+          "Battle.net.exe",
+          "EADesktop.exe",
+          "GalaxyClient.exe",
+          "upc.exe",
+          "RiotClientServices.exe",
+          "Minecraft.exe",
+          "MinecraftLauncher.exe",
+          "prismlauncher.exe",
+          "heroic",
+          "legendary",
+          "gogdl",
+          "itch",
+          "butler",
+          "prismlauncher",
+          "minecraft-launcher",
+          "sober"
+        ],
+        "outbound": "steam-via"
+      },
+      {
+        "process_path_regex": [
+          "(?i)\\\\Epic Games\\\\",
+          "(?i)\\\\itch\\\\apps\\\\",
+          "(?i)\\\\Roblox\\\\Versions\\\\",
+          "^.*/(?:heroic|Heroic)/.*",
+          "^.*/com\\.heroicgameslauncher\\.hgl/.*",
+          "^.*/io\\.itch\\.itch/.*",
+          "^.*/\\.itch/apps/.*",
+          "^.*/(?:PrismLauncher|org\\.prismlauncher\\.PrismLauncher)/.*",
+          "^.*/org\\.vinegarhq\\.Sober/.*",
+          "^.*/com\\.mojang\\.Minecraft/.*"
+        ],
+        "outbound": "steam-via"
+      },
+      {
+        "rule_set": [
+          "curated-games",
+          "geo-games",
+          "geo-game-downloads"
+        ],
+        "outbound": "steam-via"
+      },
+      {
+        "process_name": [
+          "stremio.exe",
+          "stremio-runtime.exe",
+          "stremio-shell-ng.exe",
+          "vlc.exe",
+          "mpv.exe",
+          "Plex.exe",
+          "kodi.exe",
+          "PopcornTime.exe",
+          "stremio",
+          "stremio-runtime",
+          "vlc",
+          "mpv",
+          "kodi",
+          "kodi.bin",
+          "celluloid",
+          "jellyfinmediaplayer",
+          "plexmediaplayer",
+          "qbittorrent.exe",
+          "transmission-qt.exe",
+          "deluge.exe",
+          "tixati.exe",
+          "BiglyBT.exe",
+          "Motrix.exe",
+          "qbittorrent",
+          "qbittorrent-nox",
+          "transmission-gtk",
+          "transmission-qt",
+          "transmission-daemon",
+          "deluge",
+          "deluged",
+          "ktorrent",
+          "fragments",
+          "biglybt",
+          "tixati",
+          "motrix"
+        ],
+        "outbound": "blocked-via"
+      },
+      {
+        "process_path_regex": [
+          "^.*/com\\.stremio\\.Stremio/.*"
+        ],
+        "outbound": "blocked-via"
+      },
+      {
+        "rule_set": [
+          "curated",
+          "geo-twitch",
+          "geo-trackers"
+        ],
+        "outbound": "blocked-via"
+      }
+    ],
+    "rule_set": [
+      {
+        "tag": "curated",
+        "type": "inline",
+        "rules": [
+          {
+            "domain_suffix": [
+              "10cric.com",
+              "1xbet.com",
+              "888.com",
+              "888casino.com",
+              "adda52.com",
+              "aiv-cdn.net",
+              "aiv-delivery.net",
+              "bet365.com",
+              "betfair.com",
+              "betway.com",
+              "crunchyroll.com",
+              "dafabet.com",
+              "draftkings.com",
+              "dream11.com",
+              "explodie.org",
+              "ext-twitch.tv",
+              "fanduel.com",
+              "jtvnw.net",
+              "kick.com",
+              "live-video.net",
+              "mpl.live",
+              "my11circle.com",
+              "netflix.com",
+              "nflxext.com",
+              "nflximg.net",
+              "nflxso.net",
+              "nflxvideo.net",
+              "openbittorrent.com",
+              "opentrackr.org",
+              "paddypower.com",
+              "parimatch.com",
+              "parimatch.in",
+              "pokerbaazi.com",
+              "pokerstars.com",
+              "primevideo.com",
+              "pv-cdn.net",
+              "rummycircle.com",
+              "sonyliv.com",
+              "stake.com",
+              "stake.us",
+              "stealth.si",
+              "strem.fun",
+              "strem.io",
+              "stremio.com",
+              "torrent.eu.org",
+              "ttvnw.net",
+              "twitch.tv",
+              "twitchcdn.net",
+              "twitchsvc.net",
+              "unibet.com",
+              "vrv.co",
+              "williamhill.com",
+              "winzo.com"
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "curated-games",
+        "type": "inline",
+        "rules": [
+          {
+            "domain_suffix": [
+              "battle.net",
+              "blizzard.com",
+              "bridgeplay.app",
+              "chess.com",
+              "crazygames.com",
+              "curseforge.com",
+              "ea.com",
+              "epicgames.com",
+              "epicgames.dev",
+              "forgecdn.net",
+              "fortnite.com",
+              "gog-statics.com",
+              "gog.com",
+              "gogalaxy.com",
+              "humblebundle.com",
+              "itch.io",
+              "itch.zone",
+              "leagueoflegends.com",
+              "lichess.org",
+              "minecraft.net",
+              "minecraftservices.com",
+              "miniclip.com",
+              "modrinth.com",
+              "mojang.com",
+              "nexusmods.com",
+              "origin.com",
+              "playcover.io",
+              "playvalorant.com",
+              "poki.com",
+              "rbxcdn.com",
+              "riotgames.com",
+              "roblox.com",
+              "robloxlabs.com",
+              "ubi.com",
+              "ubisoft.com",
+              "ubisoftconnect.com",
+              "unrealengine.com"
+            ]
+          }
+        ]
+      },
+      {
+        "tag": "geo-games",
+        "type": "local",
+        "format": "binary",
+        "path": "__RULES_DIR__/geo-games.srs"
+      },
+      {
+        "tag": "geo-game-downloads",
+        "type": "local",
+        "format": "binary",
+        "path": "__RULES_DIR__/geo-game-downloads.srs"
+      },
+      {
+        "tag": "geo-twitch",
+        "type": "local",
+        "format": "binary",
+        "path": "__RULES_DIR__/geo-twitch.srs"
+      },
+      {
+        "tag": "geo-trackers",
+        "type": "local",
+        "format": "binary",
+        "path": "__RULES_DIR__/geo-trackers.srs"
+      }
+    ],
+    "find_process": true,
+    "auto_detect_interface": true,
+    "default_domain_resolver": {
+      "server": "wifi-dns"
+    },
+    "final": "general-via"
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9090",
+      "secret": "__SECRET__"
+    }
+  }
+}

@@ -1,6 +1,7 @@
 # SplitNet
 
-Use Wi-Fi and your phone's mobile data at the same time on a Mac (or a Windows PC).
+Use Wi-Fi and your phone's mobile data at the same time on a Mac, a Windows PC or a Linux machine,
+with an iPhone or an Android phone.
 
 Everyday traffic stays on Wi-Fi. Steam and the other game stores and launchers go out through the
 phone, and only the phone: without it (or its mobile data) they wait, offline, never on Proton or
@@ -97,10 +98,14 @@ uses the phone or Proton.
 |---|---|---|
 | **Mac**, USB | Works. Turn on Personal Hotspot, plug in, and trust the Mac. | Works with phones that tether over **NCM** (most Pixel, Samsung and other Android 11+ phones). Older RNDIS-only phones need Bluetooth tethering instead. |
 | **Mac**, Bluetooth | Works (Bluetooth PAN), but slower. | Works (Bluetooth tethering), but slower. |
-| **Windows**, USB | Works once Apple's driver is installed (from the **Apple Devices** app or iTunes). The adapter is *Apple Mobile Device Ethernet*. | Works natively over RNDIS (*Remote NDIS based Internet Sharing Device*). |
+| **Windows**, USB | Works once Apple's driver is installed (from the **Apple Devices** app or iTunes). The adapter is *Apple Mobile Device Ethernet*. | Works natively over RNDIS (*Remote NDIS based Internet Sharing Device*) or NCM. |
 | **Windows**, Bluetooth | Works (*Bluetooth Device (Personal Area Network)*). | Works. |
+| **Linux**, USB | Works with the kernel's `ipheth` driver; `usbmuxd` (installed by most desktops) pairs the phone. | Works: `rndis_host`, or `cdc_ncm`/`cdc_ether` when the USB maker is a phone maker (so a plain USB Ethernet dongle is never taken for the phone). |
+| **Linux**, Bluetooth | Works (`bnep0`, from NetworkManager or Blueman). | Works. |
+| **Any computer**, Wi-Fi joined to the phone's hotspot | Works: spotted by the iPhone hotspot's router address. | Works when the network is marked metered (Android hotspots say so), or pick it in the menu. |
 
-SplitNet finds the phone by itself: first an adapter macOS names after a phone (*iPhone USB*, an
+Every version picks the adapters by itself, and every tray and menu bar app lets you pick them by
+hand. On the Mac, SplitNet finds the phone: first an adapter macOS names after a phone (*iPhone USB*, an
 Android phone's name), then any other wired adapter macOS marks as a metered phone connection, then
 Bluetooth. Other Ethernet adapters,
 Thunderbolt ports and adapters shared by Internet Sharing are never picked.
@@ -170,6 +175,9 @@ Your settings stay in `~/.config/sing-box/custom-apps.json`; delete it too if yo
 - Start/Stop, plus custom app and domain rules.
 - Icon theme: **Colour** (green running, red off, orange busy or a problem) or **Monochrome** (no colour;
   off is dimmed, and warnings show in the popover). Switch it by right-clicking the icon, or in Settings.
+- Right-click quick picks: Start/Stop and Restart, **Everyday Traffic** (Wi-Fi, or Proton VPN while it's
+  connected), **Blocked Sites & Engines** (Proton first, or the phone only), and **Steam Only on 5G**.
+  The same picks are `splitnet set general wifi|proton` and `splitnet set proton auto|off`.
 
 ### Commands
 
@@ -243,11 +251,32 @@ See `config/custom-apps.example.json`. Main keys:
 - **The phone has no internet while plugged in:** run `splitnet fix-tether`.
 - **The menu bar shows old labels after an update:** quit it and open it again.
 
-## Windows
+## Windows and Linux
 
-See [windows/README.md](windows/README.md). It's the same routing in a PowerShell script, using the
-same lists, except that Steam falls back to Proton or Wi-Fi without the phone and game stores and
-engines go the blocked-sites way. There's no learning or menu bar app on Windows yet.
+The same routes as on the Mac, from the same lists: Steam and the game stores over the phone only
+(offline without it), blocked sites and engines through Proton, then the phone, then the Wi-Fi, and
+everything else on the Wi-Fi. Each has a tray icon with the state at a glance and the quick picks:
+
+| | Windows 10/11 | Linux |
+|---|---|---|
+| Core | `windows/splitnet.ps1` (Windows PowerShell 5.1, built in) | `linux/splitnet` (Python 3.8+), run by a systemd service |
+| Tray icon | `SplitNetTray.exe` (.NET Framework 4.8, built in) | `splitnet-tray` (GTK 3, AppIndicator) |
+| Quick picks | Everyday traffic (Wi-Fi, Proton or the phone), blocked sites (Proton first, or the phone only), which adapter is the phone or the Wi-Fi, and whether the Wi-Fi is the phone's hotspot | the same |
+| Icon | green on, blue waiting for the phone, amber a problem, grey off | the same |
+| After a restart | Off until you press Start, like the Mac; the tray icon opens at sign-in | Off until you press Start; `sudo systemctl enable splitnet` turns it on at boot instead |
+
+Both build their sing-box config from `shared/config.template.json` and switch routes live through
+sing-box's local API, so plugging the phone in or out, or connecting Proton, switches within a few
+seconds without dropping other connections. Neither learns blocked sites yet: add them with
+`add-domain`.
+
+Setup: [windows/README.md](windows/README.md) and [linux/README.md](linux/README.md).
+
+> Neither has been tried with a real phone yet. The Linux version is tested end to end in Docker
+> (real routing through network namespaces standing in for the Wi-Fi, phone and Proton, the tray in a
+> virtual display, and the installer). The Windows version is tested with PowerShell 7 and stubbed
+> network cmdlets, and its tray is built and checked against the Linux tray, but it hasn't run on a
+> Windows PC yet. Please report problems.
 
 ## Layout
 
@@ -258,14 +287,19 @@ engines go the blocked-sites way. There's no learning or menu bar app on Windows
 | `menubar/` | The menu bar app (SwiftUI), its icon and `Info.plist` |
 | `config/custom-apps.example.json` | The starting settings file that `install.sh` copies |
 | `install.sh`, `Makefile` | Install for your user; checks, tests and builds |
-| `windows/` | The Windows script and its sing-box config template |
+| `windows/splitnet.ps1`, `windows/tray/` | The Windows core and its tray app (C#) |
+| `linux/` | The Linux core, tray app, icons, systemd unit, polkit rule and installer |
 | `shared/rules.json` | The built-in lists, generated from the CLI (`make rules`) |
-| `tests/` | Routing tests, including `sing-box check` of every link combination |
+| `shared/config.template.json` | The Windows and Linux sing-box config, generated from the same lists (`make rules`) |
+| `tests/` | Routing tests, including `sing-box check` of every link combination; `tests/linux`, `tests/windows` for the other versions |
 
 ```bash
 make check test     # static checks and tests
 make build          # build the menu bar app and DNS helper into build/
-make rules          # regenerate shared/rules.json and windows/config.template.json after editing the lists
+make rules          # regenerate shared/rules.json and shared/config.template.json after editing the lists
+make test-linux     # Linux: real routing, the tray and the installer, in Docker
+make test-windows   # Windows: the PowerShell core (pwsh or Docker) and the tray's menu, compared with Linux
+make windows-tray   # build SplitNetTray.exe (needs the .NET SDK; works on macOS and Linux too)
 ```
 
 ## Privacy

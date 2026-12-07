@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""SplitNet's tray icon for Linux desktops: GNOME (with the AppIndicator extension, which Ubuntu
+ships), KDE Plasma, Xfce, Cinnamon, MATE, Budgie and others.
+
+The icon shows SplitNet's state: green when it's running with the phone, blue while Steam waits for
+the phone, orange for a problem, grey when it's off. Its menu shows where Steam, blocked sites and
+everyday traffic go, live speeds per link, and quick picks: Start/Stop, everyday traffic through the
+Wi-Fi, Proton or the phone, Proton on or off for blocked sites, and which adapter is the phone or
+the Wi-Fi. It drives the `splitnet` command, which talks to the root service.
+
+Needs PyGObject with GTK 3, plus AyatanaAppIndicator3 (or AppIndicator3) for a tray icon on
+GNOME and KDE; without either it falls back to a plain X11 status icon.
+  Debian/Ubuntu: sudo apt install python3-gi gir1.2-ayatanaappindicator3-0.1
+  Fedora:        sudo dnf install python3-gobject libayatana-appindicator-gtk3
+  Arch:          sudo pacman -S python-gobject libayatana-appindicator
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+STATE_PATH = Path(os.environ.get("SPLITNET_RUN", "/run/splitnet")) / "state.json"
+EVENTS_PATH = Path(os.environ.get("SPLITNET_STATE", "/var/lib/splitnet")) / "events.log"
+SETTINGS_PATH = Path(os.environ.get("SPLITNET_ETC", "/etc/splitnet")) / "settings.json"
+SYS_NET = Path(os.environ.get("SPLITNET_SYSFS", "/sys/class/net"))
+AUTOSTART = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "splitnet-tray.desktop"
+POLL_MS = 2000
+
+GENERAL_CHOICES = [("wifi", "Wi-Fi"), ("proton", "Proton VPN, while it's connected"), ("phone", "Phone")]
+PROTON_CHOICES = [("auto", "Proton VPN first, then the phone"), ("off", "Phone only (ignore Proton)")]
+HOTSPOT_CHOICES = [("auto", "Detect"), ("yes", "Yes: Steam may use the Wi-Fi"), ("no", "No")]
+
+
+def find_icon_dir() -> Path:
+    for d in (HERE / "icons", Path("/usr/local/share/splitnet/icons"), Path("/usr/share/splitnet/icons")):
+        if (d / "splitnet-on.svg").exists():
+            return d
+    return HERE / "icons"
+
+
+def find_cli() -> list[str]:
+    local = HERE / "splitnet"
+    if local.exists():
+        return [sys.executable, str(local)]
+    return [shutil.which("splitnet") or "splitnet"]
+
+
+def read_state() -> dict:
+    try:
+        st = json.loads(STATE_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(st, dict):
+        return {}
+    if st.get("running") and time.time() - float(st.get("updated", 0)) > 20:
+        st = dict(st, running=False, message="The SplitNet service stopped answering")
+    return st
+
+
+def fmt_rate(bps: float) -> str:
+    for unit, div in (("MB/s", 1e6), ("KB/s", 1e3)):
+        if bps >= div:
+            return f"{bps / div:.1f} {unit}"
+    return f"{bps:.0f} B/s"
+
+
+def iface_bytes(name: str) -> tuple[int, int]:
+    def one(k: str) -> int:
+        try:
+            return int((SYS_NET / name / "statistics" / k).read_text())
+        except (OSError, ValueError):
+            return 0
+    return one("rx_bytes"), one("tx_bytes")
+
+
+def icon_for(st: dict) -> tuple[str, str]:
+    """(icon name, one-line summary) for a state."""
+    if not st.get("running"):
+        if st.get("message") and st.get("message") != "stopped":
+            return "splitnet-warn", f"SplitNet is off: {st['message']}"
+        return "splitnet-off", "SplitNet is off"
+    links = st.get("links") or {}
+    if st.get("message"):
+        return "splitnet-warn", st["message"]
+    if st.get("phone_data") == "no-data":
+        return "splitnet-warn", "The phone's mobile data isn't getting through; Steam waits"
+    if not links.get("phone") and not links.get("wifi_is_phone"):
+        return "splitnet-wait", "Steam waits for the phone"
+    return "splitnet-on", f"Steam: {(st.get('routes') or {}).get('steam', 'phone')}"
+
+
+def menu_model(st: dict, rates: dict) -> dict:
+    """What the menu shows, as plain data (the GTK code just renders it; tests check this)."""
+    running = bool(st.get("running"))
+    routes = st.get("routes") or {}
+    links = st.get("links") or {}
+    settings = st.get("settings") or {}
+    lines = []
+    icon, summary = icon_for(st)
+    lines.append(("SplitNet: on" if running else "SplitNet: off") + ("" if icon in ("splitnet-on", "splitnet-off")
+                                                                    else f" — {summary}"))
+    if running and routes:
+        lines.append(f"Steam & games: {routes.get('steam')}")
+        lines.append(f"Blocked sites: {routes.get('blocked')}")
+        lines.append(f"Everyday traffic: {routes.get('general')}")
+    for role, label in (("wifi", "Wi-Fi"), ("phone", "Phone"), ("proton", "Proton")):
+        a = links.get(role)
+        if a:
+            r = rates.get(a["name"])
+            speed = f"  ↓{fmt_rate(r[0])} ↑{fmt_rate(r[1])}" if r else ""
+            lines.append(f"{label}: {a['name']} ({a['label']}){speed}")
+        elif role == "phone":
+            lines.append("Phone: not connected" + (" (Wi-Fi is its hotspot)" if links.get("wifi_is_phone") else ""))
+    adapters = [a for a in st.get("adapters") or [] if a.get("ipv4") or a.get("kind") in ("wifi", "ethernet", "phone")]
+    return {
+        "icon": icon, "summary": summary, "running": running, "lines": lines,
+        "general": settings.get("general", "wifi"), "proton": settings.get("proton", "auto"),
+        "phone_iface": settings.get("phone_iface", "auto"), "wifi_iface": settings.get("wifi_iface", "auto"),
+        "hotspot": settings.get("wifi_is_phone", "auto"),
+        "adapters": [(a["name"], f"{a['name']} — {a['label']}" + (f", {a['ipv4']}" if a.get("ipv4") else ""))
+                     for a in adapters],
+    }
+
+
+def desktop_entry() -> str:
+    exe = shutil.which("splitnet-tray") or str(Path(__file__).resolve())
+    return ("[Desktop Entry]\nType=Application\nName=SplitNet\nComment=Wi-Fi + phone split routing\n"
+            f"Exec={exe}\nIcon={find_icon_dir() / 'splitnet.svg'}\nX-GNOME-Autostart-enabled=true\n"
+            "Categories=Network;\n")
+
+
+def dump_menu() -> int:
+    """--dump-menu: print what the menu would show for the current state (no display needed)."""
+    print(json.dumps(menu_model(read_state(), {}), indent=2, ensure_ascii=False))
+    return 0
+
+
+def main() -> int:
+    if "--dump-menu" in sys.argv:
+        return dump_menu()
+    import warnings
+    warnings.filterwarnings("ignore", category=DeprecationWarning)  # Gtk.StatusIcon, the fallback
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import GLib, Gtk
+    except (ImportError, ValueError) as e:
+        print(f"SplitNet's tray needs PyGObject with GTK 3 ({e}). See the top of this file for the packages.")
+        return 1
+    indicator_mod = None
+    backends = () if os.environ.get("SPLITNET_TRAY_BACKEND") == "statusicon" else ("AyatanaAppIndicator3", "AppIndicator3")
+    for name in backends:
+        try:
+            gi.require_version(name, "0.1")
+            indicator_mod = __import__("gi.repository", fromlist=[name]).__dict__[name]
+            break
+        except (ImportError, ValueError, KeyError):
+            continue
+    if not Gtk.init_check(sys.argv)[0]:
+        print("No graphical session to show a tray icon in.")
+        return 1
+    tray = Tray(Gtk, GLib, indicator_mod)
+    if "--self-test" in sys.argv:
+        return tray.self_test()
+    tray.run()
+    return 0
+
+
+class Tray:
+    def __init__(self, Gtk, GLib, indicator_mod) -> None:
+        self.Gtk, self.GLib = Gtk, GLib
+        self.cli = find_cli()
+        self.icons = find_icon_dir()
+        self.updating = False
+        self.last_bytes: dict = {}
+        self.last_time = time.monotonic()
+        self.adapter_names: list = []
+        self.last_icon = ""
+        self.last_steam = None
+        self.menu = Gtk.Menu()
+        self.build_menu()
+        if indicator_mod:
+            ind = indicator_mod.Indicator.new("splitnet", "splitnet-off",
+                                              indicator_mod.IndicatorCategory.SYSTEM_SERVICES)
+            ind.set_icon_theme_path(str(self.icons))
+            ind.set_status(indicator_mod.IndicatorStatus.ACTIVE)
+            ind.set_menu(self.menu)
+            ind.set_title("SplitNet")
+            self.indicator, self.status_icon = ind, None
+        else:
+            icon = Gtk.StatusIcon()
+            icon.set_from_file(str(self.icons / "splitnet-off.svg"))
+            icon.connect("popup-menu", lambda i, b, t: self.menu.popup(None, None, None, None, b, t))
+            icon.connect("activate", lambda i: self.menu.popup(None, None, None, None, 1, Gtk.get_current_event_time()))
+            self.indicator, self.status_icon = None, icon
+
+    # -- menu ------------------------------------------------------------------------------------
+
+    def item(self, label: str, cb=None, sensitive: bool = True):
+        it = self.Gtk.MenuItem(label=label)
+        if cb:
+            it.connect("activate", lambda *_: cb())
+        it.set_sensitive(sensitive and cb is not None)
+        self.menu.append(it)
+        return it
+
+    def radio_menu(self, title: str, choices: list, on_pick) -> tuple:
+        parent = self.Gtk.MenuItem(label=title)
+        sub = self.Gtk.Menu()
+        group = None
+        items = {}
+        for value, label in choices:
+            it = self.Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            group = group or it
+            it.connect("toggled", self.on_radio, on_pick, value)
+            sub.append(it)
+            items[value] = it
+        parent.set_submenu(sub)
+        sub.show_all()
+        self.menu.append(parent)
+        return parent, items
+
+    def build_menu(self) -> None:
+        Gtk = self.Gtk
+        self.info = [self.item("SplitNet") for _ in range(7)]
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.toggle = self.item("Start SplitNet", self.on_toggle)
+        self.restart = self.item("Restart", lambda: self.cli_async("restart"))
+        self.menu.append(Gtk.SeparatorMenuItem())
+        _, self.general_items = self.radio_menu("Everyday traffic", GENERAL_CHOICES, lambda v: self.set("general", v))
+        _, self.proton_items = self.radio_menu("Blocked sites & engines", PROTON_CHOICES, lambda v: self.set("proton", v))
+        self.phone_parent, self.phone_items = self.radio_menu("Phone adapter", [("auto", "Automatic")],
+                                                              lambda v: self.set("phone", v))
+        self.wifi_parent, self.wifi_items = self.radio_menu("Wi-Fi adapter", [("auto", "Automatic")],
+                                                            lambda v: self.set("wifi", v))
+        _, self.hotspot_items = self.radio_menu("Wi-Fi is the phone's hotspot", HOTSPOT_CHOICES,
+                                                lambda v: self.set("hotspot", v))
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.item("Status…", self.show_status)
+        self.item("Open Log", lambda: self.open_path(EVENTS_PATH))
+        self.item("Edit Settings File", lambda: self.open_path(SETTINGS_PATH))
+        self.autostart = Gtk.CheckMenuItem(label="Show This Icon at Login")
+        self.autostart.set_active(AUTOSTART.exists())
+        self.autostart.connect("toggled", self.on_autostart)
+        self.menu.append(self.autostart)
+        self.menu.append(Gtk.SeparatorMenuItem())
+        self.item("Quit", Gtk.main_quit)
+        self.menu.show_all()
+
+    def rebuild_adapters(self, parent, value_key: str, adapters: list) -> dict:
+        sub = self.Gtk.Menu()
+        group = None
+        items = {}
+        for value, label in [("auto", "Automatic")] + adapters:
+            it = self.Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
+            group = group or it
+            it.connect("toggled", self.on_radio, lambda v, k=value_key: self.set(k, v), value)
+            sub.append(it)
+            items[value] = it
+        parent.set_submenu(sub)
+        sub.show_all()
+        return items
+
+    # -- updates ---------------------------------------------------------------------------------
+
+    def refresh(self) -> bool:
+        st = read_state()
+        now = time.monotonic()
+        dt = max(now - self.last_time, 0.5)
+        rates = {}
+        for role in ("wifi", "phone", "proton"):
+            a = (st.get("links") or {}).get(role)
+            if a:
+                rx, tx = iface_bytes(a["name"])
+                prev = self.last_bytes.get(a["name"])
+                if prev:
+                    rates[a["name"]] = (max(rx - prev[0], 0) / dt, max(tx - prev[1], 0) / dt)
+                self.last_bytes[a["name"]] = (rx, tx)
+        self.last_time = now
+        m = menu_model(st, rates)
+
+        for it, text in zip(self.info, m["lines"] + [""] * len(self.info)):
+            it.set_label(text)
+            it.set_visible(bool(text))
+        self.toggle.set_label("Stop SplitNet" if m["running"] else "Start SplitNet")
+        self.restart.set_sensitive(m["running"])
+        names = [a[0] for a in m["adapters"]]
+        if names != self.adapter_names:
+            self.adapter_names = names
+            self.phone_items = self.rebuild_adapters(self.phone_parent, "phone", m["adapters"])
+            self.wifi_items = self.rebuild_adapters(self.wifi_parent, "wifi", m["adapters"])
+        self.updating = True
+        try:
+            for items, value in ((self.general_items, m["general"]), (self.proton_items, m["proton"]),
+                                 (self.phone_items, m["phone_iface"]), (self.wifi_items, m["wifi_iface"]),
+                                 (self.hotspot_items, m["hotspot"])):
+                if value in items:
+                    items[value].set_active(True)
+        finally:
+            self.updating = False
+
+        if m["icon"] != self.last_icon:
+            self.last_icon = m["icon"]
+            if self.indicator:
+                self.indicator.set_icon_full(m["icon"], m["summary"])
+            else:
+                self.status_icon.set_from_file(str(self.icons / f"{m['icon']}.svg"))
+        if self.status_icon:
+            self.status_icon.set_tooltip_text(m["summary"])
+        steam = (st.get("routes") or {}).get("steam") if m["running"] else None
+        if self.last_steam is not None and steam and steam != self.last_steam:
+            self.notify(f"Steam & games: {steam}")
+        self.last_steam = steam
+        return True
+
+    def self_test(self) -> int:
+        """--self-test: build the real menu, refresh it from the state file, pick "Everyday traffic:
+        Phone" as a click would, and check the setting reached the settings file."""
+        result = {"code": 1}
+
+        def check() -> bool:
+            self.refresh()
+            labels = [it.get_label() for it in self.info if it.get_visible()]
+            print("backend:", "AppIndicator" if self.indicator else "StatusIcon")
+            print("menu:", *labels, sep="\n  ")
+            print("icon:", self.last_icon)
+            self.general_items["phone"].set_active(True)  # fires "toggled" like a click
+            for _ in range(50):
+                self.Gtk.main_iteration_do(False)
+                time.sleep(0.1)
+                try:
+                    if json.loads(SETTINGS_PATH.read_text()).get("general") == "phone":
+                        result["code"] = 0
+                        break
+                except (OSError, ValueError):
+                    pass
+            print("picked everyday=phone:", "saved" if result["code"] == 0 else "NOT saved")
+            self.Gtk.main_quit()
+            return False
+
+        self.GLib.timeout_add(300, check)
+        self.Gtk.main()
+        return result["code"]
+
+    def refresh_once(self) -> bool:
+        self.refresh()
+        return False  # an idle callback that returns True runs again and again
+
+    def run(self) -> None:
+        self.refresh()
+        self.GLib.timeout_add(POLL_MS, self.refresh)
+        self.Gtk.main()
+
+    # -- actions ---------------------------------------------------------------------------------
+
+    def on_radio(self, item, on_pick, value) -> None:
+        if self.updating or not item.get_active():
+            return
+        on_pick(value)
+
+    def on_toggle(self) -> None:
+        self.cli_async("stop" if read_state().get("running") else "start")
+
+    def set(self, key: str, value: str) -> None:
+        self.cli_async("set", key, value)
+
+    def cli_async(self, *args: str) -> None:
+        def work() -> None:
+            res = subprocess.run(self.cli + list(args), capture_output=True, text=True)
+            if res.returncode != 0:
+                msg = (res.stderr or res.stdout).strip().splitlines()[-1:] or ["failed"]
+                self.GLib.idle_add(self.error, f"splitnet {' '.join(args)}: {msg[0]}")
+            self.GLib.idle_add(self.refresh_once)
+        threading.Thread(target=work, daemon=True).start()
+
+    def error(self, text: str) -> bool:
+        d = self.Gtk.MessageDialog(message_type=self.Gtk.MessageType.ERROR, buttons=self.Gtk.ButtonsType.CLOSE,
+                                   text="SplitNet")
+        d.format_secondary_text(text)
+        d.run()
+        d.destroy()
+        return False
+
+    def notify(self, text: str) -> None:
+        if shutil.which("notify-send"):
+            subprocess.Popen(["notify-send", "-i", str(self.icons / "splitnet.svg"), "SplitNet", text])
+
+    def show_status(self) -> None:
+        res = subprocess.run(self.cli + ["status"], capture_output=True, text=True, env=dict(os.environ, NO_COLOR="1"))
+        win = self.Gtk.Window(title="SplitNet Status")
+        win.set_default_size(560, 320)
+        view = self.Gtk.TextView()
+        view.set_editable(False)
+        view.set_monospace(True)
+        view.get_buffer().set_text(res.stdout or res.stderr)
+        scroll = self.Gtk.ScrolledWindow()
+        scroll.add(view)
+        win.add(scroll)
+        win.show_all()
+
+    def open_path(self, path: Path) -> None:
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", str(path)])
+
+    def on_autostart(self, item) -> None:
+        if item.get_active():
+            AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+            AUTOSTART.write_text(desktop_entry())
+        else:
+            AUTOSTART.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

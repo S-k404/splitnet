@@ -3900,6 +3900,30 @@ def cmd_steam_5g_only(args: argparse.Namespace) -> int:
     return 0
 
 
+# The menu bar's quick picks, named as on Windows and Linux (`splitnet set KEY VALUE`).
+QUICK_SETTINGS = {
+    "general": ("proton_scope", {"wifi": "blocked", "proton": "all"}),
+    "everyday": ("proton_scope", {"wifi": "blocked", "proton": "all"}),
+    "proton": ("proton", {"auto": "auto", "off": "off"}),
+}
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    key, wanted = QUICK_SETTINGS[args.key]
+    if args.value is None:
+        current = load_settings()[key]
+        print(next(k for k, v in wanted.items() if v == current))
+        return 0
+    if args.value not in wanted:
+        print(c(f"{args.key} can be: {', '.join(wanted)}", RED))
+        return 2
+    s = load_settings()
+    s[key] = wanted[args.value]
+    save_settings(s)
+    print(c(f"{args.key} = {args.value}", GREEN) + (" (the running watcher picks this up within a few seconds)" if singbox_pid() else ""))
+    return 0
+
+
 def cmd_probe(args: argparse.Namespace) -> int:
     """Check sites over each link: is it blocked on Wi-Fi?"""
     settings = load_settings()
@@ -3924,7 +3948,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
 
 def export_rules() -> dict:
-    """The routing lists in a neutral form, used by the Windows script."""
+    """The routing lists in a neutral form, for other tools (the Windows and Linux versions use
+    shared/config.template.json, which is built from the same lists)."""
     return {
         "generated_by": f"splitnet {SPLITNET_BUILD}",
         "steam": {"domains": DEFAULT_STEAM_DOMAINS},
@@ -3941,10 +3966,36 @@ def export_rules() -> dict:
     }
 
 
-# Windows has no Python by default, so the Windows script fills in a ready-made sing-box config.
-# Tokens: __WIFI__ / __CELL__ / __PROTON__ are adapter names (the script uses the Wi-Fi name for a
-# link that isn't there), __STEAM_VIA__ / __BLOCKED_VIA__ are outbound tags, __DOH_HOST__ /
-# __DOH_PATH__ pick the DNS-over-HTTPS server, __SECRET__ protects the local stats API.
+# Windows and Linux fill in one ready-made sing-box config (shared/config.template.json), so the
+# lists above stay the only copy: windows/splitnet.ps1 and linux/splitnet swap these tokens for
+# values and switch the selectors live through the Clash API, like the Mac's watcher does.
+#   __TUN__              the TUN adapter's name
+#   __WIFI__             the everyday link (Wi-Fi, or Ethernet on a desktop)
+#   __CELL__ / __PROTON__  the phone's and Proton's adapters, or a name that doesn't exist while
+#                        they're missing, so anything sent there fails at once instead of leaking
+#   __WIFI_DNS__         the everyday link's own DNS server (local names, captive portals)
+#   __DOH_HOST__ / __DOH_PATH__  NextDNS (or Cloudflare) over HTTPS
+#   __RULES_DIR__        where the category lists were downloaded (always present: an empty list
+#                        stands in for one that couldn't be fetched)
+#   __LOG__ / __SECRET__ sing-box's log file, and the secret protecting its local API
+#   __<SELECTOR>_VIA__   each selector's starting choice
+#   "__X_..._"           (quoted) the user's own extra domains and apps, as a list of JSON strings
+PORTABLE_TOKENS = (
+    "__TUN__", "__WIFI__", "__CELL__", "__PROTON__", "__WIFI_DNS__", "__DOH_HOST__", "__DOH_PATH__",
+    "__RULES_DIR__", "__LOG__", "__SECRET__",
+)
+PORTABLE_SELECTORS = {
+    # tag: (token, outbounds in the order the tray lists them)
+    "steam-via": ("__STEAM_VIA__", ["cellular-out", "wifi-out"]),
+    "engines-via": ("__ENGINES_VIA__", ["cellular-out", "proton-out", "wifi-out"]),
+    "blocked-via": ("__BLOCKED_VIA__", ["proton-out", "cellular-out", "wifi-out"]),
+    "general-via": ("__GENERAL_VIA__", ["wifi-out", "proton-out", "cellular-out"]),
+    "dns-via": ("__DNS_VIA__", ["wifi-out", "cellular-out", "proton-out"]),
+    "steam-dns-via": ("__STEAM_DNS_VIA__", ["wifi-out", "cellular-out", "proton-out"]),
+    "blocked-dns-via": ("__BLOCKED_DNS_VIA__", ["proton-out", "wifi-out", "cellular-out"]),
+}
+PORTABLE_LIST_TOKENS = ("__X_STEAM_DOMAINS__", "__X_STEAM_PROCS__", "__X_WIFI_DOMAINS__")
+
 WINDOWS_STEAM_PROCESSES = ["steam.exe", "steamwebhelper.exe", "steamservice.exe", "steamerrorreporter.exe", "gameoverlayui.exe"]
 WINDOWS_STEAM_PATH_REGEX = [r"(?i)\\steamapps\\common\\", r"(?i)\\Steam\\"]
 WINDOWS_APP_PROCESSES = {
@@ -3958,73 +4009,141 @@ WINDOWS_APP_PROCESSES = {
 WINDOWS_APP_PATH_REGEX = {
     "games": [r"(?i)\\Epic Games\\", r"(?i)\\itch\\apps\\", r"(?i)\\Roblox\\Versions\\"],
 }
+WINDOWS_ENGINE_PATH_REGEX = [r"(?i)\\Unity Hub\\", r"(?i)\\Unity\\Hub\\Editor\\", r"(?i)\\Godot[^\\]*\.exe$"]
+
+# Linux: Steam from the distro, Flatpak (com.valvesoftware.Steam) or Snap, and everything it starts,
+# Proton games included (they run from steamapps/common).
+LINUX_STEAM_PROCESSES = ["steam", "steamwebhelper", "steam-runtime-launcher-service", "reaper",
+                         "pressure-vessel-wrap", "srt-bwrap", "gameoverlayui", "steamerrorreporter"]
+LINUX_STEAM_PATH_REGEX = [r"^.*/\.local/share/Steam/.*", r"^.*/\.steam/.*", r"^.*/steamapps/common/.*",
+                          r"^.*/com\.valvesoftware\.Steam/.*", r"^/usr/lib(?:32|64)?/steam/.*", r"^/snap/steam/.*"]
+LINUX_APP_PROCESSES = {
+    "games": ["heroic", "legendary", "gogdl", "itch", "butler", "prismlauncher", "minecraft-launcher", "sober"],
+    "streaming": ["stremio", "stremio-runtime", "vlc", "mpv", "kodi", "kodi.bin", "celluloid",
+                  "jellyfinmediaplayer", "plexmediaplayer"],
+    "torrents": ["qbittorrent", "qbittorrent-nox", "transmission-gtk", "transmission-qt", "transmission-daemon",
+                 "deluge", "deluged", "ktorrent", "fragments", "biglybt", "tixati", "motrix"],
+}
+LINUX_APP_PATH_REGEX = {
+    "games": [r"^.*/(?:heroic|Heroic)/.*", r"^.*/com\.heroicgameslauncher\.hgl/.*", r"^.*/io\.itch\.itch/.*",
+              r"^.*/\.itch/apps/.*", r"^.*/(?:PrismLauncher|org\.prismlauncher\.PrismLauncher)/.*",
+              r"^.*/org\.vinegarhq\.Sober/.*", r"^.*/com\.mojang\.Minecraft/.*"],
+    "streaming": [r"^.*/com\.stremio\.Stremio/.*"],
+}
+LINUX_ENGINE_PATH_REGEX = [r"^/opt/unityhub/.*", r"^.*/Unity/Hub/Editor/.*", r"^.*/org\.godotengine\.Godot/.*",
+                           r"(?i)^.*/godot[^/]*$"]
+
+# Connectivity checks each OS makes, answered by the everyday link's own DNS so captive portals work.
+PORTABLE_LOCAL_DOMAINS = LOCAL_DOMAINS + CAPTIVE_DOMAINS + [
+    "msftconnecttest.com", "msftncsi.com", "connectivity-check.ubuntu.com", "nmcheck.gnome.org",
+    "network-test.debian.org", "fedoraproject.org", "detectportal.firefox.com",
+]
+PORTABLE_TUN_ADDRESS = "198.18.0.1/30"  # 172.19/16 (the Mac's) is often a Docker network on Linux
 
 
-def export_windows_config() -> dict:
+def portable_rule_sets() -> list[dict]:
+    """The category lists both portable cores download (to __RULES_DIR__/<tag>.srs) before starting
+    sing-box: a list sing-box has to fetch itself stops it from starting when GitHub can't be reached."""
+    return [{"tag": tag, "category": cat, "url": RULESET_URL.format(name=name)}
+            for tag, (cat, name) in CATEGORY_RULESETS.items()]
+
+
+def export_portable_config() -> dict:
+    """The sing-box config template for Windows and Linux, with the same routes as the Mac: Steam,
+    game stores and launchers over the phone only (offline without it), engines and blocked sites
+    through Proton, then the phone, then the everyday link, everything else on the everyday link
+    (or what the tray picked for it: general-via)."""
     cats = list(CATEGORY_LABELS)
-    # Windows has no phone-only route: games, and the engines with them, go the blocked-sites way.
-    domains = sorted({d for c in cats for d in CATEGORY_DOMAINS[c]} | set(ENGINE_DOMAINS))
-    procs = sorted({p for c in cats for p in WINDOWS_APP_PROCESSES.get(c, [])})
-    paths = [r for c in cats for r in WINDOWS_APP_PATH_REGEX.get(c, [])]
-    remote = [
-        {"tag": tag, "type": "remote", "format": "binary", "url": RULESET_URL.format(name=name),
-         "download_detour": "blocked-via", "update_interval": "72h"}
-        for tag, (cat, name) in CATEGORY_RULESETS.items()
-    ]
-    blocked_sets = ["curated"] + [r["tag"] for r in remote]
-    wifi_local = LOCAL_DOMAINS + CAPTIVE_DOMAINS + ["msftconnecttest.com", "msftncsi.com"]
-    direct = lambda tag, iface: {"type": "direct", "tag": tag, "bind_interface": iface}
+    game_cats = [c for c in cats if c in PHONE_ONLY_CATEGORIES]
+    other_cats = [c for c in cats if c not in PHONE_ONLY_CATEGORIES]
+    game_domains = sorted({d for c in game_cats for d in CATEGORY_DOMAINS[c]})
+    other_domains = sorted({d for c in other_cats for d in CATEGORY_DOMAINS[c]})
+
+    def procs(cs: list[str]) -> list[str]:
+        return [p for c in cs for p in WINDOWS_APP_PROCESSES.get(c, []) + LINUX_APP_PROCESSES.get(c, [])]
+
+    def paths(cs: list[str]) -> list[str]:
+        return [p for c in cs for p in WINDOWS_APP_PATH_REGEX.get(c, []) + LINUX_APP_PATH_REGEX.get(c, [])]
+
+    local_sets = [{"tag": "curated", "type": "inline", "rules": [{"domain_suffix": other_domains}]},
+                  {"tag": "curated-games", "type": "inline", "rules": [{"domain_suffix": game_domains}]}]
+    downloaded = [{"tag": r["tag"], "type": "local", "format": "binary", "path": f"__RULES_DIR__/{r['tag']}.srs"}
+                  for r in portable_rule_sets()]
+    game_sets = ["curated-games"] + [t for t, (c, _) in CATEGORY_RULESETS.items() if c in game_cats]
+    blocked_sets = ["curated"] + [t for t, (c, _) in CATEGORY_RULESETS.items() if c not in game_cats]
+
+    def doh(tag: str, via: str) -> dict:
+        return {"tag": tag, "type": "https", "server": "__DOH_HOST__", "server_port": 443, "path": "__DOH_PATH__",
+                "domain_resolver": "wifi-dns", "detour": via}
+
+    def selector(tag: str) -> dict:
+        token, order = PORTABLE_SELECTORS[tag]
+        # Traffic selectors cut old connections so they reconnect on the new link; DNS ones don't.
+        return {"type": "selector", "tag": tag, "outbounds": order, "default": token,
+                "interrupt_exist_connections": not tag.endswith("dns-via")}
+
+    steam_procs = WINDOWS_STEAM_PROCESSES + LINUX_STEAM_PROCESSES + ["__X_STEAM_PROCS__"]
+    steam_paths = WINDOWS_STEAM_PATH_REGEX + LINUX_STEAM_PATH_REGEX
+    steam_domains = DEFAULT_STEAM_DOMAINS + ["__X_STEAM_DOMAINS__"]
+    engine_paths = WINDOWS_ENGINE_PATH_REGEX + LINUX_ENGINE_PATH_REGEX
     return {
-        "log": {"level": "info", "timestamp": True},
+        "log": {"level": "info", "timestamp": True, "output": "__LOG__"},
         "dns": {
             "servers": [
-                {"tag": "local", "type": "local"},
-                {"tag": "doh-wifi", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
-                 "domain_resolver": "local", "detour": "wifi-out"},
-                {"tag": "doh-blocked", "type": "https", "server": "__DOH_HOST__", "path": "__DOH_PATH__",
-                 "domain_resolver": "local", "detour": "blocked-via"},
+                {"tag": "wifi-dns", "type": "udp", "server": "__WIFI_DNS__", "server_port": 53,
+                 "bind_interface": "__WIFI__"},
+                doh("doh", "dns-via"),
+                doh("doh-steam", "steam-dns-via"),
+                doh("doh-blocked", "blocked-dns-via"),
             ],
             "rules": [
                 {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
-                {"domain_suffix": wifi_local, "server": "local"},
-                # Encrypted, so Steam's lookups can use Wi-Fi and stay off the busy phone link.
-                {"domain_suffix": DEFAULT_STEAM_DOMAINS, "server": "doh-wifi"},
+                {"domain_suffix": PORTABLE_LOCAL_DOMAINS, "server": "wifi-dns"},
+                {"domain_suffix": ["__X_WIFI_DOMAINS__"] + UPDATE_DOMAINS + ENGINE_DOMAINS, "server": "doh"},
+                {"domain": NOT_GAME_HOSTS, "server": "doh"},
+                {"domain_suffix": steam_domains, "server": "doh-steam"},
+                {"rule_set": game_sets, "server": "doh-steam"},
                 {"rule_set": blocked_sets, "server": "doh-blocked"},
             ],
-            "final": "doh-wifi",
+            "final": "doh",
             "strategy": "ipv4_only",
         },
         "inbounds": [{
-            "type": "tun", "tag": "tun-in", "interface_name": "SplitNet", "address": ["172.19.0.1/30"],
+            "type": "tun", "tag": "tun-in", "interface_name": "__TUN__", "address": [PORTABLE_TUN_ADDRESS],
             "mtu": 1500, "auto_route": True, "strict_route": True, "stack": "mixed",
+            "route_exclude_address": DEFAULT_WIFI_PINNED_CIDRS,
         }],
         "outbounds": [
-            direct("wifi-out", "__WIFI__"),
-            direct("cellular-out", "__CELL__"),
-            direct("proton-out", "__PROTON__"),
-            {"type": "selector", "tag": "steam-via", "outbounds": ["cellular-out", "proton-out", "wifi-out"],
-             "default": "__STEAM_VIA__"},
-            {"type": "selector", "tag": "blocked-via", "outbounds": ["proton-out", "cellular-out", "wifi-out"],
-             "default": "__BLOCKED_VIA__"},
-        ],
+            {"type": "direct", "tag": "wifi-out", "bind_interface": "__WIFI__"},
+            {"type": "direct", "tag": "cellular-out", "bind_interface": "__CELL__"},
+            {"type": "direct", "tag": "proton-out", "bind_interface": "__PROTON__"},
+        ] + [selector(t) for t in PORTABLE_SELECTORS],
         "route": {
             "rules": [
                 {"action": "sniff"},
                 {"protocol": "dns", "action": "hijack-dns"},
                 {"ip_is_private": True, "outbound": "wifi-out"},
-                {"domain_suffix": wifi_local, "outbound": "wifi-out"},
-                {"process_name": WINDOWS_STEAM_PROCESSES, "outbound": "steam-via"},
-                {"process_path_regex": WINDOWS_STEAM_PATH_REGEX, "outbound": "steam-via"},
-                {"domain_suffix": DEFAULT_STEAM_DOMAINS, "outbound": "steam-via"},
-                {"process_name": procs, "outbound": "blocked-via"},
-                {"process_path_regex": paths, "outbound": "blocked-via"},
+                {"domain_suffix": PORTABLE_LOCAL_DOMAINS + ["__X_WIFI_DOMAINS__"], "outbound": "wifi-out"},
+                # Ahead of the launcher rules, so app updates from GitHub stay on everyday traffic.
+                {"domain_suffix": UPDATE_DOMAINS, "outbound": "general-via"},
+                {"process_name": steam_procs, "outbound": "steam-via"},
+                {"process_path_regex": steam_paths, "outbound": "steam-via"},
+                {"domain_suffix": steam_domains, "outbound": "steam-via"},
+                {"process_path_regex": engine_paths, "outbound": "engines-via"},
+                {"domain_suffix": ENGINE_DOMAINS, "outbound": "engines-via"},
+                {"domain": NOT_GAME_HOSTS, "outbound": "general-via"},
+                {"process_name": procs(game_cats), "outbound": "steam-via"},
+                {"process_path_regex": paths(game_cats), "outbound": "steam-via"},
+                {"rule_set": game_sets, "outbound": "steam-via"},
+                {"process_name": procs(other_cats), "outbound": "blocked-via"},
+                {"process_path_regex": paths(other_cats), "outbound": "blocked-via"},
                 {"rule_set": blocked_sets, "outbound": "blocked-via"},
             ],
-            "rule_set": [{"tag": "curated", "type": "inline", "rules": [{"domain_suffix": domains}]}] + remote,
+            "rule_set": local_sets + downloaded,
             "find_process": True,
             "auto_detect_interface": True,
-            "default_domain_resolver": {"server": "local"},
-            "final": "wifi-out",
+            "default_domain_resolver": {"server": "wifi-dns"},
+            "final": "general-via",
         },
         "experimental": {
             "cache_file": {"enabled": True},
@@ -4225,6 +4344,9 @@ def main() -> int:
     sub.add_parser("learned", help="List sites learned as blocked on Wi-Fi")
     p_5g = sub.add_parser("steam-5g-only", help="Let Steam and games use the phone only while it's on 5G (on/off)")
     p_5g.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
+    p_set = sub.add_parser("set", help="Quick picks: general wifi|proton (everyday traffic), proton auto|off (blocked sites)")
+    p_set.add_argument("key", choices=sorted(QUICK_SETTINGS))
+    p_set.add_argument("value", nargs="?", help="Leave out to print the current value")
     p_kw = sub.add_parser("keep-on-wifi", help="Always keep a domain on Wi-Fi (or --undo)")
     p_kw.add_argument("domain")
     p_kw.add_argument("--undo", action="store_true")
@@ -4232,7 +4354,7 @@ def main() -> int:
     p_pr.add_argument("hosts", nargs="+")
     sub.add_parser("export-rules", help="Print the built-in routing lists as JSON (shared/rules.json)")
     sub.add_parser("refresh-rules", help="Download the category lists now")
-    sub.add_parser("export-windows", help="Print the Windows sing-box config template (windows/config.template.json)")
+    sub.add_parser("export-template", help="Print the Windows and Linux sing-box config template (shared/config.template.json)")
 
     p_json = sub.add_parser("json", help="Print status snapshot as JSON")
     p_json.add_argument("--checks", action="store_true", help="Include active network/block checks")
@@ -4299,10 +4421,12 @@ def main() -> int:
         return cmd_keep_on_wifi(args)
     if cmd == "steam-5g-only":
         return cmd_steam_5g_only(args)
+    if cmd == "set":
+        return cmd_set(args)
     if cmd == "probe":
         return cmd_probe(args)
-    if cmd == "export-windows":
-        print(json.dumps(export_windows_config(), indent=2))
+    if cmd == "export-template":
+        print(json.dumps(export_portable_config(), indent=2))
         return 0
     if cmd == "export-rules":
         print(json.dumps(export_rules(), indent=2))

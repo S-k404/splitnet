@@ -1,0 +1,1106 @@
+#!/usr/bin/env python3
+"""SplitNet for Linux: everyday traffic on the Wi-Fi (or Ethernet), Steam and the game stores over a
+tethered phone only (iPhone or Android, USB or Bluetooth, or the phone's hotspot), and sites the
+network blocks through Proton VPN or the phone. The same routes as the Mac version, from the same
+lists (shared/config.template.json).
+
+  sudo systemctl start splitnet      (or: splitnet start, which does that)
+  splitnet status                    links, routes and problems
+  splitnet links                     every adapter and what SplitNet thinks it is
+  splitnet set general phone         quick switches (the tray uses these)
+
+The daemon (`splitnet run`, started by systemd as root) re-checks the links every 3 seconds and
+switches routes live through sing-box's local API; a new adapter name restarts sing-box.
+Python 3.8+, standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import grp
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "2026-12-08-linux-1"
+
+HERE = Path(__file__).resolve().parent
+ETC = Path(os.environ.get("SPLITNET_ETC", "/etc/splitnet"))
+STATE = Path(os.environ.get("SPLITNET_STATE", "/var/lib/splitnet"))
+RUN = Path(os.environ.get("SPLITNET_RUN", "/run/splitnet"))
+SYS_NET = Path(os.environ.get("SPLITNET_SYSFS", "/sys/class/net"))
+PROC_ROUTE = Path(os.environ.get("SPLITNET_PROC_ROUTE", "/proc/net/route"))
+
+SETTINGS_PATH = ETC / "settings.json"
+STATE_PATH = RUN / "state.json"
+SECRET_PATH = RUN / "api-secret"
+CONFIG_PATH = STATE / "config.json"
+LOG_PATH = STATE / "sing-box.log"
+EVENTS_PATH = STATE / "events.log"
+LINKS_PATH = STATE / "last-links.json"
+RULES_DIR = STATE / "rules"
+UNIT = "splitnet.service"
+
+TUN_NAME = "splitnet0"
+# Adapter names that never exist (Linux allows 15 characters): a route that points at a missing
+# phone or Proton fails at once, so Steam waits offline instead of leaking onto the Wi-Fi.
+NO_PHONE = "sn-nophone"
+NO_PROTON = "sn-noproton"
+API = "127.0.0.1:9090"
+LOOP_SECONDS = 3.0
+PHONE_CHECK_EVERY = float(os.environ.get("SPLITNET_PHONE_CHECK_EVERY", "15"))
+RULES_MAX_AGE = 3 * 24 * 3600
+BUSY_BYTES = 1_000_000  # a phone moving this much in a check's window is busy, not dead
+IPHONE_HOTSPOT_ROUTER = "172.20.10.1"
+PROTON_WG_ADDR = "10.2.0.2"
+
+PHONE_DRIVERS = {"ipheth": "iPhone (USB)", "rndis_host": "Android (USB)"}
+# USB Ethernet that might be a phone or a plain adapter: only a phone maker's vendor ID decides.
+MAYBE_PHONE_DRIVERS = ("cdc_ncm", "cdc_ether", "cdc_mbim", "huawei_cdc_ncm")
+PHONE_VENDORS = {
+    "05ac": "Apple", "18d1": "Google", "04e8": "Samsung", "2717": "Xiaomi", "2a70": "OnePlus",
+    "22b8": "Motorola", "12d1": "Huawei", "22d9": "OPPO", "2d95": "vivo", "0fce": "Sony", "1004": "LG",
+    "0bb4": "HTC", "19d2": "ZTE", "2e04": "Nokia", "2ae5": "Fairphone", "0b05": "ASUS", "17ef": "Lenovo",
+    "2b0e": "Nothing",
+}
+PHONE_WORDS = re.compile(r"(?i)android|iphone|ipad|pixel|galaxy|phone|redmi|oneplus|xperia|moto\b")
+
+DEFAULT_SETTINGS = {
+    "nextdns_id": "",
+    "general": "wifi",          # everyday traffic: wifi | proton (while connected) | phone
+    "proton": "auto",           # auto: blocked sites and engines use Proton while it's connected; off
+    "phone_iface": "auto",      # auto, or an adapter name picked in the tray
+    "wifi_iface": "auto",
+    "wifi_is_phone": "auto",    # auto | yes | no: the Wi-Fi is the phone's own hotspot
+    "extra_domain_suffixes": [],
+    "extra_process_names": [],
+    "wifi_domain_suffixes": [],
+}
+CHOICES = {"general": ("wifi", "proton", "phone"), "proton": ("auto", "off"), "wifi_is_phone": ("auto", "yes", "no")}
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,15}$")
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$")
+PROC_RE = re.compile(r"^[^/\\\"\x00-\x1f]{1,64}$")
+NEXTDNS_RE = re.compile(r"^[A-Za-z0-9]{0,32}$")
+
+GREEN, RED, YELLOW, BOLD, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[1m", "\033[2m", "\033[0m"
+
+
+def c(text: str, code: str) -> str:
+    return f"{code}{text}{RESET}" if sys.stdout.isatty() else text
+
+
+def run(cmd: list, timeout: float = 5.0) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(cmd, 124, "", str(e))
+
+
+def log_event(msg: str) -> None:
+    line = f"[splitnet] {time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(EVENTS_PATH, "a") as f:
+            f.write(line + "\n")
+        if EVENTS_PATH.stat().st_size > 1024 * 1024:
+            data = EVENTS_PATH.read_bytes()[-256 * 1024:]
+            EVENTS_PATH.write_bytes(data[data.find(b"\n") + 1:])
+    except OSError:
+        pass
+
+
+def write_atomic(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------------------------------------
+# Settings
+# ----------------------------------------------------------------------------------------------
+
+def clean_settings(raw: dict) -> dict:
+    """Settings as the daemon uses them. They're written by members of the splitnet group and read
+    by root, so anything that doesn't look right falls back to the default."""
+    s = dict(DEFAULT_SETTINGS)
+    if not isinstance(raw, dict):
+        return s
+    nd = str(raw.get("nextdns_id", "")).strip().lstrip("/")
+    s["nextdns_id"] = nd if NEXTDNS_RE.match(nd) else ""
+    for k, opts in CHOICES.items():
+        if raw.get(k) in opts:
+            s[k] = raw[k]
+    for k in ("phone_iface", "wifi_iface"):
+        v = raw.get(k, "auto")
+        s[k] = v if v == "auto" or (isinstance(v, str) and IFACE_RE.match(v)) else "auto"
+
+    def str_list(key: str, rx: re.Pattern) -> list:
+        items = raw.get(key, [])
+        if not isinstance(items, list):
+            return []
+        return list(dict.fromkeys(i.strip(".").lower() if rx is DOMAIN_RE else i
+                                  for i in items if isinstance(i, str) and rx.match(i.strip("."))))[:200]
+
+    s["extra_domain_suffixes"] = str_list("extra_domain_suffixes", DOMAIN_RE)
+    s["wifi_domain_suffixes"] = str_list("wifi_domain_suffixes", DOMAIN_RE)
+    s["extra_process_names"] = str_list("extra_process_names", PROC_RE)
+    return s
+
+
+def raw_settings() -> dict:
+    try:
+        data = json.loads(SETTINGS_PATH.read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_settings() -> dict:
+    return clean_settings(raw_settings())
+
+
+def save_settings(raw: dict) -> None:
+    text = json.dumps(raw, indent=2) + "\n"
+    try:
+        # Keep the file's owner, group and mode (root:splitnet 0664 from the installer).
+        with open(SETTINGS_PATH, "r+") as f:
+            f.seek(0)
+            f.write(text)
+            f.truncate()
+    except FileNotFoundError:
+        write_atomic(SETTINGS_PATH, text, 0o664)
+
+
+# ----------------------------------------------------------------------------------------------
+# Adapters
+# ----------------------------------------------------------------------------------------------
+
+SIOCGIFADDR = 0x8915
+
+
+def ipv4_of(name: str) -> str | None:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        res = fcntl.ioctl(s.fileno(), SIOCGIFADDR, struct.pack("256s", name.encode()[:15]))
+        ip = socket.inet_ntoa(res[20:24])
+        return None if ip.startswith("169.254.") else ip
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def read_text(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def iface_driver(name: str) -> str | None:
+    try:
+        return os.path.basename(os.readlink(SYS_NET / name / "device" / "driver"))
+    except OSError:
+        return None
+
+
+def usb_info(name: str) -> dict:
+    """The USB device behind an adapter: vendor ID and the maker's and product's names."""
+    try:
+        d = (SYS_NET / name / "device").resolve()
+    except OSError:
+        return {}
+    for _ in range(4):
+        vid = read_text(d / "idVendor")
+        if vid:
+            return {"vendor": vid.lower(), "manufacturer": read_text(d / "manufacturer") or "",
+                    "product": read_text(d / "product") or ""}
+        d = d.parent
+    return {}
+
+
+def is_up(name: str) -> bool:
+    flags = read_text(SYS_NET / name / "flags")
+    try:
+        return bool(int(flags, 16) & 0x1) if flags else False
+    except ValueError:
+        return False
+
+
+def classify(name: str) -> tuple[str, str]:
+    """(kind, label): kind is wifi, ethernet, phone, proton or virtual."""
+    base = SYS_NET / name
+    if name.startswith("proton"):
+        return "proton", "Proton VPN"
+    if (base / "wireless").exists() or (base / "phy80211").exists():
+        return "wifi", "Wi-Fi"
+    if re.match(r"^bnep\d+$", name):
+        return "phone", "Phone (Bluetooth)"
+    driver = iface_driver(name)
+    if driver in PHONE_DRIVERS:
+        return "phone", PHONE_DRIVERS[driver]
+    if driver in MAYBE_PHONE_DRIVERS:
+        usb = usb_info(name)
+        maker = PHONE_VENDORS.get(usb.get("vendor", ""))
+        if maker or PHONE_WORDS.search(f"{usb.get('manufacturer', '')} {usb.get('product', '')}"):
+            return "phone", "iPhone (USB)" if maker == "Apple" else f"{maker or 'Android'} phone (USB)"
+    if not (base / "device").exists() or name.startswith(("docker", "veth", "br-", "virbr", "tailscale")):
+        return "virtual", "Virtual"
+    return "ethernet", "Ethernet"
+
+
+def list_adapters() -> list[dict]:
+    try:
+        names = sorted(os.listdir(SYS_NET))
+    except OSError:
+        return []
+    out = []
+    for name in names:
+        if name == "lo" or name == TUN_NAME or not (SYS_NET / name).is_dir():
+            continue
+        kind, label = classify(name)
+        ip = ipv4_of(name) if is_up(name) else None
+        if kind == "virtual" and ip == PROTON_WG_ADDR:
+            kind, label = "proton", "Proton VPN"
+        out.append({"name": name, "kind": kind, "label": label, "ipv4": ip})
+    return out
+
+
+def default_gateways() -> dict[str, str]:
+    """{adapter: gateway} for the default routes in the main table."""
+    gws: dict[str, str] = {}
+    try:
+        lines = PROC_ROUTE.read_text().splitlines()[1:]
+    except OSError:
+        return gws
+    for line in lines:
+        f = line.split()
+        if len(f) >= 3 and f[1] == "00000000" and f[0] not in gws:
+            try:
+                gws[f[0]] = socket.inet_ntoa(struct.pack("<L", int(f[2], 16)))
+            except (ValueError, struct.error):
+                pass
+    return gws
+
+
+_CACHE: dict = {}
+
+
+def cached(seconds: float):
+    """Remembers a slow lookup (a subprocess) for a while: the daemon asks every 3 seconds."""
+    def wrap(fn):
+        def inner(*args):
+            key = (fn.__name__,) + args
+            hit = _CACHE.get(key)
+            if hit and time.monotonic() - hit[0] < seconds:
+                return hit[1]
+            val = fn(*args)
+            _CACHE[key] = (time.monotonic(), val)
+            return val
+        inner.__wrapped__ = fn
+        return inner
+    return wrap
+
+
+@cached(60)
+def nm_metered(name: str, ipv4: str | None = None) -> bool:
+    """NetworkManager marks a link metered when the phone's DHCP says so (Android hotspots do).
+    ipv4 is only part of the cache key: a new address is a new network."""
+    if not shutil.which("nmcli"):
+        return False
+    res = run(["nmcli", "-t", "-g", "GENERAL.METERED", "device", "show", name], timeout=3)
+    return res.returncode == 0 and res.stdout.strip().lower().startswith("yes")
+
+
+IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+@cached(60)
+def link_dns(name: str, gateway: str | None) -> str | None:
+    """The DNS server the network handed this adapter: systemd-resolved, then NetworkManager, then
+    resolv.conf (unless it's a local stub), then the gateway."""
+    if shutil.which("resolvectl"):
+        res = run(["resolvectl", "dns", name], timeout=3)
+        ips = [ip for ip in IPV4_RE.findall(res.stdout.split(":", 1)[-1]) if not ip.startswith("127.")]
+        if res.returncode == 0 and ips:
+            return ips[0]
+    if shutil.which("nmcli"):
+        res = run(["nmcli", "-t", "-g", "IP4.DNS", "device", "show", name], timeout=3)
+        ips = IPV4_RE.findall(res.stdout)
+        if res.returncode == 0 and ips:
+            return ips[0]
+    conf = read_text(Path("/etc/resolv.conf")) or ""
+    for ip in re.findall(r"(?m)^\s*nameserver\s+(\d{1,3}(?:\.\d{1,3}){3})", conf):
+        if not ip.startswith("127."):
+            return ip
+    return gateway
+
+
+def pick_links(settings: dict, adapters: list[dict] | None = None, gateways: dict | None = None) -> dict:
+    """Which adapter plays which part. Picks in the tray (phone_iface, wifi_iface) win; otherwise
+    the Wi-Fi with an address (Ethernet when there's none, as on a desktop), the phone by its driver
+    (USB first, then Bluetooth), and Proton by name or WireGuard address."""
+    adapters = list_adapters() if adapters is None else adapters
+    gateways = default_gateways() if gateways is None else gateways
+    live = [a for a in adapters if a["ipv4"]]
+    by_name = {a["name"]: a for a in adapters}
+
+    def chosen(key: str, role_label: str, fits: tuple) -> dict | None:
+        """An adapter picked by hand plays the part it was picked for, whatever it looks like."""
+        a = by_name.get(settings.get(key, "auto"))
+        if not a or not a["ipv4"]:
+            return None
+        return a if a["kind"] in fits else dict(a, label=role_label)
+
+    if settings.get("wifi_iface", "auto") != "auto":
+        wifi = chosen("wifi_iface", "Wi-Fi (picked)", ("wifi", "ethernet"))
+    else:
+        wifis = [a for a in live if a["kind"] == "wifi"]
+        eths = [a for a in live if a["kind"] == "ethernet"]
+        wifi = next((a for a in wifis if a["name"] in gateways), None) or (wifis[0] if wifis else None)
+        wifi = wifi or next((a for a in eths if a["name"] in gateways), None) or (eths[0] if eths else None)
+
+    if settings.get("phone_iface", "auto") != "auto":
+        phone = chosen("phone_iface", "Phone (picked)", ("phone",))
+    else:
+        phones = [a for a in live if a["kind"] == "phone" and (not wifi or a["name"] != wifi["name"])]
+        phones.sort(key=lambda a: a["name"].startswith("bnep"))  # USB before Bluetooth
+        phone = phones[0] if phones else None
+
+    proton = None
+    if settings.get("proton", "auto") != "off":
+        proton = next((a for a in live if a["kind"] == "proton"), None)
+
+    wifi_phone = False
+    if wifi:
+        mode = settings.get("wifi_is_phone", "auto")
+        if mode == "yes":
+            wifi_phone = True
+        elif mode == "auto":
+            wifi_phone = gateways.get(wifi["name"]) == IPHONE_HOTSPOT_ROUTER or nm_metered(wifi["name"], wifi["ipv4"])
+    return {"wifi": wifi, "phone": phone, "proton": proton, "wifi_phone": wifi_phone,
+            "gateway": gateways.get(wifi["name"]) if wifi else None}
+
+
+# ----------------------------------------------------------------------------------------------
+# Routes
+# ----------------------------------------------------------------------------------------------
+
+def plan(phone_ok: bool, wifi_phone: bool, proton_up: bool, general: str = "wifi") -> dict:
+    """Each selector's outbound. Steam and the game stores use the phone only: without it they
+    stay on cellular-out, bound to an adapter that isn't there, and wait offline (never the Wi-Fi
+    or Proton, which runs over the Wi-Fi). The Wi-Fi counts as the phone when it is the phone's
+    hotspot. Blocked sites and engines use Proton while it's connected, leaving the phone to
+    Steam, then the phone, then the Wi-Fi. Everyday traffic goes where the tray says, if that link
+    is there, else the Wi-Fi."""
+    phone = "cellular-out" if phone_ok else ("wifi-out" if wifi_phone else None)
+    proton = "proton-out" if proton_up else None
+    blocked = proton or phone or "wifi-out"
+    general_out = {"wifi": "wifi-out", "proton": proton, "phone": phone}.get(general) or "wifi-out"
+    dns = general_out
+
+    def lookups_for(out: str) -> str:
+        # Encrypted, so lookups stay on the everyday link (off the busy phone), except a site sent
+        # through Proton, which is looked up through Proton too.
+        return "proton-out" if out == "proton-out" else dns
+
+    return {
+        "steam-via": phone or "cellular-out",
+        "engines-via": blocked,
+        "blocked-via": blocked,
+        "general-via": general_out,
+        "dns-via": dns,
+        "steam-dns-via": lookups_for(phone or "cellular-out"),
+        "blocked-dns-via": lookups_for(blocked),
+    }
+
+
+OUT_LABEL = {"cellular-out": "phone", "wifi-out": "Wi-Fi", "proton-out": "Proton VPN"}
+
+
+def route_labels(sel: dict, phone_ok: bool, wifi_phone: bool, wifi_label: str = "Wi-Fi") -> dict:
+    def name(out: str) -> str:
+        if out == "wifi-out":
+            return "phone (hotspot Wi-Fi)" if wifi_phone else wifi_label
+        return OUT_LABEL[out]
+
+    steam = name(sel["steam-via"]) if (phone_ok or wifi_phone) else "offline (waiting for the phone)"
+    return {"steam": steam, "engines": name(sel["engines-via"]), "blocked": name(sel["blocked-via"]),
+            "general": name(sel["general-via"])}
+
+
+def find_template() -> Path | None:
+    for p in (os.environ.get("SPLITNET_TEMPLATE"), HERE / "config.template.json",
+              HERE.parent / "shared" / "config.template.json", Path("/usr/local/share/splitnet/config.template.json"),
+              Path("/usr/share/splitnet/config.template.json")):
+        if p and Path(p).is_file():
+            return Path(p)
+    return None
+
+
+def json_str(v: str) -> str:
+    return json.dumps(v)[1:-1]
+
+
+def json_items(items: list, placeholder: str) -> str:
+    return ", ".join(json.dumps(i) for i in items) if items else json.dumps(placeholder)
+
+
+def fill_template(text: str, values: dict, selectors: dict, settings: dict) -> str:
+    """The same token swap windows/splitnet.ps1 does."""
+    text = text.replace('"__X_STEAM_DOMAINS__"', json_items(settings.get("extra_domain_suffixes", []), "splitnet.invalid"))
+    text = text.replace('"__X_STEAM_PROCS__"', json_items(settings.get("extra_process_names", []), "splitnet-none"))
+    text = text.replace('"__X_WIFI_DOMAINS__"', json_items(settings.get("wifi_domain_suffixes", []), "splitnet.invalid"))
+    for tag, out in selectors.items():
+        text = text.replace("__" + tag.replace("-", "_").upper() + "__", out)
+    for k, v in values.items():
+        text = text.replace(k, json_str(v))
+    left = sorted(set(re.findall(r"__[A-Z_]+__", text)))
+    if left:
+        raise ValueError(f"template tokens left unfilled: {', '.join(left)}")
+    return text
+
+
+def doh_target(settings: dict) -> tuple[str, str]:
+    nd = settings.get("nextdns_id", "")
+    return ("dns.nextdns.io", f"/{nd}") if nd else ("cloudflare-dns.com", "/dns-query")
+
+
+def shape_values(settings: dict, links: dict, last: dict, secret: str) -> dict:
+    """Everything that, when it changes, needs a new config and a sing-box restart."""
+    wifi = links["wifi"]
+    host, path = doh_target(settings)
+    return {
+        "__TUN__": TUN_NAME,
+        "__WIFI__": wifi["name"],
+        "__CELL__": links["phone"]["name"] if links["phone"] else last.get("phone") or NO_PHONE,
+        "__PROTON__": links["proton"]["name"] if links["proton"] else last.get("proton") or NO_PROTON,
+        "__WIFI_DNS__": link_dns(wifi["name"], links.get("gateway")) or "1.1.1.1",
+        "__DOH_HOST__": host,
+        "__DOH_PATH__": path,
+        "__RULES_DIR__": str(RULES_DIR),
+        "__LOG__": str(LOG_PATH),
+        "__SECRET__": secret,
+    }
+
+
+# ----------------------------------------------------------------------------------------------
+# Category lists
+# ----------------------------------------------------------------------------------------------
+
+def rule_set_urls(template_text: str) -> dict[str, str]:
+    """{tag: url} for the lists the template loads from __RULES_DIR__ (named after the sing-geosite file)."""
+    tags = re.findall(r"__RULES_DIR__/([A-Za-z0-9-]+)\.srs", template_text)
+    names = {"geo-games": "category-games", "geo-game-downloads": "category-game-platforms-download",
+             "geo-twitch": "twitch", "geo-trackers": "category-public-tracker"}
+    url = "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-{}.srs"
+    return {t: url.format(names[t]) for t in tags if t in names}
+
+
+def refresh_rules(template_text: str, singbox: str | None, force: bool = False) -> list[str]:
+    """Downloads the category lists every three days, keeping the last good copy. A list that has
+    never been fetched is written empty so sing-box still starts (it refuses a missing file)."""
+    RULES_DIR.mkdir(parents=True, exist_ok=True)
+    problems = []
+    for tag, url in rule_set_urls(template_text).items():
+        dest = RULES_DIR / f"{tag}.srs"
+        try:
+            fresh = time.time() - dest.stat().st_mtime < RULES_MAX_AGE
+        except OSError:
+            fresh = False
+        if fresh and not force:
+            continue
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "splitnet"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = r.read(64 * 1024 * 1024)
+            if not data.startswith(b"SRS"):
+                raise ValueError("not a sing-box rule set")
+            tmp = dest.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, dest)
+        except (OSError, ValueError, urllib.error.URLError) as e:
+            problems.append(f"{tag}: {e}")
+            if not dest.exists() and singbox:
+                src = RULES_DIR / "empty.json"
+                src.write_text('{"version": 3, "rules": []}\n')
+                run([singbox, "rule-set", "compile", "-o", str(dest), str(src)], timeout=20)
+    return problems
+
+
+# ----------------------------------------------------------------------------------------------
+# sing-box and its API
+# ----------------------------------------------------------------------------------------------
+
+def find_singbox() -> str | None:
+    for p in (os.environ.get("SPLITNET_SINGBOX"), shutil.which("sing-box"), "/usr/local/bin/sing-box", "/usr/bin/sing-box"):
+        if p and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def read_secret() -> str | None:
+    return read_text(SECRET_PATH)
+
+
+def api(method: str, path: str, body: dict | None = None, timeout: float = 2.0) -> tuple[int, dict | None]:
+    secret = read_secret() or ""
+    req = urllib.request.Request(f"http://{API}{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {secret}", "Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read()
+            return r.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except (OSError, ValueError):
+        return 0, None
+
+
+def apply_selectors(sel: dict) -> bool:
+    ok = True
+    for tag, out in sel.items():
+        code, _ = api("PUT", f"/proxies/{tag}", {"name": out})
+        ok = ok and code in (200, 204)
+    return ok
+
+
+def tcp_via(iface: str, hosts: list[tuple[str, int]], timeout: float = 4.0) -> bool:
+    """Does a connection open through this adapter (SO_BINDTODEVICE, so it needs root)?"""
+    for host, port in hosts:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_BINDTODEVICE", 25), iface.encode() + b"\0")
+            s.settimeout(timeout)
+            s.connect((host, port))
+            return True
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return False
+
+
+def probe_hosts() -> list[tuple[str, int]]:
+    spec = os.environ.get("SPLITNET_PROBE_HOSTS", "1.1.1.1:443,8.8.8.8:443")
+    out = []
+    for item in spec.split(","):
+        host, _, port = item.strip().rpartition(":")
+        if host and port.isdigit():
+            out.append((host, int(port)))
+    return out
+
+
+def iface_bytes(name: str) -> int:
+    total = 0
+    for k in ("rx_bytes", "tx_bytes"):
+        try:
+            total += int(read_text(SYS_NET / name / "statistics" / k) or 0)
+        except ValueError:
+            pass
+    return total
+
+
+class PhoneData:
+    """Two failed connection checks in a row (about 15 s apart) mean the phone is plugged in but its
+    mobile data has stopped; two good ones bring it back. A phone busy with a download isn't
+    counted as failing: connections can time out while it's full."""
+
+    def __init__(self) -> None:
+        self.ok = True
+        self.bad = self.good = 0
+        self.last = 0.0
+        self.last_bytes = 0
+        self.iface: str | None = None
+
+    def update(self, iface: str | None, now: float, check=tcp_via) -> bool:
+        if iface != self.iface:
+            self.iface, self.ok, self.bad, self.good, self.last = iface, True, 0, 0, 0.0
+            self.last_bytes = iface_bytes(iface) if iface else 0
+        if not iface or now - self.last < PHONE_CHECK_EVERY:
+            return self.ok
+        current = iface_bytes(iface)
+        moved = current - self.last_bytes
+        self.last, self.last_bytes = now, current
+        if check(iface, probe_hosts()):
+            self.bad, self.good = 0, self.good + 1
+            if not self.ok and self.good >= 2:
+                self.ok = True
+                log_event(f"The phone's ({iface}) mobile data is getting through again")
+        elif moved < BUSY_BYTES:
+            self.good, self.bad = 0, self.bad + 1
+            if self.ok and self.bad >= 2:
+                self.ok = False
+                log_event(f"The phone ({iface}) is connected, but its mobile data isn't getting through: "
+                          "Steam waits for it; turn Airplane mode on and off on the phone")
+        return self.ok
+
+
+class SingBox:
+    def __init__(self, exe: str) -> None:
+        self.exe = exe
+        self.proc: subprocess.Popen | None = None
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self) -> bool:
+        self.stop()
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 10 * 1024 * 1024:
+            data = LOG_PATH.read_bytes()[-512 * 1024:]
+            LOG_PATH.write_bytes(data)
+        err = open(LOG_PATH, "ab")
+        self.proc = subprocess.Popen([self.exe, "run", "-c", str(CONFIG_PATH), "-D", str(STATE)],
+                                     stdout=subprocess.DEVNULL, stderr=err, start_new_session=True)
+        err.close()
+        for _ in range(40):  # wait for its API, up to 8 s
+            time.sleep(0.2)
+            if not self.alive():
+                return False
+            if api("GET", "/version", timeout=0.5)[0] == 200:
+                return True
+        return self.alive()
+
+    def stop(self) -> None:
+        if not self.proc:
+            return
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(2)
+        self.proc = None
+
+
+def check_config(exe: str, path: Path) -> tuple[bool, str]:
+    res = run([exe, "check", "-c", str(path)], timeout=20)
+    return res.returncode == 0, (res.stderr or res.stdout).strip()
+
+
+# ----------------------------------------------------------------------------------------------
+# The daemon
+# ----------------------------------------------------------------------------------------------
+
+STOP = threading.Event()
+
+
+def link_view(a: dict | None) -> dict | None:
+    return {"name": a["name"], "label": a["label"], "ipv4": a["ipv4"]} if a else None
+
+
+def write_state(state: dict) -> None:
+    state["updated"] = time.time()
+    try:
+        write_atomic(STATE_PATH, json.dumps(state, indent=2) + "\n")
+    except OSError:
+        pass
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if os.geteuid() != 0 and not os.environ.get("SPLITNET_ALLOW_USER"):
+        print("splitnet run needs root (it creates the SplitNet adapter). Use: sudo systemctl start splitnet")
+        return 1
+    exe = find_singbox()
+    tpl = find_template()
+    if not exe or not tpl:
+        print("Missing " + ("sing-box (install it from https://sing-box.sagernet.org)" if not exe else
+                            "config.template.json (reinstall SplitNet)"))
+        return 1
+    template = tpl.read_text()
+    for d in (STATE, RUN):
+        d.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE, 0o750)
+    secret = secrets.token_hex(16)
+    write_atomic(SECRET_PATH, secret + "\n", 0o640)
+    try:
+        # The tray (run by members of the splitnet group) reads the API secret and the log.
+        gid = grp.getgrnam("splitnet").gr_gid
+        for path in (SECRET_PATH, STATE):
+            os.chown(path, os.geteuid(), gid)
+    except (KeyError, OSError):
+        pass
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: STOP.set())
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # settings are re-read every pass anyway
+
+    problems = refresh_rules(template, exe)
+    if problems:
+        log_event("Couldn't download some category lists (using the last copy, or none): " + "; ".join(problems))
+    last_refresh = time.time()
+
+    try:
+        last = json.loads(LINKS_PATH.read_text())
+    except (OSError, ValueError):
+        last = {}
+    box = SingBox(exe)
+    phone_data = PhoneData()
+    shape: dict | None = None
+    applied: dict | None = None
+    pending: tuple | None = None
+    message = ""
+    log_event(f"SplitNet {VERSION} started")
+
+    while not STOP.is_set():
+        settings = load_settings()
+        adapters = list_adapters()
+        links = pick_links(settings, adapters)
+        now = time.monotonic()
+        phone = links["phone"]
+        phone_ok = phone_data.update(phone["name"] if phone else None, now) and phone is not None
+        proton_up = links["proton"] is not None
+
+        if not links["wifi"]:
+            if box.alive():
+                box.stop()
+                shape = applied = None
+                log_event("No Wi-Fi or Ethernet with an address: paused (the system's own routes apply)")
+            message = "No Wi-Fi or Ethernet connected: paused until one is back"
+        else:
+            for k in ("phone", "proton"):
+                if links[k] and last.get(k) != links[k]["name"]:
+                    last[k] = links[k]["name"]
+                    try:
+                        write_atomic(LINKS_PATH, json.dumps(last) + "\n", 0o640)
+                    except OSError:
+                        pass
+            want_shape = shape_values(settings, links, last, secret)
+            want_shape["extras"] = json.dumps([settings[k] for k in
+                                               ("extra_domain_suffixes", "extra_process_names", "wifi_domain_suffixes")])
+            sel = plan(phone_ok, links["wifi_phone"], proton_up, settings["general"])
+            key = (json.dumps(want_shape, sort_keys=True), json.dumps(sel, sort_keys=True))
+            need_restart = want_shape != shape or not box.alive()
+            if (need_restart or sel != applied) and box.alive() and pending != key:
+                pending = key  # wait one more pass, so a flapping cable doesn't cause restarts
+            elif need_restart:
+                pending = None
+                values = {k: v for k, v in want_shape.items() if k.startswith("__")}
+                try:
+                    text = fill_template(template, values, sel, settings)
+                    write_atomic(CONFIG_PATH, text, 0o640)
+                    ok, err = check_config(exe, CONFIG_PATH)
+                except (OSError, ValueError) as e:
+                    ok, err = False, str(e)
+                if not ok:
+                    message = f"sing-box rejected the config: {err[-300:]}"
+                    log_event(message)
+                    STOP.wait(10)
+                    continue
+                why = "starting" if shape is None else ("sing-box stopped" if not box.alive() else "links changed")
+                log_event(f"Starting sing-box ({why}): wifi={values['__WIFI__']} phone={values['__CELL__']} "
+                          f"proton={values['__PROTON__']} dns={values['__WIFI_DNS__']}")
+                if box.start() and apply_selectors(sel):
+                    shape, applied, message = want_shape, sel, ""
+                else:
+                    shape = applied = None
+                    message = f"sing-box didn't start; see {LOG_PATH}"
+                    log_event(message)
+                    STOP.wait(5)
+            elif sel != applied:
+                pending = None
+                if apply_selectors(sel):
+                    labels = route_labels(sel, phone_ok, links["wifi_phone"])
+                    log_event(f"Routes: Steam {labels['steam']}, blocked sites {labels['blocked']}, "
+                              f"everyday {labels['general']}")
+                    applied = sel
+            else:
+                pending = None
+
+        routes = route_labels(applied, phone_ok, links["wifi_phone"],
+                              links["wifi"]["label"] if links["wifi"] else "Wi-Fi") if applied else {}
+        write_state({
+            "version": VERSION, "running": box.alive(), "pid": os.getpid(),
+            "links": {"wifi": link_view(links["wifi"]), "phone": link_view(phone), "proton": link_view(links["proton"]),
+                      "wifi_is_phone": links["wifi_phone"]},
+            "phone_data": ("ok" if phone_ok else "no-data") if phone else "none",
+            "routes": routes, "selectors": applied or {},
+            "settings": {k: settings[k] for k in ("general", "proton", "phone_iface", "wifi_iface", "wifi_is_phone")},
+            "adapters": adapters, "message": message, "api": API,
+        })
+        if time.time() - last_refresh > 24 * 3600:
+            last_refresh = time.time()
+            threading.Thread(target=refresh_rules, args=(template, exe), daemon=True).start()
+        STOP.wait(LOOP_SECONDS)
+
+    box.stop()
+    write_state({"version": VERSION, "running": False, "message": "stopped", "routes": {}, "links": {}})
+    log_event("SplitNet stopped; the system's own routes apply")
+    return 0
+
+
+# ----------------------------------------------------------------------------------------------
+# Commands
+# ----------------------------------------------------------------------------------------------
+
+def read_state() -> dict | None:
+    try:
+        st = json.loads(STATE_PATH.read_text())
+    except (OSError, ValueError):
+        return None
+    return st if isinstance(st, dict) else None
+
+
+def daemon_running() -> bool:
+    st = read_state()
+    if not st or not st.get("pid"):
+        return False
+    try:
+        os.kill(int(st["pid"]), 0)
+    except PermissionError:
+        pass
+    except (OSError, ValueError):
+        return False
+    return time.time() - float(st.get("updated", 0)) < 30
+
+
+def has_unit() -> bool:
+    return shutil.which("systemctl") is not None and any(
+        Path(d, UNIT).exists() for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"))
+
+
+def control(action: str) -> int:
+    """start / stop / restart, through systemd (the installer lets the splitnet group do this
+    without a password)."""
+    if has_unit():
+        res = subprocess.run(["systemctl", action, UNIT])
+        if res.returncode != 0:
+            return res.returncode
+        if action != "stop":
+            for _ in range(20):
+                time.sleep(0.5)
+                st = read_state()
+                if st and st.get("running"):
+                    break
+        return cmd_status(argparse.Namespace(json=False))
+    if action == "stop":
+        st = read_state()
+        if st and st.get("pid"):
+            try:
+                os.kill(int(st["pid"]), signal.SIGTERM)
+                print("Stopping SplitNet.")
+                return 0
+            except OSError as e:
+                print(f"Couldn't stop it: {e}")
+                return 1
+        print("SplitNet isn't running.")
+        return 0
+    print("No systemd unit installed: run the daemon in the foreground with `sudo splitnet run`, "
+          "or install it with linux/install.sh.")
+    return 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    st = read_state() if daemon_running() else None
+    settings = load_settings()
+    if not st:
+        links = pick_links(settings)
+        st = {"running": False,
+              "links": {"wifi": link_view(links["wifi"]), "phone": link_view(links["phone"]),
+                        "proton": link_view(links["proton"]), "wifi_is_phone": links["wifi_phone"]},
+              "routes": {}, "settings": {k: settings[k] for k in ("general", "proton", "phone_iface", "wifi_iface",
+                                                                      "wifi_is_phone")},
+              "adapters": list_adapters(), "message": ""}
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+        return 0
+    on = st.get("running")
+    print(c("SplitNet", BOLD) + ": " + (c("on", GREEN) if on else c("off", RED)))
+    links = st.get("links", {})
+
+    def show(role: str, a: dict | None, missing: str) -> None:
+        txt = f"{a['name']} ({a['label']}, {a['ipv4']})" if a else missing
+        print(f"  {role:<13}{txt}")
+
+    show("Wi-Fi:", links.get("wifi"), "none connected")
+    phone_txt = links.get("phone")
+    show("Phone:", phone_txt, "not connected" + (" (the Wi-Fi is its hotspot)" if links.get("wifi_is_phone") else ""))
+    if phone_txt and st.get("phone_data") == "no-data":
+        print(c("               connected, but its mobile data isn't getting through", YELLOW))
+    show("Proton VPN:", links.get("proton"), "not connected")
+    r = st.get("routes") or {}
+    if r:
+        print(f"  {'Steam/games:':<13}{r.get('steam')}")
+        print(f"  {'Blocked:':<13}{r.get('blocked')}   engines: {r.get('engines')}")
+        print(f"  {'Everyday:':<13}{r.get('general')}")
+    s = st.get("settings", {})
+    print(c(f"  quick picks: everyday={s.get('general')} proton={s.get('proton')} phone={s.get('phone_iface')} "
+            f"wifi={s.get('wifi_iface')} hotspot={s.get('wifi_is_phone')}", DIM))
+    if st.get("message"):
+        print(c(f"  {st['message']}", YELLOW))
+    return 0
+
+
+def cmd_links(args: argparse.Namespace) -> int:
+    adapters = list_adapters()
+    if args.json:
+        print(json.dumps(adapters, indent=2))
+        return 0
+    picked = pick_links(load_settings(), adapters)
+    roles = {picked[k]["name"]: k for k in ("wifi", "phone", "proton") if picked[k]}
+    for a in adapters:
+        role = roles.get(a["name"], "")
+        if a["kind"] == "virtual" and not a["ipv4"] and not args.all:
+            continue
+        print(f"  {a['name']:<16}{a['label']:<22}{a['ipv4'] or '-':<17}{('<- ' + role) if role else ''}")
+    return 0
+
+
+SET_KEYS = {
+    "general": "general", "everyday": "general", "proton": "proton", "phone": "phone_iface",
+    "wifi": "wifi_iface", "hotspot": "wifi_is_phone", "nextdns": "nextdns_id",
+}
+
+
+def cmd_set(args: argparse.Namespace) -> int:
+    key = SET_KEYS.get(args.key)
+    if not key:
+        print(f"Unknown setting {args.key}. One of: {', '.join(SET_KEYS)}")
+        return 2
+    value = args.value
+    raw = raw_settings()
+    test = dict(raw, **{key: value})
+    if clean_settings(test)[key] != value:
+        opts = CHOICES.get(key, ("auto", "<adapter name>") if key.endswith("iface") else ("<id>",))
+        print(f"{args.key} can be: {', '.join(opts)}")
+        return 2
+    raw[key] = value
+    try:
+        save_settings(raw)
+    except PermissionError:
+        print(f"Can't write {SETTINGS_PATH}: add yourself to the splitnet group (linux/install.sh does), "
+              "then log out and in.")
+        return 1
+    print(f"{key} = {value}" + ("  (the running daemon picks this up within 3 seconds)" if daemon_running() else ""))
+    return 0
+
+
+def edit_list(key: str, item: str, add: bool, rx: re.Pattern) -> int:
+    item = item.strip().strip(".")
+    if not rx.match(item):
+        print(f"Not a valid entry: {item}")
+        return 2
+    raw = raw_settings()
+    items = [i for i in raw.get(key, []) if isinstance(i, str)]
+    if add and item not in items:
+        items.append(item)
+    elif not add:
+        items = [i for i in items if i != item]
+    raw[key] = items
+    try:
+        save_settings(raw)
+    except PermissionError:
+        print(f"Can't write {SETTINGS_PATH}: are you in the splitnet group?")
+        return 1
+    print(("Added " if add else "Removed ") + item)
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="splitnet", description="SplitNet for Linux: Wi-Fi + phone split routing")
+    sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("run", help="Run the daemon in the foreground (systemd does this)")
+    for name in ("start", "stop", "restart"):
+        sub.add_parser(name, help=f"{name.capitalize()} the SplitNet service")
+    ps = sub.add_parser("status", help="Links, routes and problems")
+    ps.add_argument("--json", action="store_true")
+    pl = sub.add_parser("links", help="Every adapter and what SplitNet makes of it")
+    pl.add_argument("--json", action="store_true")
+    pl.add_argument("--all", action="store_true", help="Include virtual adapters without an address")
+    pset = sub.add_parser("set", help="Change a quick setting: general wifi|proton|phone, proton auto|off, "
+                                      "phone auto|<adapter>, wifi auto|<adapter>, hotspot auto|yes|no, nextdns <id>")
+    pset.add_argument("key")
+    pset.add_argument("value", nargs="?", default="")
+    for name, hint in (("add-domain", "Send a domain (and its subdomains) over the phone, with Steam"),
+                       ("remove-domain", "Undo add-domain"), ("add-app", "Send an app (process name) over the phone"),
+                       ("remove-app", "Undo add-app"), ("keep-on-wifi", "Always keep a domain on the Wi-Fi")):
+        pa = sub.add_parser(name, help=hint)
+        pa.add_argument("item")
+        if name == "keep-on-wifi":
+            pa.add_argument("--undo", action="store_true")
+    pc = sub.add_parser("config", help="Write and check the sing-box config without starting it")
+    pc.add_argument("--print", action="store_true")
+    sub.add_parser("refresh-rules", help="Download the category lists now")
+    sub.add_parser("version")
+    args = p.parse_args()
+    cmd = args.cmd or "status"
+
+    if cmd == "run":
+        return cmd_run(args)
+    if cmd in ("start", "stop", "restart"):
+        return control(cmd)
+    if cmd == "status":
+        return cmd_status(args)
+    if cmd == "links":
+        return cmd_links(args)
+    if cmd == "set":
+        return cmd_set(args)
+    if cmd in ("add-domain", "remove-domain"):
+        return edit_list("extra_domain_suffixes", args.item, cmd == "add-domain", DOMAIN_RE)
+    if cmd in ("add-app", "remove-app"):
+        return edit_list("extra_process_names", args.item, cmd == "add-app", PROC_RE)
+    if cmd == "keep-on-wifi":
+        return edit_list("wifi_domain_suffixes", args.item, not args.undo, DOMAIN_RE)
+    if cmd == "version":
+        print(VERSION)
+        return 0
+    if cmd == "refresh-rules":
+        tpl = find_template()
+        if not tpl:
+            print("config.template.json not found")
+            return 1
+        problems = refresh_rules(tpl.read_text(), find_singbox(), force=True)
+        print("\n".join(problems) or "Category lists updated.")
+        return 1 if problems else 0
+    if cmd == "config":
+        tpl, exe = find_template(), find_singbox()
+        settings = load_settings()
+        links = pick_links(settings)
+        if not tpl or not links["wifi"]:
+            print("No template found." if not tpl else "No Wi-Fi or Ethernet with an address.")
+            return 1
+        sel = plan(links["phone"] is not None, links["wifi_phone"], links["proton"] is not None, settings["general"])
+        values = shape_values(settings, links, {}, read_secret() or "preview")
+        text = fill_template(tpl.read_text(), values, sel, settings)
+        if args.print:
+            print(text)
+            return 0
+        write_atomic(CONFIG_PATH, text, 0o640)
+        if exe:
+            refresh_rules(tpl.read_text(), exe)
+            ok, err = check_config(exe, CONFIG_PATH)
+            print(f"{CONFIG_PATH}: " + ("OK" if ok else f"rejected: {err}"))
+            return 0 if ok else 1
+        print(f"Wrote {CONFIG_PATH} (sing-box not found, so it wasn't checked)")
+        return 0
+    p.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:
+        sys.exit(0)
