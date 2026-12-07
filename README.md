@@ -209,13 +209,19 @@ See `config/custom-apps.example.json`. Main keys:
 
 - **Run `splitnet status` first.** It checks every link and DNS and lists anything wrong. The full
   log is `/var/db/splitnet/splitnet.log`. It also notes each stop and restart and who asked for it,
-  and why a check of the phone's data failed.
+  and why a check of the phone's data failed. SplitNet's own lines also go to `events.log` next to
+  it, which keeps weeks of them (sing-box fills the log within hours).
+- **Status shows the phone's network and its last day.** *Phone Network* is 5G or LTE and the signal,
+  as the iPhone advertises them for Instant Hotspot (Bluetooth on, same Apple Account). *Phone Link*
+  lists each time Steam couldn't use the phone, why, and the network the phone was on. If the drops
+  come on 5G, set *Settings → Mobile Service → Mobile Data Options → Voice & Data → LTE* on the phone.
 - **Steam or a game store won't connect:** they only use the phone. Check that the phone is plugged in
   with Personal Hotspot (or USB tethering) on, and that *Disable unless needed* is off for its network
   service.
 - **The icon turns yellow and status says the phone *is connected, but its mobile data isn't getting
   through*:** the phone itself has lost its data (signal, or the plan's daily limit): open a page on
-  the phone to check. Steam waits for it, and SplitNet picks the phone up again when its data
+  the phone to check. Restarting SplitNet won't bring it back; turning Airplane mode on and off on
+  the phone usually does. Steam waits for it, and SplitNet picks the phone up again when its data
   returns.
 - **Steam pages (store, Community) are slow while a game downloads:** both share the phone. Set a
   limit in *Steam → Settings → Downloads → Limit bandwidth to* to leave room.

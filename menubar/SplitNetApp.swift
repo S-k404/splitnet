@@ -183,6 +183,8 @@ final class SplitNetStore: ObservableObject {
     private var cachedIfaces: (wifi: String, cell: String, cellLabel: String, fetchedAt: Date)?
     private var fastStatsInFlight = false
     private var fastStatsRedetectPending = false
+    /// When the routes last came from the watcher's mode file (see readModeRoutes).
+    private var routesFromModeAt: Date = .distantPast
 
     let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
     var splitnetBin: String { "\(homeDir)/.local/bin/splitnet" }
@@ -421,6 +423,8 @@ final class SplitNetStore: ObservableObject {
 
             let wifiInfo = Self.readIfaceIPAndActive(ifaces.wifi)
             let cellInfo = Self.readIfaceIPAndActive(ifaces.cell)
+            let protonDev = Self.protonTunnel()
+            let modeRoutes = running ? Self.readModeRoutes() : nil
             let netMap = Self.readNetstatBytes()
             let now = Date()
 
@@ -438,6 +442,20 @@ final class SplitNetStore: ObservableObject {
 
                 let wRates = self.computeRatesAndSession(ifaces.wifi, netMap: netMap, now: now)
                 let cRates = self.computeRatesAndSession(ifaces.cell, netMap: netMap, now: now)
+
+                // Proton and the routes, every second: the health check took 15-30 s and ran every 30 s,
+                // so "Proton on" and "Blocked → Proton" stayed up to a minute after Proton disconnected,
+                // and for good while a full phone link made the check overrun its timeout.
+                if self.protonConnected != (protonDev != nil) { self.protonConnected = protonDev != nil }
+                if self.protonIface != (protonDev ?? "") { self.protonIface = protonDev ?? "" }
+                if let rt = modeRoutes {
+                    let steam = rt["steam"] as? String ?? "", blocked = rt["blocked"] as? String ?? ""
+                    let dns = rt["dns"] as? String ?? "wifi"
+                    if self.steamRoute != steam { self.steamRoute = steam }
+                    if self.blockedRoute != blocked { self.blockedRoute = blocked }
+                    if self.dnsRoute != dns { self.dnsRoute = dns }
+                    self.routesFromModeAt = Date()
+                }
 
                 let wasRunning = self.running
                 self.running = running
@@ -614,11 +632,9 @@ final class SplitNetStore: ObservableObject {
         if let ndApp = obj["nextdns_app"] as? String { self.nextdnsAppState = ndApp }
         let checks = obj["checks"] as? [String: Any] ?? [:]
         self.issues = obj["issues"] as? [String] ?? []
-        if let pr = obj["proton"] as? [String: Any] {
-            self.protonConnected = (pr["connected"] as? Bool) == true
-            self.protonIface = pr["iface"] as? String ?? ""
-        }
-        if let rt = obj["routes"] as? [String: Any] {
+        // Proton comes from refreshFastStats; routes too, while the mode file can be read. This JSON
+        // was gathered over the last 15-30 s and would put back what has changed since.
+        if Date().timeIntervalSince(routesFromModeAt) > 5, let rt = obj["routes"] as? [String: Any] {
             self.steamRoute = rt["steam"] as? String ?? ""
             self.blockedRoute = rt["blocked"] as? String ?? ""
             self.dnsRoute = rt["dns"] as? String ?? "wifi"
@@ -967,6 +983,41 @@ final class SplitNetStore: ObservableObject {
             }
         }
         return (active, ip)
+    }
+
+    /// Proton VPN's tunnel, if it is up: the utun with Proton's address (10.2.0.2 on every Proton
+    /// server), or the only utun with a 10.x address, as `splitnet`'s detect_proton decides. Read from
+    /// the interface list, so it costs nothing to ask every second.
+    nonisolated static func protonTunnel() -> String? {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return nil }
+        defer { freeifaddrs(head) }
+        var tenish: [String] = []
+        var cur = head
+        while let ifa = cur {
+            cur = ifa.pointee.ifa_next
+            guard let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
+            let name = String(cString: ifa.pointee.ifa_name)
+            guard name.hasPrefix("utun") else { continue }
+            var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { continue }
+            let ip = String(cString: buf)
+            if ip == "10.2.0.2" { return name }
+            if ip.hasPrefix("10."), !tenish.contains(name) { tenish.append(name) }
+        }
+        return tenish.count == 1 ? tenish[0] : nil
+    }
+
+    /// The routes in use as the watcher last wrote them to its mode file (within seconds of Proton or
+    /// the phone coming or going), from the same folders `splitnet` reads, root's first.
+    nonisolated static func readModeRoutes() -> [String: Any]? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        for path in ["/var/db/splitnet/mode", "\(home)/.config/sing-box/mode"] {
+            guard let data = FileManager.default.contents(atPath: path), !data.isEmpty else { continue }
+            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        return nil
     }
 
     nonisolated private static func readNetstatBytes() -> [String: (rx: Int64, tx: Int64)] {
