@@ -214,7 +214,12 @@ See `config/custom-apps.example.json`. Main keys:
 - **Status shows the phone's network and its last day.** *Phone Network* is 5G or LTE and the signal,
   as the iPhone advertises them for Instant Hotspot (Bluetooth on, same Apple Account). *Phone Link*
   lists each time Steam couldn't use the phone, why, and the network the phone was on. If the drops
-  come on 5G, set *Settings → Mobile Service → Mobile Data Options → Voice & Data → LTE* on the phone.
+  come on 5G, set *Settings → Mobile Service → Mobile Data Options → Voice & Data → 5G On* (not
+  *5G Auto*) on the phone: it stays on 5G instead of switching to LTE and back.
+- **Steam downloads are slow on a good phone link:** Steam can hand out download servers far away,
+  even for the nearest *Download Region*, and every extra 100 ms of round trip slows each download.
+  The server names in Steam's `logs/content_log.txt` carry airport codes (`hkg`, `sgp`, `bom`...);
+  if they're far from you, try a neighbouring region in *Steam → Settings → Downloads → Download Region*.
 - **Steam or a game store won't connect:** they only use the phone. Check that the phone is plugged in
   with Personal Hotspot (or USB tethering) on, and that *Disable unless needed* is off for its network
   service.

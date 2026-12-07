@@ -689,9 +689,13 @@ final class SplitNetStore: ObservableObject {
         }
 
         if let cnd = checks["cell_nextdns_live"] as? [String: Any] {
+            // "busy": a download fills the phone. "standby": DNS isn't using the phone (it goes over
+            // Wi-Fi), so the phone failing it isn't a DNS problem. Neither turns the row red.
             let ok = (cnd["ok"] as? Bool) == true
-            self.cellNextdnsOk = (cnd["busy"] as? Bool) == true ? nil : ok
-            self.cellNextdnsSummary = cnd["detail"] as? String ?? ""
+            let busy = (cnd["busy"] as? Bool) == true
+            let standby = (cnd["standby"] as? Bool) == true
+            self.cellNextdnsOk = (busy || standby) ? nil : ok
+            self.cellNextdnsSummary = ok ? "Cell ✓" : busy ? "Cell busy" : standby ? "Cell ✗, not in use" : "Cell ✗"
         } else {
             self.cellNextdnsOk = nil
             self.cellNextdnsSummary = ""
@@ -2022,7 +2026,7 @@ struct SplitNetPopoverView: View {
         let ok = (store.nextdnsOk ?? (store.nextdnsAppState == "Connected")) && (store.cellNextdnsOk ?? true)
         let rtt = store.nextdnsLatencyMs.map { " (\($0)ms)" } ?? ""
         let detail = (store.cellActive && !store.cellNextdnsSummary.isEmpty)
-            ? "\(store.nextdnsSummary)\(rtt) · Cell ✓"
+            ? "\(store.nextdnsSummary)\(rtt) · \(store.cellNextdnsSummary)"
             : "\(store.nextdnsSummary)\(rtt)"
         return HStack(alignment: .center) {
             Text(store.nextdnsID.isEmpty ? "NextDNS" : "NextDNS (\(store.nextdnsID))")

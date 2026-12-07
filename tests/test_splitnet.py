@@ -1519,6 +1519,30 @@ class PeriodicChecks(unittest.TestCase):
             self.assertNotIn("Proton", msg)
             self.assertNotIn("using Wi-Fi", msg)
 
+    def test_the_phone_failing_nextdns_is_no_dns_warning_while_dns_uses_wifi(self):
+        # 2026-12-07 23:12: new connections over the phone failed under a Steam download, so NextDNS's
+        # handshake over it was cut; every lookup (over Wi-Fi) worked, yet the app warned about DNS.
+        cut = "curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to dns.nextdns.io:443"
+        wifi_dns_down = False
+
+        def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
+            if "nextdns" in url and (iface == "en7" or wifi_dns_down):
+                return False, cut, 5000
+            return True, "203.0.113.7", 5
+
+        def live(timeout=5.0, iface=None, doh_profile=None):
+            return {"ok": False, "error": cut} if iface == "en7" else {"ok": True, "data": {}}
+
+        fakes = {"curl_probe": curl_probe, "test_nextdns_live": live}
+        snap, _ = self.snapshot(extra_fakes=fakes)
+        self.assertFalse([i for i in snap["issues"] if "NextDNS" in i], snap["issues"])
+        self.assertTrue(snap["checks"]["cell_nextdns"]["standby"])
+        self.assertTrue(snap["checks"]["cell_nextdns_live"]["standby"])
+        wifi_dns_down = True  # then the phone is DNS's way out, and its failing matters
+        snap, _ = self.snapshot(extra_fakes=fakes)
+        self.assertEqual(len([i for i in snap["issues"] if "Cellular" in i and "NextDNS" in i]), 2, snap["issues"])
+        self.assertNotIn("standby", snap["checks"]["cell_nextdns"])
+
     def test_cli_flag(self):
         with mock.patch.object(sn, "gather_snapshot", return_value={}) as g, \
                 mock.patch.object(sn.sys, "argv", ["splitnet", "json", "--checks"]), \
@@ -1671,6 +1695,28 @@ class TransparentProxies(unittest.TestCase):
 
     def test_no_warning_while_stopped(self):
         self.assertFalse(any("Split Tunneling" in i for i in self.running_snapshot([PROTON_PROXY], running=False)))
+
+
+class PublicIP(unittest.TestCase):
+    """The IP checks ask Cloudflare's trace page: ~90 ms against ~400 ms for api.ipify.org, which
+    made the app's HTTP Probe read 381 ms on a 22 ms Wi-Fi."""
+
+    def probe(self, out, url=None):
+        done = subprocess.CompletedProcess([], 0, out, "")
+        with mock.patch.object(sn, "run", lambda *a, **k: done):
+            return sn.curl_probe(url or sn.IP_URL, iface="en0")
+
+    def test_the_ip_is_read_from_the_trace(self):
+        trace = "fl=1f1\nh=www.cloudflare.com\nip=203.0.113.7\nts=1.2\nloc=IN\n"
+        ok, ip, _ = self.probe(trace)
+        self.assertEqual((ok, ip), (True, "203.0.113.7"))
+
+    def test_an_answer_without_an_ip_fails(self):
+        ok, detail, _ = self.probe("<html>captive portal</html>")
+        self.assertEqual((ok, detail), (False, "no IP in Cloudflare's answer"))
+
+    def test_other_urls_are_left_alone(self):
+        self.assertEqual(self.probe("200", url="https://store.steampowered.com")[:2], (True, "200"))
 
 
 class StartPreflight(unittest.TestCase):
@@ -2015,7 +2061,7 @@ class PhoneHistory(Sandbox):
             with contextlib.redirect_stdout(out):
                 sn.print_phone_outages(five_g)
             text = out.getvalue()
-            self.assertIn("Voice & Data", text)
+            self.assertIn("Voice & Data → 5G On (not 5G Auto)", text)
             self.assertIn("1 of the phone's 3 drops", text)
             self.assertIn("mobile data down  on 5G", text)
             events.write_text("")
