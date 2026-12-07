@@ -560,9 +560,10 @@ class WifiOutage(unittest.TestCase):
         side effect faked, and returns (reload calls, dns_path of every config written)."""
         return self.run_passes([{"ip": ip, "nextdns": ip is not None, "alt": False} for ip in ips])
 
-    def run_passes(self, passes, probes=None):
+    def run_passes(self, passes, probes=None, config_changed=None):
         """Like run_watcher, but each pass says Wi-Fi's address and whether NextDNS ("nextdns") and
-        the encrypted fallback ("alt") answer over Wi-Fi. Fallback probes are appended to `probes`."""
+        the encrypted fallback ("alt") answer over Wi-Fi. Fallback probes are appended to `probes`.
+        config_changed, when given, is what each written config reports (default: changed)."""
 
         class Done(BaseException):
             pass
@@ -585,6 +586,8 @@ class WifiOutage(unittest.TestCase):
             return {"exists": True, "active": True, "ipv4": state["ip"], "ipv6": []}
 
         meta = {"shape": "S", "selectors": {}, "routes": {"steam": "wifi", "blocked": "wifi"}, "cell_dev": "en7"}
+        if config_changed is not None:
+            meta["config_changed"] = config_changed
         written = []
 
         def write_config(settings_, **kw):
@@ -631,6 +634,19 @@ class WifiOutage(unittest.TestCase):
         self.assertNotIn("dhcp", written)
         self.assertEqual(written, ["wifi"])
 
+    def test_wifi_back_with_the_same_config_does_not_reload(self):
+        # 2026-12-07 14:48: Wi-Fi lost its address for 13 s and came back with the same one. The
+        # watcher reloaded an identical config and sing-box 1.14 died on the reload ("listen tcp
+        # 127.0.0.1:9090: bind: address already in use"); SplitNet was down for 43 s.
+        ips = ["10.2.34.156"] * 3 + [None] * 5 + ["10.2.34.156"] * 12
+        reloads, written = self.run_passes([{"ip": ip, "nextdns": ip is not None, "alt": False} for ip in ips],
+                                           config_changed=False)
+        self.assertEqual((reloads, written), (0, ["wifi"]))
+        # A config that did change (another network's DNS, say) is still reloaded.
+        reloads, written = self.run_passes([{"ip": ip, "nextdns": ip is not None, "alt": False} for ip in ips],
+                                           config_changed=True)
+        self.assertEqual((reloads, written), (1, ["wifi"]))
+
     def test_steady_wifi_never_reloads(self):
         reloads, written = self.run_watcher(["10.2.34.156"] * 40)
         self.assertEqual((reloads, written), (0, []))
@@ -674,6 +690,33 @@ class WifiOutage(unittest.TestCase):
         passes = self.phase(15, False, True) + [{"ip": "10.2.40.7", "nextdns": True, "alt": True}] * 5
         _, written = self.run_passes(passes)
         self.assertEqual(written, ["alt", "wifi"])
+
+
+class ConfigChanged(unittest.TestCase):
+    """write_and_check_config tells the watcher whether the file really changed, so an identical
+    config isn't reloaded (a SIGHUP can kill sing-box 1.14)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.cfg = {"log": {"level": "info"}}
+        patches = mock.patch.multiple(
+            sn, RUNTIME_DIR=self.tmp, CONFIG_PATH=self.tmp / "config.json",
+            build_config=lambda *a, **k: (dict(self.cfg), {"shape": "S"}),
+            run=lambda *a, **k: subprocess.CompletedProcess(a[0], 0, "", ""))
+        patches.start()
+        self.addCleanup(patches.stop)
+
+    def test_reports_whether_the_file_changed(self):
+        ok, _, meta = sn.write_and_check_config(settings())
+        self.assertTrue(ok and meta["config_changed"])  # no file before
+        ok, _, meta = sn.write_and_check_config(settings())
+        self.assertTrue(ok)
+        self.assertFalse(meta["config_changed"])
+        self.cfg["log"]["level"] = "warn"
+        ok, _, meta = sn.write_and_check_config(settings())
+        self.assertTrue(ok and meta["config_changed"])
+        self.assertEqual(json.loads((self.tmp / "config.json").read_text())["log"]["level"], "warn")
 
 
 class PinnedCidrSettings(unittest.TestCase):

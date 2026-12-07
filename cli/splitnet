@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-root-hardening-v18"
+SPLITNET_BUILD = "2026-12-07-same-config-no-reload-v19"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -1040,12 +1040,18 @@ def write_and_check_config(
     dns_path: str = "wifi",
     proton_iface: str | None = None,
 ) -> tuple[bool, str, dict]:
-    """Writes the config only if sing-box accepts it, so a reload never picks up a broken file."""
+    """Writes the config only if sing-box accepts it, so a reload never picks up a broken file.
+    meta["config_changed"] says whether the file differs from the one it replaced."""
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev,
                              dns_path=dns_path, proton_iface=proton_iface)
+    text = json.dumps(cfg, indent=2) + "\n"
+    try:
+        meta["config_changed"] = CONFIG_PATH.read_text() != text
+    except OSError:
+        meta["config_changed"] = True
     tmp = CONFIG_PATH.with_name(".config.json.tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+    tmp.write_text(text)
     tmp.chmod(0o600)
     res = run([SING_BOX_BIN, "check", "-c", str(tmp)], timeout=10)
     if res.returncode != 0:
@@ -2366,6 +2372,13 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             time.sleep(10)
             continue
         how = "switched live"
+        if force_reload and not meta.get("config_changed", True):
+            # Wi-Fi came back (or moved) and the rebuilt config is the one sing-box already runs, so
+            # a reload would change nothing, and SIGHUP can kill sing-box 1.14 ("bind: address
+            # already in use" on its API port), as on 2026-12-07 14:48. Dead connections on the old
+            # address fail by themselves; DNS sessions are rebuilt below.
+            force_reload = False
+            how = "same config, not reloaded"
         if force_reload or meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
             how = "reloaded"
             if not reload_singbox(pid, port):
