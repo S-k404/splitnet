@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-same-config-no-reload-v19"
+SPLITNET_BUILD = "2026-12-07-phone-only-games-v20"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -541,10 +541,13 @@ def cell_link_up(dev: str | None) -> bool:
 # ---------------------------------------------------------------------------------------------
 # What goes where
 #
-#   Steam (and your custom apps/domains):  cellular  -> Proton -> Wi-Fi
-#   "Blocked on Wi-Fi" (games, gambling,     Proton   -> cellular -> Wi-Fi
+#   Steam, game stores and launchers         cellular only: never Proton or Wi-Fi; without the
+#    (and your custom apps/domains):          phone they're offline
+#   Game engines (Unity, Godot):             cellular -> Proton -> Wi-Fi
+#   Other sites blocked on Wi-Fi (gambling,  Proton   -> cellular -> Wi-Fi
 #    streaming/torrent apps, learned sites)
-#   Everything else:                         Wi-Fi
+#   Everything else (and Microsoft's         Wi-Fi
+#    download servers, see NOT_GAME_HOSTS):
 #
 # The network's firewall (Sophos) blocks by site category. The category lists below cover the
 # usual suspects; the watcher learns the rest by checking new sites over Wi-Fi (see learn_*).
@@ -609,6 +612,22 @@ CATEGORY_APP_PATHS = {
 }
 
 CATEGORY_LABELS = {"games": "Games", "gambling": "Gambling", "streaming": "Streaming", "torrents": "Torrents"}
+# Categories that go with Steam: over the phone only. The rest go the blocked-sites way.
+PHONE_ONLY_CATEGORIES = ("games",)
+PHONE_ONLY_NOTE = "Steam and game stores only use the phone, so they're offline"
+
+# Game engines go with the games, but they're tools, not stores: their sites, docs, Unity Hub's
+# sign-in and Unity's license check have to keep working without the phone. They use the phone
+# when it's there, then Proton, then Wi-Fi (where they work today). Only while games are switched on.
+ENGINE_DOMAINS = ["unity.com", "unity3d.com", "godotengine.org"]
+ENGINE_APP_PATHS = [
+    _APPS + r"(?:Unity Hub|Godot|Godot_mono)\.app/.*",
+    _APPS + r"Unity/Hub/Editor/.*",
+]
+# On the game-downloads list (Xbox and Microsoft Store games come from them), but they also serve
+# Edge, Office, Defender and Windows updates, which must not go offline without the phone: they
+# follow everyday traffic instead.
+NOT_GAME_HOSTS = ["dl.delivery.mp.microsoft.com", "tlu.dl.delivery.mp.microsoft.com"]
 
 TUN_NAME = "utun19"
 
@@ -743,10 +762,14 @@ def proxy_dns_warning(proxy: dict) -> str:
 
 
 def plan_routes(cell_up: bool, proton_dev: str | None) -> dict:
-    """Which egress each class of traffic uses, given what is connected right now."""
-    steam = "cellular" if cell_up else ("proton" if proton_dev else "wifi")
+    """Which egress each class of traffic uses, given what is connected right now. Steam and games
+    only ever use the phone: without it their route is "none" and their connections fail at once
+    (Steam goes offline), rather than going over Proton or the Wi-Fi. Game engines use the phone
+    too, but carry on over Proton or the Wi-Fi without it."""
+    steam = "cellular" if cell_up else "none"
     blocked = "proton" if proton_dev else ("cellular" if cell_up else "wifi")
-    return {"steam": steam, "blocked": blocked}
+    engines = "cellular" if cell_up else ("proton" if proton_dev else "wifi")
+    return {"steam": steam, "blocked": blocked, "engines": engines}
 
 
 OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out"}
@@ -806,7 +829,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
     routes = plan_routes(cell_up, proton_dev)
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
     sel = {
-        "steam-via": OUT_FOR[routes["steam"]],
+        "steam-via": "cellular-out",  # the phone or nothing (see plan_routes)
+        "engines-via": OUT_FOR[routes["engines"]],
         "blocked-via": OUT_FOR[routes["blocked"]],
         "dns-via": OUT_FOR[dns_link],
     }
@@ -880,22 +904,37 @@ def build_config(
     cats = enabled_categories(settings)
     rdir = rules_dir()
     rdir.mkdir(parents=True, exist_ok=True)
-    curated = [d for c in cats for d in CATEGORY_DOMAINS[c] if not any(d == w or d.endswith("." + w) for w in wifi_forced)]
-    write_source_ruleset(rdir / "curated.json", curated)
+    game_cats = [c for c in cats if c in PHONE_ONLY_CATEGORIES]
+    other_cats = [c for c in cats if c not in PHONE_ONLY_CATEGORIES]
+
+    def curated(for_cats: list[str]) -> list[str]:
+        return [d for c in for_cats for d in CATEGORY_DOMAINS[c]
+                if not any(d == w or d.endswith("." + w) for w in wifi_forced)]
+
+    write_source_ruleset(rdir / "curated.json", curated(other_cats))
     learned_path = rdir / "learned.json"
     if not learned_path.exists():
         write_source_ruleset(learned_path, [])
     rule_sets = [
         {"tag": "curated", "type": "local", "format": "source", "path": str(rdir / "curated.json")},
     ]
+    game_sets: list[str] = []
+    if game_cats:
+        write_source_ruleset(rdir / "curated-games.json", curated(game_cats))
+        rule_sets.append({"tag": "curated-games", "type": "local", "format": "source",
+                          "path": str(rdir / "curated-games.json")})
+        game_sets.append("curated-games")
     if settings.get("learn_blocked", True):
         rule_sets.append({"tag": "learned", "type": "local", "format": "source", "path": str(learned_path)})
     for tag, (cat, _) in CATEGORY_RULESETS.items():
         p = rdir / f"{tag}.srs"
         if cat in cats and p.exists():
             rule_sets.append({"tag": tag, "type": "local", "format": "binary", "path": str(p)})
-    blocked_sets = [r["tag"] for r in rule_sets]
-    blocked_paths = [p for c in cats for p in CATEGORY_APP_PATHS.get(c, [])]
+            if cat in game_cats:
+                game_sets.append(tag)
+    blocked_sets = [r["tag"] for r in rule_sets if r["tag"] not in game_sets]
+    game_paths = [p for c in game_cats for p in CATEGORY_APP_PATHS.get(c, [])]
+    blocked_paths = [p for c in other_cats for p in CATEGORY_APP_PATHS.get(c, [])]
 
     # NextDNS once per kind of lookup, each with its own connection: everyday lookups follow dns-via,
     # Steam's steam-dns-via and blocked sites' blocked-dns-via (see plan_selectors: a site sent
@@ -935,7 +974,8 @@ def build_config(
         {"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev},
         {"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev},
         {"type": "direct", "tag": "proton-out", "bind_interface": proton_bind},
-        selector("steam-via", ["cellular-out", "proton-out", "wifi-out"]),
+        selector("steam-via", ["cellular-out"]),  # the phone only, even when it's gone
+        selector("engines-via", ["cellular-out", "proton-out", "wifi-out"]),
         selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),
         selector("dns-via", ["wifi-out", "cellular-out", "proton-out"]),
         selector("steam-dns-via", ["wifi-out", "cellular-out", "proton-out"]),
@@ -965,13 +1005,29 @@ def build_config(
         {"process_path_regex": steam_paths, "outbound": "steam-via"},
         {"domain_suffix": steam_domains, "outbound": "steam-via"},
     ]
+    # Game engines, then Microsoft's download servers (taken back out of the game lists), then game
+    # stores and launchers with Steam, all ahead of the blocked-sites rules. Engine and Microsoft
+    # lookups use the everyday DNS (general_dns), not Steam's: when NextDNS over Wi-Fi has failed,
+    # Steam's lookups follow the phone, and without the phone they'd fail.
+    final_out = "general-via" if "general-via" in selectors else "wifi-out"
+    if game_cats:
+        route_rules += [
+            {"process_path_regex": ENGINE_APP_PATHS, "outbound": "engines-via"},
+            {"domain_suffix": ENGINE_DOMAINS, "outbound": "engines-via"},
+        ]
+    if game_sets:
+        dns_rules.append({"domain": NOT_GAME_HOSTS, "server": general_dns})
+        route_rules.append({"domain": NOT_GAME_HOSTS, "outbound": final_out})
+        dns_rules.append({"rule_set": game_sets, "server": "nextdns-steam"})
+    if game_paths:
+        route_rules.append({"process_path_regex": game_paths, "outbound": "steam-via"})
+    if game_sets:
+        route_rules.append({"rule_set": game_sets, "outbound": "steam-via"})
 
     dns_rules.append({"rule_set": blocked_sets, "server": "nextdns-blocked"})
     if blocked_paths:
         route_rules.append({"process_path_regex": blocked_paths, "outbound": "blocked-via"})
     route_rules.append({"rule_set": blocked_sets, "outbound": "blocked-via"})
-
-    final_out = "general-via" if "general-via" in selectors else "wifi-out"
 
     cfg = {
         "log": {"level": "info", "output": str(LOG_PATH), "timestamp": True},
@@ -1028,6 +1084,7 @@ def build_config(
         "dns_path": dns_path,
         "categories": cats,
         "rule_sets": blocked_sets,
+        "game_rule_sets": game_sets,
     }
     return cfg, meta
 
@@ -2169,7 +2226,7 @@ def supervise_restart(reason: str) -> None:
 
 def cmd_cell_watch(args: argparse.Namespace) -> int:
     """Runs next to sing-box with the same privileges and keeps the routing in step with reality:
-      - phone plugged in / unplugged      -> Steam moves between cellular and its fallback
+      - phone plugged in / unplugged      -> Steam and games come online / go offline (phone only)
       - Proton VPN connected/disconnected  -> blocked sites move between Proton and cellular
       - NextDNS unreachable over Wi-Fi     -> general DNS uses NextDNS over cellular/Proton until it's back
       - new sites blocked by Sophos        -> learned and sent the unblocked way (no restart)
@@ -2388,7 +2445,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         write_mode(state_record(meta, want))
         what = "Wi-Fi address changed" if want == applied else "links changed"
         append_splitnet_log(
-            f"{what} [{want}], {how}: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
+            f"{what} [{want}], {how}: Steam and games via "
+            f"{'nothing (no phone)' if meta['routes']['steam'] == 'none' else meta['routes']['steam']}, "
+            f"blocked sites via {meta['routes']['blocked']}"
             + (f" (cellular IP {c_ip})" if c_ip != "-" else "")
         )
         applied, pending, seen, force_reload = want, None, 0, False
@@ -2404,6 +2463,7 @@ def state_record(meta: dict, sig: str) -> dict:
         "proton": meta.get("proton_dev"),
         "dns": meta.get("dns_path", "wifi"),
         "steam": meta["routes"]["steam"],
+        "engines": meta["routes"].get("engines"),
         "blocked": meta["routes"]["blocked"],
         "categories": meta.get("categories", []),
         "shape": meta.get("shape", ""),
@@ -2456,7 +2516,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not c_ok:
             cell_note = f"Cellular ({cell_dev}) has no internet: {c_ip}"
     if cell_note:
-        # Start anyway with everything on Wi-Fi; the watcher moves Steam to cellular once the phone is back.
+        # Start anyway: Steam and games stay offline until the watcher sees the phone back.
         ok, msg, meta = write_and_check_config(settings, cell_up=False)
         if not ok:
             print(c(f"Config check failed: {msg}", RED))
@@ -2578,7 +2638,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not dns_registered:
             append_splitnet_log("Warning: splitnet-dns did not register State:/Network/Service/SplitNet/DNS")
 
-    # Watch the phone link: switch Steam between cellular and Wi-Fi as the iPhone comes and goes.
+    # Watch the links: the phone (Steam and games), Proton (blocked sites), NextDNS, Internet Sharing.
     sig = f"cell={cell_dev if meta.get('cell_up') else '-'} proton={meta.get('proton_dev') or '-'} dns=wifi"
     write_mode(state_record(meta, sig))
     with open(LOG_PATH, "a") as logf:
@@ -2613,7 +2673,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         _stop_internal()
         return 1
 
-    steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=12)
+    steam_ok, steam_code = False, "offline (no phone)"
+    if meta.get("cell_up"):
+        steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=12)
     append_splitnet_log(
         f"Started cleanly (wifi={w_ip}, cell={c_ip if meta.get('cell_up') else 'down: ' + cell_note}, steam={steam_code})"
     )
@@ -2623,11 +2685,12 @@ def cmd_start(args: argparse.Namespace) -> int:
         print(f"  Cellular ({cell_dev}): {c_ip} ({meta['cell_label']})")
     else:
         print(c(f"  {cell_note}.", YELLOW))
-        print("  Steam uses Wi-Fi for now and moves to cellular by itself once the iPhone is connected.")
+        print(f"  {PHONE_ONLY_NOTE} until the iPhone is connected, then come back by themselves.")
         print("  (Turn on Personal Hotspot; for USB, turn OFF 'Disable unless needed' in System Settings → Network → iPhone USB → Details.)")
     nd_data = nd_test.get("data", {})
     print(f"  NextDNS ({settings['nextdns_id'] or 'no profile'}): {nd_data.get('protocol')} via {nd_data.get('server')} (OK)")
-    print(f"  Steam route:     HTTP {steam_code}" if steam_ok else f"  Steam check:     {steam_code}")
+    if meta.get("cell_up"):
+        print(f"  Steam route:     HTTP {steam_code}" if steam_ok else f"  Steam check:     {steam_code}")
     steam_chk = run(["pgrep", "-f", "steam_osx|Steam.AppBundle"])
     if steam_chk.returncode == 0 and steam_chk.stdout.strip():
         print("  Note: Steam is already running — quit (Cmd+Q) and reopen it if old connections stay on Wi-Fi.")
@@ -2825,10 +2888,9 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
     proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
     if not cell_stats["active"]:
         if running:
-            steam_link = "Proton" if plan_routes(False, proton_dev)["steam"] == "proton" else "Wi-Fi"
             issues.append(
-                f"Cellular ({cell_label} / {cell_dev}) is inactive — Steam is using {steam_link} until the iPhone "
-                "reconnects (check Hotspot & 'Disable unless needed')"
+                f"Cellular ({cell_label} / {cell_dev}) is inactive — {PHONE_ONLY_NOTE} until the iPhone reconnects "
+                "(check Hotspot & 'Disable unless needed')"
             )
         else:
             issues.append(f"Cellular ({cell_label} / {cell_dev}) is inactive — check Hotspot & 'Disable unless needed'")
@@ -2978,7 +3040,8 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "mode": mode,
         "proton": {"connected": bool(proton_dev), "iface": proton_dev},
         "routes": (
-            {"steam": mode.get("steam"), "blocked": mode.get("blocked"), "dns": mode.get("dns", "wifi")}
+            {"steam": mode.get("steam"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
+             "dns": mode.get("dns", "wifi")}
             if mode and "steam" in mode
             else plan_routes(cell_stats["active"] and cell_stats["ifscope_ok"], proton_dev)
         ),
@@ -3020,8 +3083,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  Proton VPN: {c('connected (' + pr['iface'] + ')', GREEN) if pr['connected'] else 'not connected'}")
     if snap["running"]:
         r = snap["routes"]
-        names = {"cellular": c("cellular", CYAN), "proton": c("Proton", GREEN), "wifi": c("Wi-Fi (no other link)", YELLOW)}
-        print(f"  Steam goes via:        {names.get(r.get('steam'), r.get('steam'))}")
+        names = {"cellular": c("cellular", CYAN), "proton": c("Proton", GREEN), "wifi": c("Wi-Fi (no other link)", YELLOW),
+                 "none": c("nothing: offline until the iPhone is connected (phone only)", YELLOW)}
+        print(f"  Steam & games go via:  {names.get(r.get('steam'), r.get('steam'))}")
+        if r.get("engines") and "games" in snap["categories"]:
+            print(f"  Unity & Godot go via:  {names.get(r['engines'], r['engines'])}")
         print(
             f"  Blocked sites go via:  {names.get(r.get('blocked'), r.get('blocked'))}   "
             f"({', '.join(CATEGORY_LABELS[x] for x in snap['categories'])}, + {snap['learned']['count']} learned)"
@@ -3316,6 +3382,8 @@ def export_rules() -> dict:
     return {
         "generated_by": f"splitnet {SPLITNET_BUILD}",
         "steam": {"domains": DEFAULT_STEAM_DOMAINS},
+        "engines": {"domains": ENGINE_DOMAINS, "category": "games"},
+        "not_games": {"domains": NOT_GAME_HOSTS},
         "categories": {
             cat: {
                 "label": CATEGORY_LABELS[cat],
@@ -3348,7 +3416,8 @@ WINDOWS_APP_PATH_REGEX = {
 
 def export_windows_config() -> dict:
     cats = list(CATEGORY_LABELS)
-    domains = sorted({d for c in cats for d in CATEGORY_DOMAINS[c]})
+    # Windows has no phone-only route: games, and the engines with them, go the blocked-sites way.
+    domains = sorted({d for c in cats for d in CATEGORY_DOMAINS[c]} | set(ENGINE_DOMAINS))
     procs = sorted({p for c in cats for p in WINDOWS_APP_PROCESSES.get(c, [])})
     paths = [r for c in cats for r in WINDOWS_APP_PATH_REGEX.get(c, [])]
     remote = [

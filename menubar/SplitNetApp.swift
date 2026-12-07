@@ -1984,6 +1984,7 @@ struct SplitNetPopoverView: View {
         case "cellular": return ("Cell", cellCyan)
         case "proton": return ("Proton", Color(red: 0.62, green: 0.48, blue: 1.0))
         case "wifi": return ("Wi-Fi", .orange)
+        case "none": return ("Offline", .orange)  // Steam and games use the phone only, and it's gone
         default: return ("–", .white.opacity(0.4))
         }
     }
@@ -2009,9 +2010,10 @@ struct SplitNetPopoverView: View {
         let protonColor = Color(red: 0.62, green: 0.48, blue: 1.0)
         return HStack(spacing: 8) {
             routeChip("Steam", store.running ? store.steamRoute : "")
+                .help("Steam, game stores and launchers, and your custom apps: over the phone only")
             routeChip("Blocked", store.running ? store.blockedRoute : "")
                 .help(store.learnedRecent.isEmpty
-                      ? "Games, gambling, streaming & torrent sites and apps"
+                      ? "Gambling, streaming & torrent sites and apps"
                       : "Learned: " + store.learnedRecent.joined(separator: ", "))
             if store.learnedCount > 0 {
                 Text("+\(store.learnedCount)")
@@ -2253,7 +2255,7 @@ struct SplitNetPopoverView: View {
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .foregroundColor(.white.opacity(0.88))
 
-                        pathDiagramRow(left: "Steam, Wine & Custom", right: "\(store.cellLabel) (\(store.cellDev))", accent: cellCyan)
+                        pathDiagramRow(left: "Steam, Games & Custom", right: "\(store.cellLabel) (\(store.cellDev)) only", accent: cellCyan)
                         pathDiagramRow(left: "Browsers, Code & LAN", right: "Wi-Fi (\(store.wifiDev))", accent: downloadColor)
                         pathDiagramRow(left: "All DNS Queries", right: "NextDNS (\(store.nextdnsID)) DoH", accent: uploadColor)
                     }

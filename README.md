@@ -2,9 +2,11 @@
 
 Use Wi-Fi and your phone's mobile data at the same time on a Mac (or a Windows PC).
 
-Everyday traffic stays on Wi-Fi. Steam, and anything the Wi-Fi network blocks (games, game stores,
-gambling, streaming and torrent sites and apps), goes out through the phone instead. If Proton VPN
-is connected, the blocked stuff goes through Proton, but Steam always stays on the phone.
+Everyday traffic stays on Wi-Fi. Steam and the other game stores and launchers go out through the
+phone, and only the phone: without it they're offline, never on Proton or the Wi-Fi. Anything else
+the Wi-Fi network blocks (gambling, streaming and torrent sites and apps) goes through the phone too,
+or through Proton VPN when it's connected. Game engines (Unity, Godot) use the phone as well, but
+carry on over Proton or the Wi-Fi without it.
 
 It is built on [sing-box](https://github.com/SagerNet/sing-box): a local TUN adapter decides, per
 connection, which network to send it out on. It is not a VPN service; nothing leaves your machine
@@ -14,33 +16,38 @@ except your own traffic on your own links.
 
 | Traffic | Phone connected | Phone and Proton connected | Only Proton | Neither |
 |---|---|---|---|---|
-| Steam (client, downloads, games, Wine/CrossOver games) | phone | **phone** | Proton | Wi-Fi |
-| Sites and apps the Wi-Fi blocks | phone | Proton | Proton | Wi-Fi |
-| Everything else, plus LAN, printers and the captive portal | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
+| Steam (client, downloads, games, Wine/CrossOver games), other game stores and launchers (Epic and Unreal, GOG, itch.io, Battle.net, EA, Ubisoft, Riot, Roblox, Minecraft…) and your custom apps | phone | **phone** | offline | offline |
+| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | phone | **phone** | Proton | Wi-Fi |
+| Other sites and apps the Wi-Fi blocks | phone | Proton | Proton | Wi-Fi |
+| Everything else, plus LAN, printers, the captive portal and Microsoft's download servers | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
 
 Plugging the phone in or out, or turning Proton on or off, switches the routes within a few seconds
-without a reload, so your other connections stay up. If sing-box ever stops, SplitNet starts it again
-by itself.
+without a reload, so your other connections stay up. Without the phone, Steam's and the games'
+connections fail at once, so they go offline instead of hanging. If sing-box ever stops, SplitNet
+starts it again by itself.
 
 Some addresses always stay on Wi-Fi, outside the tunnel, so they survive SplitNet starting, stopping
 and switching: Anthropic's API (`160.79.104.0/23`, so Claude sessions don't drop), plus anything you
 add to `wifi_pinned_cidrs`.
 
-To send *everything* through Proton when it's connected (Steam still stays on the phone), set
+To send *everything* through Proton when it's connected (Steam and games still stay on the phone), set
 `"proton_scope": "all"` in your settings.
 
 ### How it decides what's blocked
 
-Four layers, all of which send matching sites **and their DNS lookups** over the alternate link:
+Four layers, all of which send matching sites **and their DNS lookups** off the Wi-Fi: games the
+phone-only way with Steam, everything else the blocked-sites way:
 
 1. **Category lists** from [sing-geosite](https://github.com/SagerNet/sing-geosite): games, game
    download platforms, Twitch and public torrent trackers. They're refreshed every three days, and the
-   last good copy is kept if a download fails.
+   last good copy is kept if a download fails. Two Microsoft servers on the game-downloads list
+   (`dl.delivery.mp.microsoft.com`, `tlu.dl.delivery.mp.microsoft.com`) also deliver Edge, Office and
+   Windows updates, so they're taken back out and follow everyday traffic.
 2. **A built-in list** of stores, launchers, gambling, streaming and tracker sites that those lists
    miss, such as itch.io, Epic, GOG, bet365, Stremio and Prime Video (see `shared/rules.json`).
 3. **Apps by location**, so browser-less traffic and helper processes match too. Examples: Epic
    Games Launcher, Roblox, Prism Launcher, PlayCover, Stremio and its streaming server, VLC, IINA,
-   qBittorrent and Transmission.
+   qBittorrent and Transmission (and the engines: Unity Hub and its editors, and Godot).
 4. **Learning.** While SplitNet runs it watches which sites you open. If a site fails on Wi-Fi with a
    connection reset or a firewall's block-page certificate (Sophos, for example) and works over the
    phone or Proton, it's added to the list. The next reload of that tab goes the other way. A site that
@@ -140,7 +147,7 @@ See `config/custom-apps.example.json`. Main keys:
 | Key | Default | Meaning |
 |---|---|---|
 | `nextdns_id` | `""` | NextDNS profile ID. Empty means NextDNS without a profile (no filtering). |
-| `categories` | all `true` | `games`, `gambling`, `streaming`, `torrents` |
+| `categories` | all `true` | `games` (stores phone only, with Steam; engines phone first), `gambling`, `streaming`, `torrents` |
 | `learn_blocked` | `true` | Learn blocked sites automatically. |
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
 | `proton_scope` | `"blocked"` | `"all"` sends all non-Steam traffic through Proton when it's connected. |
@@ -152,7 +159,8 @@ See `config/custom-apps.example.json`. Main keys:
 ## Windows
 
 See [windows/README.md](windows/README.md). It's the same routing in a PowerShell script, using the
-same lists. There's no learning or menu bar app on Windows yet.
+same lists, except that Steam falls back to Proton or Wi-Fi without the phone and game stores and
+engines go the blocked-sites way. There's no learning or menu bar app on Windows yet.
 
 ## Layout
 

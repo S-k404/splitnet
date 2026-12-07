@@ -1,5 +1,5 @@
 {
-  "generated_by": "splitnet 2026-12-07-same-config-no-reload-v19",
+  "generated_by": "splitnet 2026-12-07-phone-only-games-v20",
   "steam": {
     "domains": [
       "steampowered.com",
@@ -19,6 +19,20 @@
       "steambroadcast.akamaized.net",
       "steambroadcastchat.akamaized.net",
       "steampipe.akamaized.net"
+    ]
+  },
+  "engines": {
+    "domains": [
+      "unity.com",
+      "unity3d.com",
+      "godotengine.org"
+    ],
+    "category": "games"
+  },
+  "not_games": {
+    "domains": [
+      "dl.delivery.mp.microsoft.com",
+      "tlu.dl.delivery.mp.microsoft.com"
     ]
   },
   "categories": {

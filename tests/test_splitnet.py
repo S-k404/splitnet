@@ -10,6 +10,7 @@ import io
 import json
 import os
 import plistlib
+import re
 import signal
 import shutil
 import subprocess
@@ -97,16 +98,24 @@ class Sandbox(unittest.TestCase):
 
 class RoutePlan(unittest.TestCase):
     def test_every_link_combination(self):
-        # (phone link up, Proton connected) -> (Steam, blocked sites)
+        # (phone link up, Proton connected) -> (Steam and games, blocked sites). Steam and games use
+        # the phone only: without it they're offline ("none"), never on Proton or the Wi-Fi.
         expect = {
             (True, True): ("cellular", "proton"),
             (True, False): ("cellular", "cellular"),
-            (False, True): ("proton", "proton"),
-            (False, False): ("wifi", "wifi"),
+            (False, True): ("none", "proton"),
+            (False, False): ("none", "wifi"),
         }
         for (cell, proton), (steam, blocked) in expect.items():
             r = sn.plan_routes(cell, "utun5" if proton else None)
             self.assertEqual((r["steam"], r["blocked"]), (steam, blocked), (cell, proton))
+
+    def test_game_engines_use_the_phone_but_never_go_offline(self):
+        # Unity and Godot go with the games over the phone, but their sites, sign-in and license
+        # checks must keep working without it: then Proton, then Wi-Fi.
+        expect = {(True, True): "cellular", (True, False): "cellular", (False, True): "proton", (False, False): "wifi"}
+        for (cell, proton), engines in expect.items():
+            self.assertEqual(sn.plan_routes(cell, "utun5" if proton else None)["engines"], engines, (cell, proton))
 
 
 class SiteKey(unittest.TestCase):
@@ -153,7 +162,8 @@ class BuildConfig(Sandbox):
                         self.assertIn(o["default"], o["outbounds"])
                         for t in o["outbounds"]:
                             self.assertIn(t, outs)
-                self.assertEqual(self.selected(cfg, "steam-via"), sn.OUT_FOR[meta["routes"]["steam"]])
+                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out"])  # the phone or nothing
+                self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
                 self.assertEqual(self.selected(cfg, "blocked-via"), sn.OUT_FOR[meta["routes"]["blocked"]])
                 dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
                 for r in cfg["route"]["rules"]:
@@ -190,9 +200,125 @@ class BuildConfig(Sandbox):
     def test_steam_stays_on_cellular_with_proton(self):
         cfg, _ = self.build(True, True)
         self.assertEqual(self.selected(cfg, self.outbound_for_rule(cfg, "process_name")), "cellular-out")
-        rs = [r for r in cfg["route"]["rules"] if "rule_set" in r][0]
+        rs = next(r for r in cfg["route"]["rules"] if "curated" in r.get("rule_set", []))
         self.assertEqual(self.selected(cfg, rs["outbound"]), "proton-out")
         self.assertEqual(cfg["route"]["final"], "wifi-out")
+
+    def game_rule(self, cfg, key):
+        return next(r for r in cfg["route"]["rules"]
+                    if key in r and (r[key] == ["curated-games"] or "curated-games" in r[key] or "Epic" in str(r[key])))
+
+    def test_steam_and_games_never_leave_the_phone(self):
+        # Asked for: Steam and game stores/launchers over the phone only; everything else as before.
+        for cell in (True, False):
+            for proton in (True, False):
+                cfg, _ = self.build(cell, proton)
+                for key in ("process_name", "process_path_regex", "domain_suffix"):
+                    out = self.outbound_for_rule(cfg, key)
+                    self.assertEqual(out, "steam-via", key)
+                self.assertEqual(self.game_rule(cfg, "rule_set")["outbound"], "steam-via")
+                self.assertEqual(self.game_rule(cfg, "process_path_regex")["outbound"], "steam-via")
+                sel = next(o for o in cfg["outbounds"] if o["tag"] == "steam-via")
+                self.assertEqual((sel["outbounds"], sel["default"]), (["cellular-out"], "cellular-out"))
+                # Gambling, streaming and torrents (and learned sites) still go the blocked-sites way.
+                rs = next(r for r in cfg["route"]["rules"] if "curated" in r.get("rule_set", []))
+                self.assertEqual(rs["outbound"], "blocked-via")
+                self.assertIn("learned", rs["rule_set"])
+                self.assertNotIn("curated-games", rs["rule_set"])
+                apps = next(r for r in cfg["route"]["rules"] if "Stremio" in str(r.get("process_path_regex")))
+                self.assertEqual(apps["outbound"], "blocked-via")
+                self.assertNotIn("Epic", str(apps["process_path_regex"]))
+                self.assertEqual(self.selected(cfg, "blocked-via"), "proton-out" if proton else
+                                 ("cellular-out" if cell else "wifi-out"))
+
+    def test_game_lists_are_split_from_the_blocked_sites(self):
+        for tag in ("geo-games", "geo-game-downloads", "geo-twitch", "geo-trackers"):
+            (self.tmp / "rules").mkdir(exist_ok=True)
+            (self.tmp / "rules" / f"{tag}.srs").write_bytes(b"x" * 32)
+        cfg, meta = self.build(True, True)
+        self.assertEqual(meta["game_rule_sets"], ["curated-games", "geo-games", "geo-game-downloads"])
+        self.assertEqual(set(meta["rule_sets"]), {"curated", "learned", "geo-twitch", "geo-trackers"})
+        games = json.loads((self.tmp / "rules" / "curated-games.json").read_text())["rules"][0]["domain_suffix"]
+        others = json.loads((self.tmp / "rules" / "curated.json").read_text())["rules"][0]["domain_suffix"]
+        self.assertIn("epicgames.com", games)
+        self.assertNotIn("bet365.com", games)
+        self.assertIn("bet365.com", others)
+        self.assertNotIn("epicgames.com", others)
+        rules = cfg["route"]["rules"]
+        idx_games = rules.index(self.game_rule(cfg, "rule_set"))
+        idx_blocked = next(i for i, r in enumerate(rules) if "curated" in r.get("rule_set", []))
+        self.assertLess(idx_games, idx_blocked)  # a game site that is also learned still uses the phone
+
+    def test_games_switched_off_leave_no_game_rules(self):
+        cfg, meta = self.build(True, True, categories={"games": False, "gambling": True, "streaming": True,
+                                                       "torrents": True})
+        self.assertEqual(meta["game_rule_sets"], [])
+        self.assertNotIn("curated-games", [r["tag"] for r in cfg["route"]["rule_set"]])
+        self.assertFalse([r for r in cfg["route"]["rules"] if "Epic" in str(r.get("process_path_regex"))])
+        self.assertFalse([r for r in cfg["route"]["rules"] if r.get("outbound") == "engines-via"])
+        self.assertFalse([r for r in cfg["route"]["rules"] if "domain" in r])
+
+    def engine_rules(self, cfg):
+        rules = cfg["route"]["rules"]
+        doms = next(i for i, r in enumerate(rules) if "unity.com" in r.get("domain_suffix", []))
+        apps = next(i for i, r in enumerate(rules) if "Unity Hub" in str(r.get("process_path_regex")))
+        return rules, doms, apps
+
+    def test_game_engines_stay_online_without_the_phone(self):
+        # Unity and Godot were briefly phone-only with the game stores, which took their docs, Unity
+        # Hub's sign-in and Unity's license check offline whenever the phone was unplugged.
+        for tag in ("geo-games", "geo-game-downloads"):
+            (self.tmp / "rules").mkdir(exist_ok=True)
+            (self.tmp / "rules" / f"{tag}.srs").write_bytes(b"x" * 32)
+        for (cell, proton), want in {(True, True): "cellular-out", (True, False): "cellular-out",
+                                     (False, True): "proton-out", (False, False): "wifi-out"}.items():
+            cfg, _ = self.build(cell, proton)
+            rules, doms, apps = self.engine_rules(cfg)
+            for i in (doms, apps):
+                self.assertEqual(rules[i]["outbound"], "engines-via")
+            self.assertEqual(self.selected(cfg, "engines-via"), want, (cell, proton))
+            # Ahead of the game stores and the blocked sites, so a learned Unity site still matches.
+            first_games = next(i for i, r in enumerate(rules) if "curated-games" in r.get("rule_set", []))
+            first_blocked = next(i for i, r in enumerate(rules) if "curated" in r.get("rule_set", []))
+            self.assertLess(max(doms, apps), min(first_games, first_blocked))
+        games = json.loads((self.tmp / "rules" / "curated-games.json").read_text())["rules"][0]["domain_suffix"]
+        for d in ("unity.com", "unity3d.com", "godotengine.org"):
+            self.assertNotIn(d, games)
+        game_apps = str(self.game_rule(cfg, "process_path_regex")["process_path_regex"])
+        self.assertNotIn("Unity", game_apps)
+        self.assertNotIn("Godot", game_apps)
+
+    def test_engine_app_paths(self):
+        rx = [re.compile(r) for r in sn.ENGINE_APP_PATHS]
+        games = [re.compile(r) for r in sn.CATEGORY_APP_PATHS["games"]]
+        for path in ("/Applications/Unity Hub.app/Contents/MacOS/Unity Hub",
+                     "/Applications/Unity/Hub/Editor/6000.0.32f1/Unity.app/Contents/MacOS/Unity",
+                     "/Users/me/Applications/Godot.app/Contents/MacOS/Godot",
+                     "/Applications/Godot_mono.app/Contents/MacOS/Godot"):
+            self.assertTrue(any(r.match(path) for r in rx), path)
+            self.assertFalse(any(r.match(path) for r in games), path)
+        for path in ("/Applications/Safari.app/Contents/MacOS/Safari",
+                     "/Applications/Epic Games Launcher.app/Contents/MacOS/EpicGamesLauncher"):
+            self.assertFalse(any(r.match(path) for r in rx), path)
+
+    def test_microsoft_download_servers_follow_everyday_traffic(self):
+        # The game-downloads list names two Microsoft servers that also update Edge, Office and
+        # Windows: they must not go offline with the games when the phone is unplugged.
+        for tag in ("geo-games", "geo-game-downloads"):
+            (self.tmp / "rules").mkdir(exist_ok=True)
+            (self.tmp / "rules" / f"{tag}.srs").write_bytes(b"x" * 32)
+        for scope, final in (("blocked", "wifi-out"), ("all", "general-via")):
+            for cell in (True, False):
+                cfg, _ = self.build(cell, False, proton_scope=scope)
+                rules = cfg["route"]["rules"]
+                i = next(i for i, r in enumerate(rules) if r.get("domain") == sn.NOT_GAME_HOSTS)
+                self.assertEqual(rules[i]["outbound"], final)
+                self.assertEqual(cfg["route"]["final"], final)
+                self.assertLess(i, next(i for i, r in enumerate(rules) if "geo-game-downloads" in r.get("rule_set", [])))
+                dns = cfg["dns"]["rules"]
+                j = next(j for j, r in enumerate(dns) if r.get("domain") == sn.NOT_GAME_HOSTS)
+                self.assertEqual(dns[j]["server"], cfg["dns"]["final"])
+                self.assertLess(j, next(j for j, r in enumerate(dns) if "geo-game-downloads" in r.get("rule_set", [])))
 
     def test_proton_scope_all(self):
         cfg, _ = self.build(True, True, proton_scope="all")
@@ -204,24 +330,29 @@ class BuildConfig(Sandbox):
         """The outbound a DNS rule's lookups leave on."""
         if rule_key == "steam":
             rule = next(r for r in cfg["dns"]["rules"] if "steampowered.com" in r.get("domain_suffix", []))
+        elif rule_key == "games":
+            rule = next(r for r in cfg["dns"]["rules"] if "curated-games" in r.get("rule_set", []))
+        elif rule_key == "rule_set":  # the blocked sites
+            rule = next(r for r in cfg["dns"]["rules"] if "curated" in r.get("rule_set", []))
         else:
             rule = next(r for r in cfg["dns"]["rules"] if rule_key in r and "server" in r)
         srv = next(x for x in cfg["dns"]["servers"] if x["tag"] == rule["server"])
         return self.selected(cfg, srv["detour"])
 
     def test_lookups_stay_off_the_busy_phone_link(self):
-        # (phone link up, Proton connected) -> (Steam lookups, blocked-site lookups). Lookups are
-        # encrypted, so they use Wi-Fi even when the traffic uses the phone; a site sent through
+        # (phone link up, Proton connected) -> (Steam and game lookups, blocked-site lookups). Lookups
+        # are encrypted, so they use Wi-Fi even when the traffic uses the phone; a site sent through
         # Proton is looked up through Proton so it stays private.
         expect = {
             (True, True): ("wifi-out", "proton-out"),
             (True, False): ("wifi-out", "wifi-out"),
-            (False, True): ("proton-out", "proton-out"),
+            (False, True): ("wifi-out", "proton-out"),
             (False, False): ("wifi-out", "wifi-out"),
         }
         for (cell, proton), (steam, blocked) in expect.items():
             cfg, _ = self.build(cell, proton)
             self.assertEqual(self.dns_link(cfg, "steam"), steam, (cell, proton))
+            self.assertEqual(self.dns_link(cfg, "games"), steam, (cell, proton))
             self.assertEqual(self.dns_link(cfg, "rule_set"), blocked, (cell, proton))
             self.assertEqual(self.selected(cfg, "dns-via"), "wifi-out", (cell, proton))
 
@@ -260,14 +391,15 @@ class BuildConfig(Sandbox):
         idx_wifi = next(i for i, r in enumerate(rules) if r.get("domain_suffix") == ["itch.io"])
         idx_sets = next(i for i, r in enumerate(rules) if "rule_set" in r)
         self.assertLess(idx_wifi, idx_sets)
-        curated = json.loads((self.tmp / "rules" / "curated.json").read_text())
+        curated = json.loads((self.tmp / "rules" / "curated-games.json").read_text())
         self.assertNotIn("itch.io", curated["rules"][0]["domain_suffix"])
 
     def test_disabled_category_is_left_out(self):
         self.build(True, False, categories={"games": True, "gambling": False, "streaming": True, "torrents": True})
         curated = json.loads((self.tmp / "rules" / "curated.json").read_text())
         self.assertNotIn("bet365.com", curated["rules"][0]["domain_suffix"])
-        self.assertIn("itch.io", curated["rules"][0]["domain_suffix"])
+        games = json.loads((self.tmp / "rules" / "curated-games.json").read_text())
+        self.assertIn("itch.io", games["rules"][0]["domain_suffix"])
 
     def test_dns_fallback_when_wifi_doh_fails(self):
         cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="cellular")
@@ -1056,8 +1188,8 @@ class PeriodicChecks(unittest.TestCase):
         self.assertIn(("https://store.steampowered.com", "en0"), probes)
         self.assertIn("steam_wifi", snap["checks"])
 
-    def test_phone_gone_names_where_steam_really_goes(self):
-        # Seen live: Proton connected, phone unplugged; status said Steam was on Wi-Fi, but it was on Proton.
+    def test_phone_gone_says_steam_and_games_are_offline(self):
+        # Steam and games use the phone only: with Proton or without, they're offline, not elsewhere.
         running = {
             "singbox_pid": lambda: 4242,
             "clash_get": lambda *a, **k: None,
@@ -1066,10 +1198,12 @@ class PeriodicChecks(unittest.TestCase):
             "default_dns_server": lambda out: "172.19.0.1",
             "iface_info": lambda dev: {"exists": True, "active": dev != "en7", "ipv4": "192.0.2.5", "ipv6": []},
         }
-        for proton, link in (("utun12", "Proton"), (None, "Wi-Fi")):
+        for proton in ("utun12", None):
             snap, _ = self.snapshot(extra_fakes=dict(running, detect_proton=lambda p=proton: p))
             msg = next(i for i in snap["issues"] if i.startswith("Cellular"))
-            self.assertIn(f"Steam is using {link} until", msg)
+            self.assertIn("Steam and game stores only use the phone, so they're offline until the iPhone", msg)
+            self.assertNotIn("Proton", msg)
+            self.assertNotIn("using Wi-Fi", msg)
 
     def test_cli_flag(self):
         with mock.patch.object(sn, "gather_snapshot", return_value={}) as g, \
