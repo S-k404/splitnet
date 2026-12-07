@@ -26,7 +26,7 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v16"
+SPLITNET_BUILD = "2026-12-07-live-switch-v17"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -375,7 +375,43 @@ def get_scoped_dns(dev: str) -> list[str]:
     return []
 
 
-def resolve_nextdns_ips() -> list[str]:
+def connect_ms(ip: str, iface: str | None = None, port: int = 443) -> float | None:
+    """How long a TCP connection to ip:port takes, in ms (None if it fails), optionally over iface."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        if iface:
+            s.setsockopt(socket.IPPROTO_IP, 25, socket.if_nametoindex(iface))  # IP_BOUND_IF
+        t = time.monotonic()
+        s.connect((ip, port))
+        return (time.monotonic() - t) * 1000
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def fastest_first(ips: list[str], iface: str | None = None) -> list[str]:
+    """ips sorted by connection time, best of two tries each; unreachable ones keep their order at the end.
+    NextDNS's own lookup often names a server farther away than its anycast address (Mumbai at ~50 ms
+    against Bangalore at ~25 ms here), and its second anycast address can land on another continent."""
+    def best(ip: str) -> float | None:
+        times = [ms for ms in (connect_ms(ip, iface), connect_ms(ip, iface)) if ms is not None]
+        return min(times) if times else None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ips))) as pool:
+        timed = list(zip(ips, pool.map(best, ips)))
+    reachable = sorted((ms, i, ip) for i, (ip, ms) in enumerate(timed) if ms is not None)
+    return [ip for _, _, ip in reachable] + [ip for ip, ms in timed if ms is None]
+
+
+_nextdns_ips_cache: dict[str | None, tuple[float, list[str]]] = {}
+
+
+def resolve_nextdns_ips(iface: str | None = None) -> list[str]:
+    """NextDNS's addresses, fastest first (re-measured at most every 5 minutes)."""
+    cached = _nextdns_ips_cache.get(iface)
+    if cached and time.monotonic() - cached[0] < 300:
+        return cached[1]
     ips: list[str] = []
     res = run(["dig", "+short", "+time=2", "+tries=1", "dns.nextdns.io", "A"], timeout=3.0)
     for line in res.stdout.splitlines():
@@ -385,6 +421,8 @@ def resolve_nextdns_ips() -> list[str]:
     for fallback in ("45.90.28.0", "45.90.30.0"):
         if fallback not in ips:
             ips.append(fallback)
+    ips = fastest_first(ips, iface)
+    _nextdns_ips_cache[iface] = (time.monotonic(), ips)
     return ips
 
 
@@ -654,7 +692,7 @@ def build_config(
     dhcp_dns = get_dhcp_dns(wifi_dev)
     wifi_dns_ip = dhcp_dns[0]
     dhcp_domain = get_dhcp_domain(wifi_dev)
-    nextdns_ips = resolve_nextdns_ips()
+    nextdns_ips = resolve_nextdns_ips(wifi_dev)
     phone_dns_list = get_scoped_dns(cell_dev) if cell_up else []
     phone_dns = phone_dns_list[0] if phone_dns_list else None
     routes = plan_routes(cell_up, proton_dev)
@@ -1514,7 +1552,7 @@ class SophosLearner:
 
 def wifi_doh_ok(settings: dict, wifi_dev: str) -> bool:
     """Is NextDNS reachable over Wi-Fi? Pinned to NextDNS's IPs so it doesn't depend on DNS working."""
-    ip = (resolve_nextdns_ips() or ["45.90.28.0"])[0]
+    ip = (resolve_nextdns_ips(wifi_dev) or ["45.90.28.0"])[0]
     res = run(
         [
             "curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "4",

@@ -63,7 +63,7 @@ class Sandbox(unittest.TestCase):
             "get_dhcp_dns": lambda dev: ["192.0.2.53"],
             "get_dhcp_domain": lambda dev: "campus.example",
             "get_scoped_dns": lambda dev: ["192.0.2.1"],
-            "resolve_nextdns_ips": lambda: ["192.0.2.10", "192.0.2.11"],
+            "resolve_nextdns_ips": lambda iface=None: ["192.0.2.10", "192.0.2.11"],
             "get_secret": lambda: "test-secret",
             "chown_to_owner": lambda p: None,
             "append_splitnet_log": lambda m: None,
@@ -371,8 +371,17 @@ class SlowCommands(unittest.TestCase):
 
     def test_slow_nextdns_lookup_uses_the_fallback_addresses(self):
         timeout = subprocess.TimeoutExpired("dig", 3.0)
-        with mock.patch.object(sn.subprocess, "run", side_effect=timeout):
+        sn._nextdns_ips_cache.clear()
+        with mock.patch.object(sn.subprocess, "run", side_effect=timeout), \
+                mock.patch.object(sn, "connect_ms", return_value=None):
             self.assertEqual(sn.resolve_nextdns_ips(), ["45.90.28.0", "45.90.30.0"])
+
+    def test_nextdns_servers_are_tried_fastest_first(self):
+        times = {"192.0.2.1": [50.0, 48.0], "192.0.2.2": [None, None], "192.0.2.3": [30.0, 25.0],
+                 "192.0.2.4": [240.0, None]}
+        with mock.patch.object(sn, "connect_ms", side_effect=lambda ip, iface=None: times[ip].pop()):
+            self.assertEqual(sn.fastest_first(list(times)),
+                             ["192.0.2.3", "192.0.2.1", "192.0.2.4", "192.0.2.2"])
 
 
 class Retries(unittest.TestCase):
