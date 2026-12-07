@@ -609,7 +609,8 @@ final class SplitNetStore: ObservableObject {
             if (ci["ok"] as? Bool) == true, let ip = ci["detail"] as? String {
                 self.cellPublicIP = ip
             } else {
-                self.cellPublicIP = (ci["detail"] as? String) == "inactive" ? "Inactive" : "Unreachable"
+                let busy = (ci["busy"] as? Bool) == true
+                self.cellPublicIP = busy ? "Busy" : (ci["detail"] as? String) == "inactive" ? "Inactive" : "Unreachable"
             }
             self.cellLatencyMs = ci["latency_ms"] as? Int
         }
@@ -641,7 +642,7 @@ final class SplitNetStore: ObservableObject {
 
         if let cnd = checks["cell_nextdns_live"] as? [String: Any] {
             let ok = (cnd["ok"] as? Bool) == true
-            self.cellNextdnsOk = ok
+            self.cellNextdnsOk = (cnd["busy"] as? Bool) == true ? nil : ok
             self.cellNextdnsSummary = cnd["detail"] as? String ?? ""
         } else {
             self.cellNextdnsOk = nil
@@ -650,7 +651,7 @@ final class SplitNetStore: ObservableObject {
 
         if let sc = checks["steam_cell"] as? [String: Any] {
             let ok = (sc["ok"] as? Bool) == true
-            self.steamCellOk = ok
+            self.steamCellOk = (sc["busy"] as? Bool) == true ? nil : ok
             self.steamCellDetail = sc["detail"] as? String ?? (ok ? "HTTP 200" : "Fail")
             self.steamCellMs = sc["latency_ms"] as? Int
         } else if !self.cellActive {
