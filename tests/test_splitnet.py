@@ -3,10 +3,14 @@
 Run with:  make test   (or: python3 -m unittest discover -s tests -v)
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
+import os
 import plistlib
+import signal
 import shutil
 import subprocess
 import tempfile
@@ -26,7 +30,21 @@ def load_cli():
 
 
 sn = load_cli()
-SING_BOX = shutil.which("sing-box") or ("/opt/homebrew/bin/sing-box" if Path("/opt/homebrew/bin/sing-box").exists() else None)
+
+
+def load_cli_as_root():
+    """The CLI as root would load it. Returns (module, the PATH it set); the PATH is put back."""
+    saved = os.environ.get("PATH", "")
+    try:
+        with mock.patch("os.geteuid", return_value=0):
+            mod = load_cli()
+        return mod, os.environ["PATH"]
+    finally:
+        os.environ["PATH"] = saved
+
+
+rsn, ROOT_PATH = load_cli_as_root()
+SING_BOX =shutil.which("sing-box") or ("/opt/homebrew/bin/sing-box" if Path("/opt/homebrew/bin/sing-box").exists() else None)
 
 
 def settings(**over):
@@ -65,7 +83,6 @@ class Sandbox(unittest.TestCase):
             "get_scoped_dns": lambda dev: ["192.0.2.1"],
             "resolve_nextdns_ips": lambda iface=None: ["192.0.2.10", "192.0.2.11"],
             "get_secret": lambda: "test-secret",
-            "chown_to_owner": lambda p: None,
             "append_splitnet_log": lambda m: None,
         }
         for k, v in fakes.items():
@@ -259,6 +276,22 @@ class BuildConfig(Sandbox):
         cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="dhcp")
         self.assertEqual(cfg["dns"]["final"], "wifi-dhcp")
 
+    def test_no_wifi_dns_server_means_no_guessed_plain_dns(self):
+        # Was: no DHCP DNS known -> a made-up 45.90.28.0 on port 53, used for every lookup in "dhcp".
+        sn.get_dhcp_dns = lambda dev: []
+        cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="dhcp")
+        self.assertEqual(cfg["dns"]["final"], "nextdns")
+        self.assertEqual(meta["dns_path"], "wifi")
+        self.assertNotIn("udp", [s["type"] for s in cfg["dns"]["servers"]])
+        tags = {s["tag"] for s in cfg["dns"]["servers"]}
+        for rule in cfg["dns"]["rules"]:
+            self.assertIn(rule.get("server", "nextdns"), tags)
+
+    def test_get_dhcp_dns_returns_nothing_rather_than_a_guess(self):
+        empty = mock.Mock(stdout="", returncode=0)
+        with mock.patch.object(sn, "run", return_value=empty):
+            self.assertEqual(self.saved["get_dhcp_dns"]("en0"), [])  # the real one, not the sandbox's
+
     @unittest.skipUnless(SING_BOX, "sing-box not installed")
     def test_sing_box_accepts_every_combination(self):
         for cell in (True, False):
@@ -268,6 +301,12 @@ class BuildConfig(Sandbox):
                 path.write_text(json.dumps(cfg))
                 res = subprocess.run([SING_BOX, "check", "-c", str(path)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"cell={cell} proton={proton}: {res.stderr}")
+        sn.get_dhcp_dns = lambda dev: []
+        cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="dhcp")
+        path = self.tmp / "cfg-no-dhcp-dns.json"
+        path.write_text(json.dumps(cfg))
+        res = subprocess.run([SING_BOX, "check", "-c", str(path)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"no DHCP DNS: {res.stderr}")
 
 
 class PinnedRoutes(unittest.TestCase):
@@ -291,12 +330,10 @@ class PinnedRoutes(unittest.TestCase):
 
     def pin(self, state):
         run, calls = self.fake_route(state)
-        old_run, old_log = sn.run, sn.append_splitnet_log
-        sn.run, sn.append_splitnet_log = run, lambda m: None
-        try:
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.multiple(sn, run=run, append_splitnet_log=lambda m: None, RUNTIME_DIR=Path(tmp)):
             sn.pin_wifi_routes({}, "en0")
-        finally:
-            sn.run, sn.append_splitnet_log = old_run, old_log
         return [c for c in calls if c[2] in ("add", "delete")]
 
     def test_repins_when_route_leaves_through_a_tunnel(self):
@@ -464,6 +501,584 @@ resolver #1
 
     def test_empty(self):
         self.assertEqual(sn.default_dns_server(""), "")
+
+
+class WifiOutage(unittest.TestCase):
+    """Wi-Fi losing its address (it dropped, or the Mac slept), then getting one back."""
+
+    def test_fallback_needs_a_link_that_could_answer(self):
+        self.assertEqual(sn.dns_fallback(True, True, None), "cellular")
+        self.assertEqual(sn.dns_fallback(False, False, "utun5"), "proton")
+        self.assertEqual(sn.dns_fallback(True, False, None), "dhcp")
+        self.assertEqual(sn.dns_fallback(False, False, None), "wifi")
+
+    def test_address_events(self):
+        self.assertIsNone(sn.wifi_address_event("10.2.0.5", "10.2.0.5"))
+        self.assertEqual(sn.wifi_address_event("10.2.0.5", None), "lost")
+        self.assertEqual(sn.wifi_address_event(None, "10.2.0.5"), "back")
+        self.assertEqual(sn.wifi_address_event("10.2.0.5", "10.2.9.9"), "changed")
+
+    def run_watcher(self, ips):
+        """Runs the watcher loop once per entry in `ips` (Wi-Fi's address on that pass) with every
+        side effect faked, and returns (reload calls, dns_path of every config written)."""
+
+        class Done(BaseException):
+            pass
+
+        script = iter(ips)
+        state = {"ip": next(script)}
+
+        def next_pass(seconds):  # every pass of the loop ends in a sleep
+            try:
+                state["ip"] = next(script)
+            except StopIteration:
+                raise Done()
+
+        def iface_info(dev):
+            return {"exists": True, "active": True, "ipv4": state["ip"], "ipv6": []}
+
+        meta = {"shape": "S", "selectors": {}, "routes": {"steam": "wifi", "blocked": "wifi"}, "cell_dev": "en7"}
+        written = []
+
+        def write_config(settings_, **kw):
+            written.append(kw["dns_path"])
+            return True, "OK", meta
+
+        reloads = mock.Mock(return_value=True)
+        fakes = {
+            "read_mode": lambda: {"sig": "cell=- proton=- dns=wifi", "shape": "S", "dns": "wifi"},
+            "load_settings": lambda: settings(learn_blocked=False),
+            "detect_interfaces": lambda s: ("en0", "en7", "iPhone USB"),
+            "cell_link_up": lambda dev: False,
+            "detect_proton": lambda: None,
+            "iface_info": iface_info,
+            "pid_alive": lambda pid: True,
+            "rotate_log_if_big": lambda: None,
+            "fix_tether_sharing": lambda: [],
+            "pin_wifi_routes": lambda s, d: None,
+            "clash_get": lambda *a, **k: {"version": "1.14"},
+            "dns_through_tunnel_ok": lambda: state["ip"] is not None,
+            "wifi_doh_ok": lambda s, d: state["ip"] is not None,
+            "write_and_check_config": write_config,
+            "apply_selectors": lambda sel, port=9090: True,
+            "reload_singbox": reloads,
+            "write_mode": lambda m: None,
+            "refresh_resolver": lambda: True,
+            "append_splitnet_log": lambda m: None,
+            "LogTail": lambda: mock.Mock(read=lambda: b""),
+            "ResolverWatch": lambda: mock.Mock(stuck=lambda: False),
+        }
+        with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep", side_effect=next_pass), \
+                mock.patch.object(sn.signal, "signal"):
+            with self.assertRaises(Done):
+                sn.cmd_cell_watch(mock.Mock(pid=1234))
+        return reloads.call_count, written
+
+    def test_no_reloads_while_wifi_has_no_address_then_one_when_it_is_back(self):
+        # 2026-12-07 10:08-10:28: Wi-Fi lost its address. DNS was switched to a "dhcp" fallback
+        # (a reload, into a server that couldn't work either), then reloaded again on recovery.
+        reloads, written = self.run_watcher(["10.2.34.156"] * 3 + [None] * 40 + ["10.2.40.7"] * 12)
+        self.assertEqual(reloads, 1)
+        self.assertNotIn("dhcp", written)
+        self.assertEqual(written, ["wifi"])
+
+    def test_steady_wifi_never_reloads(self):
+        reloads, written = self.run_watcher(["10.2.34.156"] * 40)
+        self.assertEqual((reloads, written), (0, []))
+
+
+class PinnedCidrSettings(unittest.TestCase):
+    """wifi_pinned_cidrs: root turns them into routes that skip the tunnel, so only specific public
+    ranges are taken, and saving any other setting must not erase them (or keys SplitNet doesn't know)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patches = mock.patch.multiple(
+            sn, CONFIG_DIR=self.tmp, CUSTOM_APPS_PATH=self.tmp / "custom-apps.json",
+            SECRET_PATH=self.tmp / "secret", RUNTIME_DIR=self.tmp / "run", append_splitnet_log=lambda m: None)
+        patches.start()
+        self.addCleanup(patches.stop)
+        (self.tmp / "run").mkdir()
+
+    def test_parse(self):
+        ok, bad = sn.parse_pinned_cidrs(["160.79.104.0/23", "1.1.1.0/24", " 1.1.1.0/24", "8.8.0.0/16"])
+        self.assertEqual(ok, ["160.79.104.0/23", "1.1.1.0/24", "8.8.0.0/16"])
+        self.assertEqual(bad, [])
+        rejected = ["0.0.0.0/0", "8.0.0.0/8", "8.8.0.0/15", "10.0.0.0/24", "172.19.0.0/30", "192.168.1.0/24",
+                    "100.64.0.0/16", "224.0.0.0/24", "127.0.0.0/16", "1.1.1.1/24", "1.1.1.1", "-net",
+                    "1.1.1.0/24 -ifscope en0", "::/0", "2606:4700::/32", 5, None, "1.1.1.0/33", "300.1.1.0/24"]
+        ok, bad = sn.parse_pinned_cidrs(rejected)
+        self.assertEqual(ok, [])
+        self.assertEqual(len(bad), len(rejected), bad)
+        self.assertIn("too broad", " ".join(bad))
+        self.assertEqual(sn.parse_pinned_cidrs("1.1.1.0/24")[0], [])  # not a list
+        many = [f"1.1.{i}.0/24" for i in range(40)]
+        self.assertEqual(len(sn.parse_pinned_cidrs(many)[0]), sn.MAX_PINNED_CIDRS)
+
+    def write(self, data):
+        sn.CUSTOM_APPS_PATH.write_text(json.dumps(data))
+
+    def test_loaded_and_used_by_the_tunnel(self):
+        self.write({"wifi_pinned_cidrs": ["1.1.1.0/24", "10.0.0.0/8"]})
+        s = sn.load_settings()
+        self.assertEqual(s["wifi_pinned_cidrs"], ["1.1.1.0/24"])
+        self.assertEqual(len(s["wifi_pinned_cidrs_ignored"]), 1)
+        self.assertEqual(sn.pinned_cidrs(s), ["160.79.104.0/23", "1.1.1.0/24"])
+        # A settings dict that skipped load_settings is checked again before it reaches the routes.
+        self.assertEqual(sn.pinned_cidrs({"wifi_pinned_cidrs": ["0.0.0.0/1"]}), ["160.79.104.0/23"])
+
+    def test_saving_other_settings_keeps_them(self):
+        original = {"nextdns_id": "abc123", "wifi_pinned_cidrs": ["1.1.1.0/24", "10.0.0.0/8"],
+                    "a_future_key": {"x": 1}, "extra_domain_suffixes": []}
+        self.write(original)
+        with mock.patch.object(sn, "write_and_check_config", return_value=(True, "", {})), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sn.cmd_add_domain(mock.Mock(domain="Example.com"))
+        saved = json.loads(sn.CUSTOM_APPS_PATH.read_text())
+        self.assertEqual(saved, dict(original, extra_domain_suffixes=["example.com"]))
+        self.assertEqual(stat_mode(sn.CUSTOM_APPS_PATH), 0o600)
+
+    def test_status_reports_ignored_entries(self):
+        snap, _ = PeriodicChecks.snapshot(self, settings_over={"wifi_pinned_cidrs_ignored": ["8.0.0.0/8 (too broad)"]})
+        self.assertIn("wifi_pinned_cidrs: ignoring 8.0.0.0/8 (too broad)", snap["issues"])
+
+    def fake_routes(self, routes):
+        calls = []
+
+        def run(cmd, timeout=None):
+            calls.append(cmd)
+            out = ""
+            if cmd[:4] == ["/sbin/route", "-n", "get", "-ifscope"]:
+                out = "gateway: 192.0.2.1\ninterface: en0\n"
+            elif cmd[:3] == ["/sbin/route", "-n", "get"]:
+                net = cmd[3]
+                out = (f"destination: {net}\ngateway: 192.0.2.1\ninterface: {routes[net]}\n" if net in routes
+                       else "destination: default\ngateway: 192.0.2.1\ninterface: utun19\n")
+            elif cmd[2] == "add":
+                routes[cmd[4].partition("/")[0]] = "en0"
+            elif cmd[2] == "delete":
+                routes.pop(cmd[4].partition("/")[0], None)
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        return run, calls
+
+    def test_removed_ranges_are_unpinned(self):
+        routes = {}
+        run, calls = self.fake_routes(routes)
+        with mock.patch.object(sn, "run", run):
+            sn.pin_wifi_routes(settings(wifi_pinned_cidrs=["1.1.1.0/24", "8.8.8.0/24"]), "en0")
+            self.assertEqual(set(routes), {"160.79.104.0", "1.1.1.0", "8.8.8.0"})
+            sn.pin_wifi_routes(settings(wifi_pinned_cidrs=["8.8.8.0/24"]), "en0")  # 1.1.1.0/24 removed live
+            self.assertEqual(set(routes), {"160.79.104.0", "8.8.8.0"})
+            sn.pin_wifi_routes(settings(wifi_pinned_cidrs=["8.8.8.0/24"]), "en0")
+            self.assertEqual(set(routes), {"160.79.104.0", "8.8.8.0"})
+            # Removed from the settings and then SplitNet stopped: still unpinned.
+            sn.unpin_wifi_routes(settings())
+            self.assertEqual(routes, {})
+        self.assertFalse(sn.pinned_record_path().exists())
+
+
+def stat_mode(path):
+    return os.stat(path).st_mode & 0o777
+
+
+class PrivateFiles(unittest.TestCase):
+    """The log, learned list and probe cache record browsing: only root and the owner may read them."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.me = __import__("pwd").getpwuid(os.getuid()).pw_name
+        p = mock.patch.object(sn, "OWNER_USER", self.me)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_state_dir_closed_except_to_the_owner(self):
+        d = self.tmp / "state"
+        d.mkdir(mode=0o755)
+        (d / "splitnet.log").write_text("old\n")
+        subprocess.run(["/bin/chmod", "+a", "everyone allow list,search", str(d)], check=True)
+        self.assertIsNone(sn.secure_state_dir(d))
+        self.assertEqual(stat_mode(d), 0o700)
+        self.assertEqual(sn.dir_acl(d), [f"user:{self.me} {sn.STATE_DIR_ACE}"])  # the stray entry is gone
+        self.assertIsNone(sn.secure_state_dir(d))  # again: still exactly one entry
+        self.assertEqual(sn.dir_acl(d), [f"user:{self.me} {sn.STATE_DIR_ACE}"])
+        self.assertEqual((d / "splitnet.log").read_text(), "old\n")  # still readable by the owner
+
+    def test_hard_links_from_before_stop_seeing_the_log(self):
+        d = self.tmp / "state"
+        d.mkdir()
+        log = d / "splitnet.log"
+        log.write_text("before\n")
+        outside = self.tmp / "copy-someone-kept"
+        os.link(log, outside)
+        self.assertIsNone(sn.secure_state_dir(d))
+        with open(log, "a") as f:
+            f.write("after\n")
+        self.assertEqual(outside.read_text(), "before\n")
+        self.assertEqual(log.read_text(), "before\nafter\n")
+        self.assertEqual(os.stat(log).st_nlink, 1)
+
+    def test_probe_cache_is_root_only_and_user_folder_closed(self):
+        p = self.tmp / "probe-cache.json"
+        sn._save_json(p, {"a": 1}, 0o600)
+        self.assertEqual(stat_mode(p), 0o600)
+        sn._save_json(p, {"a": 2})
+        self.assertEqual(stat_mode(p), 0o644)
+        cfg = self.tmp / "cfg"
+        cfg.mkdir(mode=0o755)
+        with mock.patch.multiple(sn, CONFIG_DIR=cfg, SECRET_PATH=cfg / "secret", CUSTOM_APPS_PATH=cfg / "c.json"):
+            sn.ensure_dirs()
+        self.assertEqual(stat_mode(cfg), 0o700)
+        self.assertEqual(stat_mode(cfg / "secret"), 0o600)
+
+    def test_start_and_install_restrict_the_state_dir(self):
+        src = (ROOT / "cli" / "splitnet").read_text()
+        start = src[src.index("def cmd_start"):src.index("def ", src.index("def cmd_start") + 10)]
+        install = src[src.index("def cmd_install_helper"):src.index("def cmd_uninstall_helper")]
+        self.assertIn("secure_state_dir()", start)
+        self.assertIn("secure_state_dir()", install)
+
+
+@unittest.skipUnless(SING_BOX, "sing-box not installed")
+class LearnerSkipsListedSites(unittest.TestCase):
+    """A probe is a TLS handshake over Wi-Fi: sites already on a list must never get one."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        src = self.tmp / "games.json"
+        src.write_text(json.dumps({"version": 1, "rules": [{
+            "domain": ["steampipe.akamaized.net"],
+            "domain_suffix": ["speedrun.com", ".subonly.example"],
+            "domain_keyword": ["steamchina"],
+            "domain_regex": [r"^cdn\d+\.games\.example$"],
+        }]}))
+        res = subprocess.run([SING_BOX, "rule-set", "compile", "-o", str(self.tmp / "geo-games.srs"), str(src)],
+                             capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        patches = [mock.patch.object(sn, "rules_dir", lambda: self.tmp),
+                   mock.patch.object(sn, "SING_BOX_BIN", SING_BOX),
+                   mock.patch.object(sn, "append_splitnet_log", lambda m: None)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.learner = sn.SophosLearner.__new__(sn.SophosLearner)  # without reading the real cache files
+        self.learner.db, self.learner.cache = {}, {}
+        self.learner.rulesets = sn.RuleSetMatcher()
+        self.learner.pool = sn.concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self.addCleanup(self.learner.pool.shutdown)
+
+    def test_matcher(self):
+        paths = [self.tmp / "geo-games.srs"]
+        m = self.learner.rulesets
+        for host in ("steampipe.akamaized.net", "speedrun.com", "www.speedrun.com", "a.subonly.example",
+                     "store.steamchina.com", "cdn12.games.example"):
+            self.assertTrue(m.matches(host, paths), host)
+        for host in ("github.com", "subonly.example", "notspeedrun.com", "cdn.games.example"):
+            self.assertFalse(m.matches(host, paths), host)
+        self.assertFalse(m.matches("speedrun.com", [self.tmp / "missing.srs"]))
+
+    def test_known_follows_enabled_categories(self):
+        on = settings()
+        off = settings(categories={"games": False, "gambling": True, "streaming": True, "torrents": True})
+        self.assertTrue(self.learner.known("speedrun.com", on, "www.speedrun.com"))
+        self.assertTrue(self.learner.known("akamaized.net", on, "steampipe.akamaized.net"))  # by host
+        self.assertFalse(self.learner.known("speedrun.com", off, "www.speedrun.com"))
+
+    def test_listed_sites_are_never_probed(self):
+        self.learner.cache = {"steamconnecttest.com": {"v": "pending", "t": 0, "host": "steamchina.com", "ip": "192.0.2.9"}}
+        lookups = {"www.speedrun.com": "192.0.2.1", "steampipe.akamaized.net": "192.0.2.2",
+                   "cdn7.games.example": "192.0.2.3", "unlisted.example": "192.0.2.4"}
+        probed = []
+
+        def tls_probe(host, ip, iface, timeout=4.0):
+            probed.append((host, iface))
+            return "open"
+
+        with mock.patch.object(self.learner, "new_lookups", return_value=lookups), \
+                mock.patch.object(sn, "tls_probe", tls_probe), mock.patch.object(sn, "_save_json"):
+            self.learner.step(settings(), "en0", ["en7"])
+        self.assertEqual(probed, [("unlisted.example", "en0")])
+        self.assertNotIn("steamconnecttest.com", self.learner.cache)  # pending re-check dropped
+
+    def test_steampipe_is_a_steam_domain(self):
+        self.assertIn("steampipe.akamaized.net", sn.DEFAULT_STEAM_DOMAINS)
+
+
+APP_SRC = (ROOT / "menubar" / "SplitNetApp.swift").read_text()
+
+
+def swift_func(src, signature):
+    """The source of one Swift function or type, from its signature line to its closing brace."""
+    start = src.index(signature)
+    line_start = src.rindex("\n", 0, start) + 1
+    indent = start - line_start
+    end = src.index("\n" + " " * indent + "}\n", start)
+    return src[line_start:end + indent + 2]
+
+
+class MenuBarIdle(unittest.TestCase):
+    """The menu bar app must not pile up work or render while its popover is closed."""
+
+    def test_one_refresh_at_a_time(self):
+        body = swift_func(APP_SRC, "func refreshFastStats(")
+        self.assertIn("if fastStatsInFlight { return }", body)
+        self.assertLess(body.index("if fastStatsInFlight { return }"), body.index("pollQueue.async"))
+        self.assertIn("self.fastStatsInFlight = false", body)
+
+    def test_popover_content_exists_only_while_open(self):
+        launch = swift_func(APP_SRC, "func applicationDidFinishLaunching(")
+        self.assertNotIn("NSHostingController", launch)
+        self.assertIn("popover.contentViewController = nil", swift_func(APP_SRC, "func popoverDidClose("))
+        self.assertNotIn("popover.show(", APP_SRC.replace(swift_func(APP_SRC, "private func showPopover("), ""))
+
+    def test_pulse_animation_cannot_stack(self):
+        self.assertEqual(APP_SRC.count(".repeatForever("), 1)
+        ring = swift_func(APP_SRC, "private struct PulseRing")
+        self.assertIn(".repeatForever(", ring)
+        self.assertNotIn("onChange", swift_func(APP_SRC, "struct LivePulseDot"))
+
+    @unittest.skipUnless(shutil.which("xcrun"), "needs the Swift compiler")
+    def test_command_runner(self):
+        """The app's own runCmdExit, compiled: fast, keeps big output, cuts off a hung command."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        runner = swift_func(APP_SRC, "nonisolated static func runCmdExit(")
+        box = swift_func(APP_SRC, "private final class OutputBox")
+        main = r'''
+import Foundation
+func ms(_ s: Date) -> Int { Int(Date().timeIntervalSince(s) * 1000) }
+DispatchQueue.global().async {
+    var s = Date(); var r = runCmdExit("/usr/bin/true", [], timeout: 2); let fast = ms(s)
+    s = Date(); r = runCmdExit("/bin/sh", ["-c", "head -c 300000 /dev/zero | tr '\\0' x"], timeout: 5)
+    let big = r.output.utf8.count; let bigMs = ms(s)
+    s = Date(); r = runCmdExit("/bin/sleep", ["10"], timeout: 1)
+    print(fast, big, bigMs, ms(s), r.code)
+    exit(0)
+}
+dispatchMain()
+'''
+        src = "import Foundation\n" + runner.replace("nonisolated static func", "func") + "\n" \
+              + box.replace("private final class", "final class") + main
+        (tmp / "t.swift").write_text(src)
+        build = subprocess.run(["xcrun", "swiftc", "-O", "-o", str(tmp / "t"), str(tmp / "t.swift")],
+                               capture_output=True, text=True, timeout=300)
+        self.assertEqual(build.returncode, 0, build.stderr[-2000:])
+        out = subprocess.run([str(tmp / "t")], capture_output=True, text=True, timeout=30).stdout.split()
+        fast, big, big_ms, hung_ms, code = map(int, out)
+        self.assertLess(fast, 60)             # was ~110 ms per command (40 ms polling plus a late exit)
+        self.assertEqual(big, 300000)         # more than the pipe holds, and none lost
+        self.assertLess(big_ms, 2000)         # before: blocked on the full pipe until its timeout
+        self.assertTrue(900 <= hung_ms < 3000, hung_ms)
+        self.assertNotEqual(code, 0)
+
+
+class PeriodicChecks(unittest.TestCase):
+    """The app runs `json --checks` every 30 s. Nothing in it may name Steam to the Wi-Fi."""
+
+    def snapshot(self, settings_over=None, **kw):
+        probes = []
+
+        def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
+            probes.append((url, iface))
+            return True, "200", 5
+
+        fakes = {
+            "load_settings": lambda: settings(**(settings_over or {})),
+            "detect_interfaces": lambda s: ("en0", "en7", "iPhone USB"),
+            "singbox_pid": lambda: None,
+            "net_bytes": lambda: {},
+            "iface_info": lambda dev: {"exists": True, "active": True, "ipv4": "192.0.2.5", "ipv6": []},
+            "has_ifscope_default": lambda dev: True,
+            "service_order_list": lambda: [],
+            "nextdns_app_status": lambda: "Connected",
+            "tether_conflicts": lambda: [],
+            "detect_proton": lambda: None,
+            "learned_sites": lambda: {},
+            "get_dhcp_dns": lambda dev: ["192.0.2.53"],
+            "curl_probe": curl_probe,
+            "ping_probe": lambda *a, **k: {"ok": True, "loss_pct": 0.0, "detail": "ok"},
+            "test_udp_dns": lambda *a, **k: (True, "ok"),
+            "test_nextdns_live": lambda *a, **k: {"ok": True, "data": {}},
+            "helper_passwordless_ready": lambda: False,
+            "helper_is_current": lambda: False,
+            "primary_default_dev": lambda: "en0",
+            "recent_log_issues": lambda n=8: [],
+        }
+        with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"):
+            snap = sn.gather_snapshot(run_network_checks=True, **kw)
+        return snap, probes
+
+    def test_periodic_checks_never_ask_steam_over_wifi(self):
+        snap, probes = self.snapshot()
+        self.assertNotIn("steam_wifi", snap["checks"])
+        self.assertIn("steam_cell", snap["checks"])  # Steam over the phone is still checked
+        self.assertFalse([p for p in probes if "steam" in p[0] and p[1] == "en0"], probes)
+
+    def test_steam_over_wifi_only_when_asked(self):
+        snap, probes = self.snapshot(steam_wifi_probe=True)
+        self.assertIn(("https://store.steampowered.com", "en0"), probes)
+        self.assertIn("steam_wifi", snap["checks"])
+
+    def test_cli_flag(self):
+        with mock.patch.object(sn, "gather_snapshot", return_value={}) as g, \
+                mock.patch.object(sn.sys, "argv", ["splitnet", "json", "--checks"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sn.main()
+        g.assert_called_once_with(run_network_checks=True, steam_wifi_probe=False)
+
+
+class RootHardening(unittest.TestCase):
+    """Passwordless root must never run, load or trust anything the user's account can change."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_root_uses_only_system_folders_and_its_own_files(self):
+        self.assertEqual(ROOT_PATH, "/usr/bin:/bin:/usr/sbin:/sbin")
+        self.assertTrue(rsn.AS_ROOT)
+        self.assertEqual(rsn.RUNTIME_DIR, rsn.HELPER_STATE_DIR)
+        self.assertEqual(rsn.state_dirs(), (rsn.HELPER_STATE_DIR,))
+        self.assertEqual(rsn.SING_BOX_BIN, "/usr/local/libexec/splitnet/sing-box")
+        self.assertEqual(rsn.DNS_KEEPER_BIN, rsn.HELPER_DNS_PATH)
+        with self.assertRaises(RuntimeError):
+            rsn.ensure_dirs()  # root never writes in the user's folder
+        self.assertIn("/opt/homebrew/bin", os.environ["PATH"].split(":"))  # the user's copy is unchanged
+
+    def test_root_reads_only_regular_files_the_user_owns(self):
+        f = self.tmp / "custom-apps.json"
+        f.write_text('{"proton": "off"}')
+        self.assertEqual(rsn.read_owner_file(f), '{"proton": "off"}')
+        link = self.tmp / "link.json"
+        link.symlink_to(f)
+        self.assertIsNone(rsn.read_owner_file(link))
+        with mock.patch.object(rsn, "OWNER_UID", os.getuid() + 1):
+            self.assertIsNone(rsn.read_owner_file(f))  # someone else's file
+        self.assertIsNone(rsn.read_owner_file(self.tmp))
+
+    def test_process_identity(self):
+        cfg = "/var/db/splitnet/config.json"
+        cases = [
+            ("sing-box", (0, f"/usr/local/libexec/splitnet/sing-box run -c {cfg}"), True),
+            ("sing-box", (0, f"/opt/homebrew/bin/sing-box run -c {cfg}"), True),  # started by an older helper
+            ("sing-box", (501, f"/opt/homebrew/bin/sing-box run -c {cfg}"), False),  # not root's
+            ("sing-box", (0, "/usr/sbin/sshd -i"), False),
+            ("cell-watch", (0, "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/"
+                               "Versions/3.9/Resources/Python.app/Contents/MacOS/Python -I "
+                               "/usr/local/libexec/splitnet-ctl cell-watch 52932"), True),
+            ("cell-watch", (0, "/usr/bin/vim cell-watch.txt"), False),
+            ("dns-keeper", (0, "/usr/local/libexec/splitnet-dns 52932 172.19.0.1 utun19 172.19.0.1"), True),
+            ("dns-keeper", (0, "/sbin/launchd"), False),
+        ]
+        for kind, info, want in cases:
+            with mock.patch.object(rsn, "process_args", return_value=info):
+                self.assertEqual(rsn.is_our_process(1234, kind), want, (kind, info))
+        with mock.patch.object(rsn, "process_args", return_value=None):
+            self.assertFalse(rsn.is_our_process(1234, "sing-box"))
+
+    def test_root_stop_signals_only_its_own_processes(self):
+        root_dir, user_dir = self.tmp / "root", self.tmp / "user"
+        root_dir.mkdir()
+        user_dir.mkdir()
+        (user_dir / "cell-watch.pid").write_text("4242\n")  # the user's folder: never read by root
+        (user_dir / "dns-keeper.pid").write_text("4243\n")
+        (root_dir / "cell-watch.pid").write_text("4244\n")
+        (root_dir / "dns-keeper.pid").write_text("4245\n")  # a PID now reused by another program
+        (root_dir / "sing-box.pid").write_text("4246\n")
+        procs = {
+            4242: (0, "python /usr/local/libexec/splitnet-ctl cell-watch 1"),
+            4243: (0, "/usr/local/libexec/splitnet-dns 1 172.19.0.1 utun19 172.19.0.1"),
+            4244: (0, "python -I /usr/local/libexec/splitnet-ctl cell-watch 4246"),
+            4245: (0, "/usr/sbin/sshd -i"),
+            4246: (0, f"/usr/local/libexec/splitnet/sing-box run -c {root_dir / 'config.json'}"),
+        }
+        signals = []
+
+        def kill(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError()  # gone at once
+            signals.append((pid, sig))
+
+        none = subprocess.CompletedProcess([], 1, "", "")
+        fakes = {
+            "HELPER_STATE_DIR": root_dir, "CONFIG_DIR": user_dir,
+            "process_args": lambda pid: procs.get(pid),
+            "run": lambda cmd, timeout=5.0: none,
+            "load_settings": lambda: settings(), "unpin_wifi_routes": lambda s: None,
+            "flush_system_dns": lambda: None, "run_as_owner": lambda cmd, timeout=5.0: none,
+        }
+        with mock.patch.multiple(rsn, **fakes), mock.patch.object(rsn.os, "kill", side_effect=kill), \
+                mock.patch.object(rsn.subprocess, "run", return_value=none):
+            rsn._stop_internal()
+        self.assertEqual(sorted(signals), [(4244, signal.SIGTERM), (4246, signal.SIGTERM)])
+        self.assertTrue((user_dir / "cell-watch.pid").exists())
+        self.assertEqual(sorted(p.name for p in root_dir.iterdir()), [])
+
+    def test_root_start_goes_through_the_helper(self):
+        out = io.StringIO()
+        with mock.patch.object(rsn, "helper_is_current", return_value=False), \
+                mock.patch.object(rsn.os, "execv") as ex, contextlib.redirect_stdout(out):
+            for cmd in ("start", "restart", "cell-watch"):
+                with self.assertRaises(SystemExit):
+                    rsn.root_guard(cmd, [cmd])
+            ex.assert_not_called()
+            rsn.root_guard("stop", ["stop"])  # one-shot, with a password: may run from the user's copy
+        with mock.patch.object(rsn, "helper_is_current", return_value=True), \
+                mock.patch.object(rsn.os, "execv") as ex:
+            rsn.root_guard("start", ["start"])
+            ex.assert_called_once_with("/usr/local/libexec/splitnet-ctl", ["/usr/local/libexec/splitnet-ctl", "start"])
+        self.assertEqual(rsn.self_command()[0], rsn.sys.executable)  # not the helper: the user's copy
+        with mock.patch.object(rsn, "IS_ROOT_HELPER", True):
+            self.assertEqual(rsn.self_command(), ["/usr/local/libexec/splitnet-ctl"])  # its #! line: -I
+
+    def test_sudo_prefers_the_helper(self):
+        helper = str(sn.HELPER_CTL_PATH)
+        with mock.patch.object(sn, "helper_is_current", return_value=True), \
+                mock.patch.object(sn, "helper_passwordless_ready", return_value=True), \
+                mock.patch.object(sn.os, "execv") as ex:
+            sn.require_sudo(["start"])
+            ex.assert_called_once_with("/usr/bin/sudo", ["/usr/bin/sudo", "-n", helper, "start"])
+        with mock.patch.object(sn, "helper_is_current", return_value=True), \
+                mock.patch.object(sn, "helper_passwordless_ready", return_value=False), \
+                mock.patch.object(sn.os, "execv") as ex:
+            sn.require_sudo(["fix-tether"])  # sudoers rule removed: still the helper, with a password
+            ex.assert_called_once_with("/usr/bin/sudo", ["/usr/bin/sudo", helper, "fix-tether"])
+        with mock.patch.object(sn, "helper_is_current", return_value=False), \
+                mock.patch.object(sn.os, "execv") as ex, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                sn.require_sudo(["start"])
+            ex.assert_not_called()
+            sn.require_sudo(["stop"])
+            ex.assert_called_once_with("/usr/bin/sudo", ["/usr/bin/sudo", str(sn._SCRIPT_PATH), "stop"])
+
+    def test_root_owned_checks(self):
+        self.assertIsNone(sn.root_owned_problem(Path("/usr/bin/true")))
+        mine = self.tmp / "x"
+        mine.write_text("")
+        self.assertIn("not owned by root", sn.root_owned_problem(mine))
+        brew = Path("/opt/homebrew/bin/python3")
+        if brew.exists():
+            self.assertIn("not owned by root", sn.root_python_problem(brew))
+
+    @unittest.skipUnless(sn.ROOT_PYTHON.exists(), "Apple's Command Line Tools Python is not installed")
+    def test_helper_runs_on_roots_python_in_isolated_mode(self):
+        self.assertIsNone(sn.root_python_problem())
+        src = sn.helper_source((ROOT / "cli" / "splitnet").read_text())
+        self.assertTrue(src.startswith("#!/Library/Developer/CommandLineTools/usr/bin/python3 -I\n"))
+        self.assertIn(f"DEFAULT_OWNER = {sn.OWNER_USER!r}", src)
+        helper = self.tmp / "splitnet-ctl"
+        helper.write_text(src)
+        helper.chmod(0o755)
+        # Without -I, the script's folder and PYTHONPATH come first, and this would run on `import json`.
+        (self.tmp / "json.py").write_text("raise SystemExit('planted module ran')\n")
+        env = dict(os.environ, PYTHONPATH=str(self.tmp), PYTHONSTARTUP=str(self.tmp / "json.py"))
+        res = subprocess.run([str(helper), "export-rules"], capture_output=True, text=True, cwd=self.tmp,
+                             env=env, timeout=60)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIsInstance(json.loads(res.stdout), dict)
 
 
 if __name__ == "__main__":

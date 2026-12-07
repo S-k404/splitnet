@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import ipaddress
 import json
 import os
 import plistlib
@@ -14,6 +15,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -23,14 +25,27 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
+AS_ROOT = os.geteuid() == 0
+# Root runs only root-owned programs: everything it calls by bare name must come from the system's
+# own folders, never from /opt/homebrew (owned by the user, so anything running as them could swap it).
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+if AS_ROOT:
+    os.environ["PATH"] = SYSTEM_PATH
+else:
+    os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v17"
+SPLITNET_BUILD = "2026-12-07-root-hardening-v18"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
+# Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
+HELPER_SINGBOX_PATH = Path("/usr/local/libexec/splitnet/sing-box")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
 SUDOERS_PATH = Path("/etc/sudoers.d/splitnet")
+# The helper runs on Apple's Python from the Command Line Tools: root-owned, unlike Homebrew's. -I
+# (isolated) ignores PYTHON* variables, the user's site-packages and the current folder.
+ROOT_PYTHON = Path("/Library/Developer/CommandLineTools/usr/bin/python3")
+HELPER_SHEBANG = f"#!{ROOT_PYTHON} -I"
 
 _SCRIPT_PATH = Path(__file__).resolve()
 _SCRIPT_STAT = _SCRIPT_PATH.stat()
@@ -46,8 +61,10 @@ OWNER_USER = _OWNER_PW.pw_name
 USER_HOME = Path(_OWNER_PW.pw_dir)
 
 CONFIG_DIR = USER_HOME / ".config" / "sing-box"
-IS_ROOT_HELPER = (os.geteuid() == 0 and _SCRIPT_PATH == HELPER_CTL_PATH)
-RUNTIME_DIR = HELPER_STATE_DIR if IS_ROOT_HELPER else CONFIG_DIR
+IS_ROOT_HELPER = (AS_ROOT and _SCRIPT_PATH == HELPER_CTL_PATH)
+# Root keeps its files in its own folder and never writes in the user's (a link there could point
+# anywhere); the user's copy keeps its own in the user's folder.
+RUNTIME_DIR = HELPER_STATE_DIR if AS_ROOT else CONFIG_DIR
 
 CONFIG_PATH = RUNTIME_DIR / "config.json"
 CUSTOM_APPS_PATH = CONFIG_DIR / "custom-apps.json"
@@ -59,8 +76,9 @@ MODE_PATH = RUNTIME_DIR / "mode"
 LOG_PATH = RUNTIME_DIR / "splitnet.log"
 RESTORE_NEXTDNS_PATH = RUNTIME_DIR / "restore_nextdns"
 USER_DNS_KEEPER = USER_HOME / ".local" / "libexec" / "splitnet-dns"
-DNS_KEEPER_BIN = HELPER_DNS_PATH if IS_ROOT_HELPER else USER_DNS_KEEPER
-SING_BOX_BIN = "/opt/homebrew/bin/sing-box" if os.geteuid() == 0 else (shutil.which("sing-box") or "/opt/homebrew/bin/sing-box")
+USER_SINGBOX_CANDIDATES = ("/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box")
+DNS_KEEPER_BIN = HELPER_DNS_PATH if AS_ROOT else USER_DNS_KEEPER
+SING_BOX_BIN = str(HELPER_SINGBOX_PATH) if AS_ROOT else (shutil.which("sing-box") or USER_SINGBOX_CANDIDATES[0])
 
 DEFAULT_STEAM_PROCESSES = [
     "steam",
@@ -97,6 +115,7 @@ DEFAULT_STEAM_DOMAINS = [
     "steamvideo-a.akamaihd.net",
     "steambroadcast.akamaized.net",
     "steambroadcastchat.akamaized.net",
+    "steampipe.akamaized.net",
 ]
 
 LOCAL_DOMAINS = [
@@ -136,27 +155,42 @@ def run(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
         return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout}s")
 
 
-def chown_to_owner(path: Path) -> None:
-    if os.geteuid() == 0 and path.exists():
-        try:
-            os.chown(path, OWNER_UID, _OWNER_PW.pw_gid)
-        except Exception:
-            pass
-
-
 def run_as_owner(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
-    if os.geteuid() == 0:
-        return run(["launchctl", "asuser", str(OWNER_UID), "sudo", "-u", OWNER_USER] + cmd, timeout=timeout)
+    if AS_ROOT:
+        return run(["/bin/launchctl", "asuser", str(OWNER_UID), "/usr/bin/sudo", "-u", OWNER_USER] + cmd, timeout=timeout)
     return run(cmd, timeout=timeout)
 
 
+def read_owner_file(path: Path, limit: int = 1 << 20) -> str | None:
+    """A file from the user's folder, or None. Never follows a link at the end of the path, and as
+    root only reads a regular file the user owns, so root can't be pointed at a file the user
+    couldn't read themselves (a link in the path still ends at a file of theirs)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit or (AS_ROOT and st.st_uid != OWNER_UID):
+            return None
+        return os.read(fd, limit).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def ensure_dirs() -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    chown_to_owner(CONFIG_DIR)
+    if AS_ROOT:
+        raise RuntimeError("Settings are changed without sudo (root never writes in your home folder).")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # macOS home folders let the staff group in, so other accounts could otherwise read the settings
+    # and any log kept here. This folder is the user's alone.
+    if stat.S_IMODE(CONFIG_DIR.stat().st_mode) != 0o700 and CONFIG_DIR.stat().st_uid == os.getuid():
+        CONFIG_DIR.chmod(0o700)
     if not SECRET_PATH.exists():
         SECRET_PATH.write_text(secrets.token_hex(16) + "\n")
         SECRET_PATH.chmod(0o600)
-        chown_to_owner(SECRET_PATH)
     if not CUSTOM_APPS_PATH.exists():
         CUSTOM_APPS_PATH.write_text(
             json.dumps(
@@ -173,17 +207,54 @@ def ensure_dirs() -> None:
             )
             + "\n"
         )
-        chown_to_owner(CUSTOM_APPS_PATH)
+
+
+# wifi_pinned_cidrs bypass the tunnel entirely, so whatever they cover skips every SplitNet rule
+# (blocked sites, Steam, DNS). Only specific public IPv4 ranges are taken.
+MIN_PINNED_PREFIX = 16
+MAX_PINNED_CIDRS = 32
+NON_PUBLIC_V4 = [ipaddress.IPv4Network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+)]
+
+
+def parse_pinned_cidrs(items: object) -> tuple[list[str], list[str]]:
+    """(ranges to pin, ignored entries with the reason). Accepts only exact IPv4 networks
+    ("160.79.104.0/23"), /16 or narrower, that are public: never a LAN, loopback, multicast or
+    SplitNet's own tunnel range."""
+    if not isinstance(items, list):
+        return [], ([f"{items!r} (not a list)"] if items not in (None, []) else [])
+    ok: list[str] = []
+    bad: list[str] = []
+    for x in items:
+        why = None
+        if not isinstance(x, str) or not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}/\d{1,2}", x.strip()):
+            why = "not an IPv4 range written like 160.79.104.0/23"
+        else:
+            try:
+                net = ipaddress.IPv4Network(x.strip(), strict=True)
+            except ValueError as e:
+                net, why = None, str(e)
+            if net is not None:
+                if net.prefixlen < MIN_PINNED_PREFIX:
+                    why = f"too broad: /{MIN_PINNED_PREFIX} or narrower only"
+                elif any(net.overlaps(n) for n in NON_PUBLIC_V4):
+                    why = "not a public range"
+                elif str(net) not in ok and len(ok) >= MAX_PINNED_CIDRS:
+                    why = f"more than {MAX_PINNED_CIDRS} ranges"
+                elif str(net) not in ok:
+                    ok.append(str(net))
+        if why:
+            bad.append(f"{str(x)[:60]} ({why})")
+    return ok, bad
 
 
 def load_settings() -> dict:
-    if not IS_ROOT_HELPER:
+    if not AS_ROOT:
         ensure_dirs()
-    if CUSTOM_APPS_PATH.is_symlink():
-        raise RuntimeError("Refusing symlink for custom-apps.json")
-    raw = json.loads(CUSTOM_APPS_PATH.read_text()) if CUSTOM_APPS_PATH.exists() else {}
-    if not isinstance(raw, dict):
-        raw = {}
+    raw = raw_settings()
 
     nd = str(raw.get("nextdns_id", "")).lstrip("/")
     if not re.fullmatch(r"[A-Za-z0-9]{4,16}", nd):
@@ -216,6 +287,8 @@ def load_settings() -> dict:
     if mode not in ("auto", "nextdns", "phone"):
         mode = "auto"
 
+    pins, pins_ignored = parse_pinned_cidrs(raw.get("wifi_pinned_cidrs", []))
+
     return {
         "nextdns_id": nd,
         "cellular_dns_mode": mode,
@@ -230,21 +303,45 @@ def load_settings() -> dict:
         "learn_blocked": bool(raw.get("learn_blocked", True)),
         "proton": "off" if raw.get("proton") == "off" else "auto",
         "proton_scope": "all" if raw.get("proton_scope") == "all" else "blocked",
+        "wifi_pinned_cidrs": pins,
+        "wifi_pinned_cidrs_ignored": pins_ignored,  # reported by status, never saved
     }
 
 
+def raw_settings() -> dict:
+    """custom-apps.json exactly as written, or {}."""
+    if CUSTOM_APPS_PATH.is_symlink():
+        raise RuntimeError("Refusing symlink for custom-apps.json")
+    text = read_owner_file(CUSTOM_APPS_PATH)
+    try:
+        raw = json.loads(text) if text else {}
+    except ValueError:
+        raise RuntimeError(f"{CUSTOM_APPS_PATH} is not valid JSON; fix or delete it")
+    return raw if isinstance(raw, dict) else {}
+
+
 def save_settings(data: dict) -> None:
+    """Writes back only the settings this command changed. Everything else in the file stays as the
+    user wrote it: keys SplitNet doesn't know, and values it ignores (so a typo isn't silently erased)."""
     ensure_dirs()
-    CUSTOM_APPS_PATH.write_text(json.dumps(data, indent=2) + "\n")
+    raw = raw_settings()
+    before = load_settings()
+    for k, v in data.items():
+        if k != "wifi_pinned_cidrs_ignored" and before.get(k) != v:
+            raw[k] = v
+    tmp = CUSTOM_APPS_PATH.with_name(f".{CUSTOM_APPS_PATH.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(raw, indent=2) + "\n")
+    os.replace(tmp, CUSTOM_APPS_PATH)
 
 
 def get_secret() -> str:
-    if not IS_ROOT_HELPER:
+    if not AS_ROOT:
         ensure_dirs()
-    if SECRET_PATH.exists() and not SECRET_PATH.is_symlink():
-        s = SECRET_PATH.read_text().strip()
-        if re.fullmatch(r"[A-Za-z0-9_-]{8,128}", s):
-            return s
+    s = (read_owner_file(SECRET_PATH, limit=4096) or "").strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{8,128}", s):
+        return s
     return secrets.token_hex(16)
 
 
@@ -339,7 +436,9 @@ def get_dhcp_dns(dev: str) -> list[str]:
                 cur_if = m.group(1)
     if cur_if == dev and cur_ns:
         return cur_ns
-    return ["45.90.28.0"]
+    # Nothing known (Wi-Fi has no address yet, or the network gave no DNS server). Return nothing
+    # rather than a guess: a guessed server would get lookups in plain text on port 53.
+    return []
 
 
 def get_dhcp_domain(dev: str) -> str | None:
@@ -598,7 +697,9 @@ PROTON_PLACEHOLDER = "utun250"
 
 
 def pinned_cidrs(settings: dict) -> list[str]:
-    return list(dict.fromkeys(DEFAULT_WIFI_PINNED_CIDRS + settings.get("wifi_pinned_cidrs", [])))
+    # Validated again here: settings dicts can come from anywhere, and these end up as root's routes.
+    extra, _ = parse_pinned_cidrs(settings.get("wifi_pinned_cidrs", []))
+    return list(dict.fromkeys(DEFAULT_WIFI_PINNED_CIDRS + extra))
 
 
 def default_dns_server(scutil_dns: str) -> str:
@@ -690,7 +791,9 @@ def build_config(
         proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
     proton_dev = proton_dev or None
     dhcp_dns = get_dhcp_dns(wifi_dev)
-    wifi_dns_ip = dhcp_dns[0]
+    wifi_dns_ip = dhcp_dns[0] if dhcp_dns else None
+    if dns_path == "dhcp" and not wifi_dns_ip:
+        dns_path = "wifi"  # no Wi-Fi DNS server to fall back to; stay on NextDNS
     dhcp_domain = get_dhcp_domain(wifi_dev)
     nextdns_ips = resolve_nextdns_ips(wifi_dev)
     phone_dns_list = get_scoped_dns(cell_dev) if cell_up else []
@@ -739,12 +842,18 @@ def build_config(
                 "path": f"/{nextdns_id}", "domain_resolver": "nextdns-hosts", "detour": via}
 
     dns_servers = [
-        {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53, "bind_interface": wifi_dev},
         {"tag": "nextdns-hosts", "type": "hosts", "predefined": {"dns.nextdns.io": nextdns_ips}},
         nextdns("nextdns", "dns-via"),
         nextdns("nextdns-steam", "steam-dns-via"),
         nextdns("nextdns-blocked", "blocked-dns-via"),
     ]
+    # The Wi-Fi's own DNS server answers captive-portal checks and local names. With none known,
+    # those go to NextDNS too (sing-box needs a real address for every server it is given).
+    local_dns = "nextdns"
+    if wifi_dns_ip:
+        dns_servers.insert(0, {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53,
+                               "bind_interface": wifi_dev})
+        local_dns = "wifi-dhcp"
     general_dns = "wifi-dhcp" if dns_path == "dhcp" else "nextdns"
     proton_bind = proton_dev or proton_iface or PROTON_PLACEHOLDER
     selectors = plan_selectors(settings, cell_up, proton_dev, dns_path)
@@ -771,8 +880,8 @@ def build_config(
     dns_rules: list[dict] = [
         {"domain_regex": [r"(^|\.)pc-printer-discovery\."], "action": "predefined", "rcode": "NXDOMAIN"},
         {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
-        {"domain": CAPTIVE_DOMAINS, "server": "wifi-dhcp"},
-        {"domain_suffix": local_suffixes, "server": "wifi-dhcp"},
+        {"domain": CAPTIVE_DOMAINS, "server": local_dns},
+        {"domain_suffix": local_suffixes, "server": local_dns},
     ]
     route_rules: list[dict] = [
         {"action": "sniff"},
@@ -866,8 +975,6 @@ def write_and_check_config(
 ) -> tuple[bool, str, dict]:
     """Writes the config only if sing-box accepts it, so a reload never picks up a broken file."""
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    if not IS_ROOT_HELPER:
-        chown_to_owner(RUNTIME_DIR)
     cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev,
                              dns_path=dns_path, proton_iface=proton_iface)
     tmp = CONFIG_PATH.with_name(".config.json.tmp")
@@ -878,45 +985,110 @@ def write_and_check_config(
         tmp.unlink(missing_ok=True)
         return False, (res.stderr or res.stdout).strip(), meta
     os.replace(tmp, CONFIG_PATH)
-    if not IS_ROOT_HELPER:
-        chown_to_owner(CONFIG_PATH)
-        for f in rules_dir().glob("*"):
-            chown_to_owner(f)
-        chown_to_owner(rules_dir())
     return True, "OK", meta
 
 
+def state_dirs() -> tuple[Path, ...]:
+    """Where SplitNet's runtime files (PIDs, mode) may be. Root trusts only its own folder: a file in
+    the user's folder could name any process for root to kill, or link to any file for it to delete."""
+    return (HELPER_STATE_DIR,) if AS_ROOT else (HELPER_STATE_DIR, CONFIG_DIR)
+
+
+STATE_DIR_ACE = "allow list,search,readattr,readextattr,readsecurity"
+
+
+def dir_acl(path: Path) -> list[str]:
+    out = run(["/bin/ls", "-lde", str(path)], timeout=3).stdout or ""
+    return [re.sub(r"^\s*\d+:\s*", "", line).strip() for line in out.splitlines()[1:] if re.match(r"\s*\d+:", line)]
+
+
+def secure_state_dir(path: Path | None = None) -> str | None:
+    """Root's runtime folder holds the log (every name looked up, and which app asked), the learned
+    list and the probe cache. It is closed to everyone but root, plus one ACL entry that lets the
+    owner list and open it, so `splitnet status` and the menu bar app still read the log and the
+    mode. Other accounts can't reach any file in it, whatever the file's mode. Returns a problem."""
+    path = path or HELPER_STATE_DIR
+    want = f"user:{OWNER_USER} {STATE_DIR_ACE}"
+    try:
+        os.chmod(path, 0o700)
+        if dir_acl(path) != [want]:
+            run(["/bin/chmod", "-N", str(path)], timeout=3)  # nothing but our one entry
+            run(["/bin/chmod", "+a", want, str(path)], timeout=3)
+        # A hard link made while the folder was open would keep getting new lines (the log is only
+        # ever appended to and truncated): give such files a new inode the old link can't follow.
+        for p in path.iterdir():
+            st = p.lstat()
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                tmp = p.with_name(f".{p.name}.relink")
+                tmp.unlink(missing_ok=True)
+                shutil.copy2(p, tmp)
+                os.replace(tmp, p)
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+    except OSError as e:
+        return f"could not restrict {path}: {e}"
+    if mode != 0o700 or dir_acl(path) != [want]:
+        return f"could not restrict {path} to root and {OWNER_USER} (mode {mode:o}, ACL {dir_acl(path)})"
+    return None
+
+
+def read_pid(path: Path) -> int | None:
+    try:
+        pid = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 1 else None
+
+
+def process_args(pid: int) -> tuple[int, str] | None:
+    """(uid, command line) of a running process, or None."""
+    res = run(["/bin/ps", "-p", str(pid), "-o", "uid=,args="], timeout=2.0)
+    parts = res.stdout.strip().split(None, 1) if res.returncode == 0 else []
+    if len(parts) != 2 or not parts[0].isdigit():
+        return None
+    return int(parts[0]), parts[1]
+
+
+def is_our_process(pid: int, kind: str) -> bool:
+    """Whether pid is SplitNet's sing-box, watcher or DNS keeper, checked before signalling it so a
+    stale or planted PID never hits another process. Root only touches processes root started."""
+    info = process_args(pid)
+    if info is None:
+        return False
+    uid, args = info
+    if AS_ROOT and uid != 0:
+        return False
+    if kind == "sing-box":
+        return any(re.search(r"(^|/)sing-box run -c " + re.escape(str(d / "config.json")) + "$", args)
+                   for d in state_dirs())
+    if kind == "cell-watch":
+        return re.search(r"splitnet(-ctl)? cell-watch \d+$", args) is not None
+    if kind == "dns-keeper":
+        return re.match(r"\S*/splitnet-dns \d+ ", args) is not None
+    return False
+
+
 def singbox_pid() -> int | None:
-    for ppath in (HELPER_STATE_DIR / "sing-box.pid", CONFIG_DIR / "sing-box.pid"):
-        if ppath.exists():
-            try:
-                pid = int(ppath.read_text().strip())
-                os.kill(pid, 0)
-                return pid
-            except (ValueError, ProcessLookupError, PermissionError):
-                try:
-                    pid = int(ppath.read_text().strip())
-                    chk = run(["ps", "-p", str(pid), "-o", "comm="])
-                    if chk.returncode == 0 and "sing-box" in chk.stdout:
-                        return pid
-                except Exception:
-                    pass
-    chk = run(["pgrep", "-x", "sing-box"])
-    if chk.returncode == 0 and chk.stdout.strip():
-        return int(chk.stdout.strip().splitlines()[0])
+    for d in state_dirs():
+        pid = read_pid(d / "sing-box.pid")
+        if pid and is_our_process(pid, "sing-box"):
+            return pid
+    chk = run(["/usr/bin/pgrep", "-x", "sing-box"])
+    for line in chk.stdout.split() if chk.returncode == 0 else []:
+        if line.isdigit() and is_our_process(int(line), "sing-box"):
+            return int(line)
     return None
 
 
 def active_log_path() -> Path:
     hlog = HELPER_STATE_DIR / "splitnet.log"
     ulog = CONFIG_DIR / "splitnet.log"
-    if hlog.exists() and (not ulog.exists() or hlog.stat().st_mtime >= ulog.stat().st_mtime):
+    if AS_ROOT or (hlog.exists() and (not ulog.exists() or hlog.stat().st_mtime >= ulog.stat().st_mtime)):
         return hlog
     return ulog
 
 
 def active_restore_paths() -> list[Path]:
-    return [HELPER_STATE_DIR / "restore_nextdns", CONFIG_DIR / "restore_nextdns"]
+    return [d / "restore_nextdns" for d in state_dirs()]
 
 
 def helper_build_tag(path: Path) -> str | None:
@@ -931,7 +1103,8 @@ def helper_build_tag(path: Path) -> str | None:
 
 
 def helper_is_current() -> bool:
-    return helper_build_tag(HELPER_CTL_PATH) == SPLITNET_BUILD and HELPER_DNS_PATH.exists()
+    return (helper_build_tag(HELPER_CTL_PATH) == SPLITNET_BUILD and HELPER_DNS_PATH.exists()
+            and HELPER_SINGBOX_PATH.exists())
 
 
 def helper_passwordless_ready() -> bool:
@@ -989,9 +1162,17 @@ def pin_wifi_routes(settings: dict, wifi_dev: str) -> None:
     tunnel and of Proton, so they keep working through SplitNet or Proton connecting and disconnecting.
     The route names the Wi-Fi interface itself (-ifp), so it stays on Wi-Fi even if a VPN claims the
     gateway's address (Proton's tunnel uses 10.2.0.x, which some Wi-Fi networks use too). Re-pinned
-    whenever the gateway changes or the route no longer leaves through Wi-Fi. Root only."""
+    whenever the gateway changes or the route no longer leaves through Wi-Fi. Ranges removed from the
+    settings since they were pinned are unpinned. Root only."""
+    want = pinned_cidrs(settings)
+    had = pinned_record()
+    for cidr in had:
+        if cidr not in want and delete_pinned_route(cidr):
+            append_splitnet_log(f"{cidr} no longer pinned to Wi-Fi (removed from wifi_pinned_cidrs)")
+    if had != want:
+        write_pinned_record(want)
     gw = wifi_gateway(wifi_dev)
-    for cidr in pinned_cidrs(settings):
+    for cidr in want:
         net, _, bits = cidr.partition("/")
         cur = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
         dest = re.search(r"destination:\s*(\S+)", cur)
@@ -1019,12 +1200,41 @@ def pin_wifi_routes(settings: dict, wifi_dev: str) -> None:
             )
 
 
+def pinned_record_path() -> Path:
+    return RUNTIME_DIR / "pinned-cidrs.json"
+
+
+def pinned_record() -> list[str]:
+    """The ranges pin_wifi_routes last pinned (kept with root's runtime files)."""
+    try:
+        data = json.loads(pinned_record_path().read_text())
+    except (OSError, ValueError):
+        return []
+    return parse_pinned_cidrs(data.get("pinned") if isinstance(data, dict) else None)[0]
+
+
+def write_pinned_record(cidrs: list[str]) -> None:
+    try:
+        _save_json(pinned_record_path(), {"pinned": cidrs})
+    except OSError as e:
+        append_splitnet_log(f"could not record the pinned ranges: {e}")
+
+
+def delete_pinned_route(cidr: str) -> bool:
+    net = cidr.partition("/")[0]
+    cur = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
+    if re.search(r"destination:\s*" + re.escape(net) + r"\b", cur):
+        return run(["/sbin/route", "-n", "delete", "-net", cidr], timeout=2.0).returncode == 0
+    return False
+
+
 def unpin_wifi_routes(settings: dict) -> None:
-    for cidr in pinned_cidrs(settings):
-        net = cidr.partition("/")[0]
-        cur = run(["/sbin/route", "-n", "get", net], timeout=2.0).stdout or ""
-        if re.search(r"destination:\s*" + re.escape(net) + r"\b", cur):
-            run(["/sbin/route", "-n", "delete", "-net", cidr], timeout=2.0)
+    for cidr in dict.fromkeys(pinned_cidrs(settings) + pinned_record()):
+        delete_pinned_route(cidr)
+    try:
+        pinned_record_path().unlink()
+    except OSError:
+        pass
 
 
 def net_bytes() -> dict[str, tuple[int, int]]:
@@ -1248,11 +1458,45 @@ def recent_log_issues(limit: int = 8) -> list[str]:
     return issues[-limit:]
 
 
+# Commands that leave root processes running (sing-box, the watcher, which restarts SplitNet by
+# itself). Root runs these only from the root-owned helper, never from a copy the user can edit:
+# otherwise anything running as the user could change the code root runs next.
+HELPER_ONLY = ("start", "restart", "cell-watch")
+HELPER_MISSING = "The root helper is missing or out of date. Install it once with: splitnet install-helper"
+
+
 def require_sudo(args: list[str]) -> None:
-    if os.geteuid() != 0:
-        if args and args[0] in ("start", "stop", "restart") and helper_passwordless_ready() and helper_is_current():
-            os.execvp("sudo", ["sudo", "-n", str(HELPER_CTL_PATH)] + args)
-        os.execvp("sudo", ["sudo", str(Path(__file__).resolve())] + args)
+    """Re-runs this command as root, through the helper whenever it is installed and current
+    (without a password if sudoers allows it, else with one)."""
+    if AS_ROOT:
+        return
+    if helper_is_current():
+        sudo = ["/usr/bin/sudo", "-n"] if helper_passwordless_ready() else ["/usr/bin/sudo"]
+        os.execv("/usr/bin/sudo", sudo + [str(HELPER_CTL_PATH)] + args)
+    elif args and args[0] in HELPER_ONLY:
+        print(c(HELPER_MISSING, RED))
+        sys.exit(1)
+    else:
+        os.execv("/usr/bin/sudo", ["/usr/bin/sudo", str(_SCRIPT_PATH)] + args)
+
+
+def root_guard(cmd: str, argv: list[str]) -> None:
+    """`sudo splitnet start` (root running the user's copy) hands over to the helper, or stops."""
+    if not AS_ROOT or IS_ROOT_HELPER or cmd not in HELPER_ONLY:
+        return
+    if helper_is_current():
+        os.execv(str(HELPER_CTL_PATH), [str(HELPER_CTL_PATH)] + argv)
+    else:
+        print(c(HELPER_MISSING, RED))
+        sys.exit(1)
+
+
+def self_command() -> list[str]:
+    """How SplitNet runs itself again (the watcher, a restart). The helper goes through its own #!
+    line, so it is always the root-owned interpreter in isolated mode."""
+    if IS_ROOT_HELPER:
+        return [str(HELPER_CTL_PATH)]
+    return [sys.executable, str(_SCRIPT_PATH)]
 
 
 def write_mode(mode: dict | str) -> None:
@@ -1262,14 +1506,12 @@ def write_mode(mode: dict | str) -> None:
         data = dict(data, updated=int(time.time()))
         MODE_PATH.write_text(json.dumps(data) + "\n")
         MODE_PATH.chmod(0o644)
-        if not IS_ROOT_HELPER:
-            chown_to_owner(MODE_PATH)
     except Exception:
         pass
 
 
 def read_mode() -> dict | None:
-    for mpath in (HELPER_STATE_DIR / "mode", CONFIG_DIR / "mode"):
+    for mpath in (d / "mode" for d in state_dirs()):
         try:
             txt = mpath.read_text().strip()
         except Exception:
@@ -1436,15 +1678,18 @@ def _load_json(path: Path) -> dict:
         return {}
 
 
-def _save_json(path: Path, data: dict) -> None:
+def _save_json(path: Path, data: dict, mode: int = 0o644) -> None:
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
-    tmp.chmod(0o644)
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
 def learned_sites() -> dict:
-    for p in (HELPER_STATE_DIR / "learned-db.json", CONFIG_DIR / "learned-db.json"):
+    for p in (d / "learned-db.json" for d in state_dirs()):
         if p.exists():
             return _load_json(p)
     return {}
@@ -1457,6 +1702,76 @@ def publish_learned(db: dict, settings: dict) -> None:
     write_source_ruleset(rules_dir() / "learned.json", keep)
 
 
+class RuleSetMatcher:
+    """Matches hosts against the downloaded category lists (.srs). sing-box keeps them in a binary
+    format, so each is decompiled once (and again when it changes) and matched here. The lists use
+    exact names, suffixes (a leading dot means subdomains only), keywords and regexes."""
+
+    def __init__(self) -> None:
+        self.sets: dict[str, tuple[float, dict]] = {}
+
+    def load(self, path: Path) -> dict:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return {}
+        cached = self.sets.get(str(path))
+        if cached and cached[0] == mtime:
+            return cached[1]
+        out = path.with_name(f".{path.name}.decompiled.json")
+        res = run([SING_BOX_BIN, "rule-set", "decompile", "-o", str(out), str(path)], timeout=15)
+        try:
+            data = json.loads(out.read_text()) if res.returncode == 0 else {}
+        except (OSError, ValueError):
+            data = {}
+        finally:
+            out.unlink(missing_ok=True)
+        def items(rule: dict, field: str) -> list[str]:
+            v = rule.get(field)  # sing-box writes a one-item list as a plain string
+            v = [v] if isinstance(v, str) else (v if isinstance(v, list) else [])
+            return [x for x in v if isinstance(x, str) and x]
+
+        m: dict = {"domain": set(), "suffix": set(), "subdomain": set(), "keyword": [], "regex": []}
+        for rule in data.get("rules", []) if isinstance(data, dict) else []:
+            if not isinstance(rule, dict) or rule.get("invert") or rule.get("type") == "logical":
+                continue
+            m["domain"].update(d.lower() for d in items(rule, "domain"))
+            for s in items(rule, "domain_suffix"):
+                s = s.lower()
+                (m["subdomain"] if s.startswith(".") else m["suffix"]).add(s.lstrip("."))
+            m["keyword"].extend(k.lower() for k in items(rule, "domain_keyword"))
+            for rx in items(rule, "domain_regex"):
+                try:
+                    m["regex"].append(re.compile(rx))
+                except re.error:
+                    pass  # Go syntax Python lacks; that pattern just never matches here
+        if res.returncode != 0:
+            append_splitnet_log(f"rule set {path.name}: can't read it ({(res.stderr or '').strip()[:120]})")
+        self.sets[str(path)] = (mtime, m)
+        return m
+
+    def matches(self, host: str, paths: list[Path]) -> bool:
+        host = host.lower().rstrip(".")
+        labels = host.split(".")
+        parents = [".".join(labels[i:]) for i in range(1, len(labels))]
+        for path in paths:
+            m = self.load(path)
+            if not m:
+                continue
+            if host in m["domain"] or host in m["suffix"]:
+                return True
+            if any(p in m["suffix"] or p in m["subdomain"] for p in parents):
+                return True
+            if any(k in host for k in m["keyword"]) or any(rx.search(host) for rx in m["regex"]):
+                return True
+        return False
+
+
+def enabled_ruleset_paths(settings: dict) -> list[Path]:
+    cats = enabled_categories(settings)
+    return [rules_dir() / f"{tag}.srs" for tag, (cat, _) in CATEGORY_RULESETS.items() if cat in cats]
+
+
 class SophosLearner:
     OPEN_TTL = 3 * 24 * 3600
     ERROR_TTL = 6 * 3600
@@ -1466,6 +1781,7 @@ class SophosLearner:
         self.cache = _load_json(PROBE_CACHE)
         self.db = _load_json(LEARNED_DB)
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        self.rulesets = RuleSetMatcher()
 
     def new_lookups(self) -> dict[str, str]:
         """Hosts sing-box resolved since last time, from its log: {host: ip}."""
@@ -1486,7 +1802,9 @@ class SophosLearner:
             out[m.group(1).lower()] = m.group(2)
         return out
 
-    def known(self, key: str, settings: dict) -> bool:
+    def known(self, key: str, settings: dict, host: str | None = None) -> bool:
+        """Already routed, or never to be learned. Such sites are never probed: a probe is a TLS
+        handshake over Wi-Fi, which shows the name to the Wi-Fi's firewall."""
         lists = (
             DEFAULT_STEAM_DOMAINS,
             settings.get("extra_domain_suffixes", []),
@@ -1495,7 +1813,11 @@ class SophosLearner:
             NEVER_LEARN,
             list(self.db),
         )
-        return any(key == d or key.endswith("." + d) for lst in lists for d in lst)
+        names = [n for n in (key, host) if n]
+        if any(n == d or n.endswith("." + d) for n in names for lst in lists for d in lst):
+            return True
+        paths = enabled_ruleset_paths(settings)
+        return any(self.rulesets.matches(n, paths) for n in names)
 
     def step(self, settings: dict, wifi_dev: str, alt_devs: list[str]) -> list[str]:
         """Probe up to 12 new sites. Returns domains learned in this step."""
@@ -1505,7 +1827,7 @@ class SophosLearner:
             if "." not in host or host.endswith((".local", ".arpa", ".internal", ".lan")):
                 continue
             key = site_key(host)
-            if key in todo or self.known(key, settings):
+            if key in todo or self.known(key, settings, host):
                 continue
             c = self.cache.get(key)
             if c:
@@ -1519,6 +1841,9 @@ class SophosLearner:
         if alt_devs:
             for key, c in list(self.cache.items()):
                 if c.get("v") == "pending" and key not in todo and c.get("host") and c.get("ip"):
+                    if self.known(key, settings, c["host"]):
+                        self.cache.pop(key, None)  # routed meanwhile (a list changed): no probe needed
+                        continue
                     todo[key] = (c["host"], c["ip"])
         learned = []
         items = list(todo.items())[:12]
@@ -1546,7 +1871,7 @@ class SophosLearner:
             publish_learned(self.db, settings)
             append_splitnet_log(f"learned Sophos-blocked sites (now via cellular/Proton): {', '.join(sorted(learned))}")
         if items:
-            _save_json(PROBE_CACHE, self.cache)
+            _save_json(PROBE_CACHE, self.cache, 0o600)  # only root reads it
         return learned
 
 
@@ -1563,6 +1888,26 @@ def wifi_doh_ok(settings: dict, wifi_dev: str) -> bool:
         timeout=6,
     )
     return res.returncode == 0 and res.stdout.strip() == "200"
+
+
+def dns_fallback(wifi_up: bool, cell_up: bool, proton_dev: str | None) -> str:
+    """Where general DNS goes when NextDNS can't be reached over Wi-Fi. With no other link and no
+    Wi-Fi address either, nothing can answer: stay on "wifi", so DNS works the moment Wi-Fi is back
+    instead of first reloading sing-box into a fallback whose server couldn't even be looked up."""
+    if cell_up:
+        return "cellular"
+    if proton_dev:
+        return "proton"
+    return "dhcp" if wifi_up else "wifi"
+
+
+def wifi_address_event(before: str | None, now: str | None) -> str | None:
+    """'lost', 'back' or 'changed' when Wi-Fi's IPv4 address went away, came back or changed."""
+    if before == now:
+        return None
+    if now is None:
+        return "lost"
+    return "back" if before is None else "changed"
 
 
 def pid_alive(pid: int) -> bool:
@@ -1700,7 +2045,7 @@ def supervise_restart(reason: str) -> None:
         except Exception as e:
             append_splitnet_log(f"watch: cleanup before restart failed: {e}")
         WATCH_PID_PATH.write_text(f"{os.getpid()}\n")
-        res = run([sys.executable, str(_SCRIPT_PATH), "start"], timeout=120)
+        res = run(self_command() + ["start"], timeout=120)
         if res.returncode == 0 and singbox_pid() is not None:
             append_splitnet_log("restarted after sing-box stopped unexpectedly")
             return
@@ -1742,12 +2087,15 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGTERM, on_term)
     dns_flush_due, last_dns_flush = False, 0.0
+    wifi_ip: str | None = None
+    force_reload = False
+    first_pass = True
     while True:
         if not pid_alive(pid):
             resolver.close()
             supervise_restart("stopped unexpectedly")
             if learner is not None:
-                _save_json(PROBE_CACHE, learner.cache)
+                _save_json(PROBE_CACHE, learner.cache, 0o600)
             return 0
         tick += 1
         rotate_log_if_big()
@@ -1757,10 +2105,27 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
             cell_up = cell_link_up(cell_dev)
             proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
+            last_wifi_ip, wifi_ip = wifi_ip, iface_info(wifi_dev)["ipv4"]
         except Exception as e:
             append_splitnet_log(f"watch: check failed: {e}")
             time.sleep(5)
             continue
+
+        # Wi-Fi losing its address (it dropped, or the Mac slept) makes every lookup fail until it
+        # is back. When it comes back or changes (roaming, another network), sing-box's connections
+        # on the old address are dead and the network's DNS server may differ, so the config is
+        # rebuilt and reloaded at once, not after the health check has failed three times.
+        event = None if first_pass else wifi_address_event(last_wifi_ip, wifi_ip)
+        first_pass = False
+        if event == "lost":
+            append_splitnet_log(f"Wi-Fi ({wifi_dev}) lost its address; waiting for it to come back")
+        elif event:
+            append_splitnet_log(f"Wi-Fi ({wifi_dev}) address {event}: {wifi_ip}; reloading")
+            force_reload = True
+            doh_fail = doh_ok_n = tunnel_dns_fail = 0
+            if dns_path == "dhcp":
+                dns_path = "wifi"  # NextDNS gets another try on the new address
+        any_link = bool(wifi_ip or cell_up or proton_dev)
 
         if tick % 10 == 1:
             try:
@@ -1797,7 +2162,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     pass
                 time.sleep(1)
                 continue  # the next pass sees it gone and restarts
-            if dns_through_tunnel_ok():
+            if not any_link:
+                tunnel_dns_fail = 0  # nothing could answer; a reload wouldn't help
+            elif dns_through_tunnel_ok():
                 tunnel_dns_fail = 0
             else:
                 tunnel_dns_fail += 1
@@ -1809,20 +2176,23 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 dns_flush_due = True
 
         # NextDNS over Wi-Fi: two failures in a row switch general DNS to another link, two
-        # successes switch it back. Checked every ~15 s.
-        if tick % 5 == 0:
-            if wifi_doh_ok(settings, wifi_dev):
+        # successes switch it back. Checked every ~15 s. A Wi-Fi with no address counts as a
+        # failure without asking, but only moves DNS when another link is there to take it.
+        if tick % 5 == 0 and any_link:
+            if wifi_ip and wifi_doh_ok(settings, wifi_dev):
                 doh_fail, doh_ok_n = 0, doh_ok_n + 1
             else:
                 doh_fail, doh_ok_n = doh_fail + 1, 0
             if dns_path == "wifi" and doh_fail >= 2:
-                dns_path = "cellular" if cell_up else ("proton" if proton_dev else "dhcp")
-                append_splitnet_log(f"NextDNS is unreachable over Wi-Fi; DNS now goes via {dns_path}")
+                fallback = dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev)
+                if fallback != "wifi":
+                    dns_path = fallback
+                    append_splitnet_log(f"NextDNS is unreachable over Wi-Fi; DNS now goes via {dns_path}")
             elif dns_path != "wifi" and doh_ok_n >= 2:
                 dns_path = "wifi"
                 append_splitnet_log("NextDNS works over Wi-Fi again; DNS is back on Wi-Fi")
         if dns_path == "cellular" and not cell_up or dns_path == "proton" and not proton_dev:
-            dns_path = "cellular" if cell_up else ("proton" if proton_dev else "dhcp")
+            dns_path = dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev)
 
         if settings.get("learn_blocked", True):
             try:
@@ -1834,7 +2204,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 append_splitnet_log(f"watch: learning step failed: {e}")
 
         want = f"cell={cell_dev if cell_up else '-'} proton={proton_dev or '-'} dns={dns_path}"
-        if want == applied:
+        if want == applied and not force_reload:
             pending, seen = None, 0
             time.sleep(3)
             continue
@@ -1845,7 +2215,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             pending, seen = want, 1
         else:
             seen += 1
-        if seen < 2 and not lost:
+        if seen < 2 and not lost and not force_reload:
             time.sleep(3)
             continue
         c_ip = "-"
@@ -1855,7 +2225,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 # Link is up but no internet yet (hotspot still coming up); try again shortly.
                 cell_up = False
                 want = f"cell=- proton={proton_dev or '-'} dns={dns_path}"
-                if want == applied:
+                if want == applied and not force_reload:
                     pending, seen = None, 0
                     time.sleep(5)
                     continue
@@ -1866,22 +2236,23 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         )
         if not ok:
             append_splitnet_log(f"watch: config for [{want}] failed check: {msg}")
-            pending, seen = None, 0
+            pending, seen, force_reload = None, 0, False
             time.sleep(10)
             continue
         how = "switched live"
-        if meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
+        if force_reload or meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
             how = "reloaded"
             if not reload_singbox(pid, port):
                 continue  # died while reloading; the next pass restarts it
         shape = meta["shape"]
         dns_flush_due = True  # lookups in flight on the old link were cut
         write_mode(state_record(meta, want))
+        what = "Wi-Fi address changed" if want == applied else "links changed"
         append_splitnet_log(
-            f"links changed [{want}], {how}: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
+            f"{what} [{want}], {how}: Steam via {meta['routes']['steam']}, blocked sites via {meta['routes']['blocked']}"
             + (f" (cellular IP {c_ip})" if c_ip != "-" else "")
         )
-        applied, pending, seen = want, None, 0
+        applied, pending, seen, force_reload = want, None, 0, False
         time.sleep(3)
     return 0
 
@@ -1945,7 +2316,15 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     require_sudo(["start"])
 
-    # Running as root from here on.
+    # Running as root, from the helper, from here on.
+    if not HELPER_SINGBOX_PATH.exists():
+        print(c(HELPER_MISSING, RED))
+        return 1
+    HELPER_STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    problem = secure_state_dir()
+    if problem:
+        append_splitnet_log(problem)
+        print(c(problem, YELLOW))
     try:
         fixed = fix_tether_sharing()
         if fixed:
@@ -1958,6 +2337,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     if not ok:
         print(c(f"Config check failed: {msg}", RED))
         return 1
+    for entry in settings.get("wifi_pinned_cidrs_ignored", []):
+        append_splitnet_log(f"wifi_pinned_cidrs: ignoring {entry}")
+        print(c(f"wifi_pinned_cidrs: ignoring {entry}", YELLOW))
 
     # Keep NextDNS.app active alongside SplitNet: NextDNS.app's NetworkExtension session prevents
     # macOS SingleHop ODoH from bypassing 172.19.0.1 while SplitNet's resolver (SupplementalMatchOrders 1000) ranks first.
@@ -1982,12 +2364,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             start_new_session=True,
         )
     LOG_PATH.chmod(0o644)
-    if not IS_ROOT_HELPER:
-        chown_to_owner(LOG_PATH)
     PID_PATH.write_text(f"{proc.pid}\n")
     PID_PATH.chmod(0o644)
-    if not IS_ROOT_HELPER:
-        chown_to_owner(PID_PATH)
 
     port = int(settings.get("clash_api_port", 9090))
     ready = False
@@ -2026,8 +2404,6 @@ def cmd_start(args: argparse.Namespace) -> int:
             )
         DNS_PID_PATH.write_text(f"{dns_proc.pid}\n")
         DNS_PID_PATH.chmod(0o644)
-        if not IS_ROOT_HELPER:
-            chown_to_owner(DNS_PID_PATH)
         dns_registered = False
         for _ in range(20):
             if dns_proc.poll() is not None:
@@ -2051,7 +2427,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     write_mode(state_record(meta, sig))
     with open(LOG_PATH, "a") as logf:
         watch_proc = subprocess.Popen(
-            [sys.executable, str(_SCRIPT_PATH), "cell-watch", str(proc.pid)],
+            self_command() + ["cell-watch", str(proc.pid)],
             stdout=logf,
             stderr=logf,
             stdin=subprocess.DEVNULL,
@@ -2059,8 +2435,6 @@ def cmd_start(args: argparse.Namespace) -> int:
         )
     WATCH_PID_PATH.write_text(f"{watch_proc.pid}\n")
     WATCH_PID_PATH.chmod(0o644)
-    if not IS_ROOT_HELPER:
-        chown_to_owner(WATCH_PID_PATH)
 
     # Flush macOS DNS cache so NextDNS.app's old resolver isn't reused after switching to utun19
     flush_system_dns()
@@ -2104,18 +2478,24 @@ def cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
+def signal_ours(pid_path: Path, kind: str) -> None:
+    """SIGTERM the process a PID file names, if it is really SplitNet's, and remove the file."""
+    pid = read_pid(pid_path)
+    if pid and is_our_process(pid, kind):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    try:
+        pid_path.unlink()
+    except Exception:
+        pass
+
+
 def _stop_internal(keep_pins: bool = False) -> bool:
-    for wpath in (HELPER_STATE_DIR / "cell-watch.pid", CONFIG_DIR / "cell-watch.pid"):
-        if wpath.exists():
-            try:
-                os.kill(int(wpath.read_text().strip()), signal.SIGTERM)
-            except Exception:
-                pass
-            try:
-                wpath.unlink()
-            except Exception:
-                pass
-    for mpath in (HELPER_STATE_DIR / "mode", CONFIG_DIR / "mode"):
+    for d in state_dirs():
+        signal_ours(d / "cell-watch.pid", "cell-watch")
+    for mpath in (d / "mode" for d in state_dirs()):
         try:
             mpath.unlink()
         except Exception:
@@ -2137,17 +2517,8 @@ def _stop_internal(keep_pins: bool = False) -> bool:
             pass
         except PermissionError:
             stopped = False
-    for dpath in (HELPER_STATE_DIR / "dns-keeper.pid", CONFIG_DIR / "dns-keeper.pid"):
-        if dpath.exists():
-            try:
-                dpid = int(dpath.read_text().strip())
-                os.kill(dpid, signal.SIGTERM)
-            except Exception:
-                pass
-            try:
-                dpath.unlink()
-            except Exception:
-                pass
+    for d in state_dirs():
+        signal_ours(d / "dns-keeper.pid", "dns-keeper")
     try:
         subprocess.run(
             ["/usr/sbin/scutil"],
@@ -2164,12 +2535,11 @@ def _stop_internal(keep_pins: bool = False) -> bool:
         )
     except Exception:
         pass
-    for ppath in (HELPER_STATE_DIR / "sing-box.pid", CONFIG_DIR / "sing-box.pid"):
-        if ppath.exists():
-            try:
-                ppath.unlink()
-            except Exception:
-                pass
+    for ppath in (d / "sing-box.pid" for d in state_dirs()):
+        try:
+            ppath.unlink()
+        except Exception:
+            pass
     need_restore = False
     for rpath in active_restore_paths():
         if rpath.exists():
@@ -2194,7 +2564,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
     if pid is None and not any(p.exists() for p in active_restore_paths()):
         print("SplitNet is already stopped.")
         return 0
-    if pid is not None or os.geteuid() != 0:
+    if pid is not None or not AS_ROOT:
         require_sudo(["stop"])
     _stop_internal()
     time.sleep(0.5)
@@ -2203,7 +2573,10 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
-def gather_snapshot(run_network_checks: bool = True) -> dict:
+def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = False) -> dict:
+    """steam_wifi_probe asks store.steampowered.com over Wi-Fi whether the Wi-Fi still blocks Steam.
+    That puts Steam's name in front of the Wi-Fi's firewall, so it only runs when asked for
+    (`status --steam-wifi`), never in the app's periodic checks."""
     settings = load_settings()
     wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
     if not cell_dev:
@@ -2303,6 +2676,8 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
             issues.append(f"Cellular ({cell_label} / {cell_dev}) is inactive — check Hotspot & 'Disable unless needed'")
     elif not cell_stats["ifscope_ok"]:
         issues.append(f"Cellular ({cell_dev}) lacks an IFSCOPE default route")
+    for entry in settings.get("wifi_pinned_cidrs_ignored", []):
+        issues.append(f"wifi_pinned_cidrs: ignoring {entry}")
     conflicts = tether_conflicts()
     if conflicts:
         issues.append(
@@ -2321,7 +2696,7 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             f_wifi_ip = pool.submit(retry_once, curl_probe, "https://api.ipify.org", wifi_dev, False, 3.5)
             f_wifi_ping = pool.submit(ping_probe, wifi_dev, "1.1.1.1", 4)
-            f_wifi_dns = pool.submit(retry_once, test_udp_dns, wifi_dev, dhcp_dns[0])
+            f_wifi_dns = (pool.submit(retry_once, test_udp_dns, wifi_dev, dhcp_dns[0]) if dhcp_dns else None)
             f_wifi_doh = pool.submit(
                 retry_once,
                 curl_probe,
@@ -2352,7 +2727,8 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
                 f_st_cell = pool.submit(
                     retry_once, curl_probe, "https://store.steampowered.com", cell_dev, True, 8.0, passed=steam_passed
                 )
-                f_st_wifi = pool.submit(curl_probe, "https://store.steampowered.com", wifi_dev, True, 3.5)
+                f_st_wifi = (pool.submit(curl_probe, "https://store.steampowered.com", wifi_dev, True, 3.5)
+                             if steam_wifi_probe else None)
             else:
                 f_cell_ip = f_cell_ping = f_cell_doh = f_cell_nd_live = f_st_cell = f_st_wifi = None
 
@@ -2367,10 +2743,14 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
 
         checks["wifi_ping"] = f_wifi_ping.result()
 
-        wd_ok, wd_msg = f_wifi_dns.result()
-        checks["wifi_dhcp_dns"] = {"ok": wd_ok, "detail": f"{dhcp_dns[0]} -> {wd_msg}"}
-        if not wd_ok:
-            issues.append(f"Wi-Fi DHCP DNS ({dhcp_dns[0]}) failed: {wd_msg}")
+        if f_wifi_dns:
+            wd_ok, wd_msg = f_wifi_dns.result()
+            checks["wifi_dhcp_dns"] = {"ok": wd_ok, "detail": f"{dhcp_dns[0]} -> {wd_msg}"}
+            if not wd_ok:
+                issues.append(f"Wi-Fi DHCP DNS ({dhcp_dns[0]}) failed: {wd_msg}")
+        else:
+            checks["wifi_dhcp_dns"] = {"ok": False, "detail": "the Wi-Fi network gave no DNS server"}
+            issues.append(f"Wi-Fi ({wifi_dev}) has no DNS server from its network")
 
         wdoh_ok, wdoh_msg, wdoh_ms = f_wifi_doh.result()
         checks["wifi_nextdns"] = {"ok": wdoh_ok, "detail": "OK" if wdoh_ok else wdoh_msg, "latency_ms": wdoh_ms}
@@ -2417,12 +2797,13 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
             if not checks["steam_cell"]["ok"] and not excused_as_busy(checks["steam_cell"], cell_busy):
                 issues.append(f"Steam blocked/unreachable even on Cellular ({cell_dev}): {st_cell_code}")
 
-            st_wifi_ok, st_wifi_code, st_wifi_ms = f_st_wifi.result()
-            checks["steam_wifi"] = {
-                "blocked": not (st_wifi_ok and st_wifi_code in ("200", "301", "302")),
-                "detail": f"HTTP {st_wifi_code}" if st_wifi_ok else st_wifi_code,
-                "latency_ms": st_wifi_ms,
-            }
+            if f_st_wifi:
+                st_wifi_ok, st_wifi_code, st_wifi_ms = f_st_wifi.result()
+                checks["steam_wifi"] = {
+                    "blocked": not (st_wifi_ok and st_wifi_code in ("200", "301", "302")),
+                    "detail": f"HTTP {st_wifi_code}" if st_wifi_ok else st_wifi_code,
+                    "latency_ms": st_wifi_ms,
+                }
         else:
             checks["cell_ip"] = {"ok": False, "detail": "inactive"}
 
@@ -2469,7 +2850,8 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    snap = gather_snapshot(run_network_checks=not getattr(args, "fast", False))
+    snap = gather_snapshot(run_network_checks=not getattr(args, "fast", False),
+                           steam_wifi_probe=getattr(args, "steam_wifi", False))
     state = c("RUNNING", GREEN + BOLD) if snap["running"] else c("STOPPED (normal Wi-Fi)", YELLOW + BOLD)
     print(f"{c('SplitNet Status', BOLD)}  [{state}]" + (f"  PID {snap['pid']}" if snap["pid"] else ""))
     print(f"  NextDNS Profile: {snap['nextdns_id'] or 'none'}   NextDNS.app: {snap['nextdns_app']}   Default Route: {snap['primary_default'] or '?'}")
@@ -2702,10 +3084,7 @@ def cmd_fix_tether(args: argparse.Namespace) -> int:
     if not bad:
         print(c("Internet Sharing is not sharing to any phone interface. Nothing to fix.", GREEN))
         return 0
-    if os.geteuid() != 0:
-        if helper_passwordless_ready() and helper_is_current():
-            os.execvp("sudo", ["sudo", "-n", str(HELPER_CTL_PATH), "fix-tether"])
-        os.execvp("sudo", ["sudo", str(_SCRIPT_PATH), "fix-tether"])
+    require_sudo(["fix-tether"])
     fixed = fix_tether_sharing()
     print(c(f"Internet Sharing no longer shares to {', '.join(fixed)}. Unplug and replug the phone.", GREEN))
     return 0
@@ -2877,29 +3256,124 @@ def export_windows_config() -> dict:
     }
 
 
-def cmd_install_helper(args: argparse.Namespace) -> int:
-    if os.geteuid() != 0:
-        os.execvp("sudo", ["sudo", str(Path(__file__).resolve()), "install-helper"])
+def root_owned_problem(path: Path) -> str | None:
+    """None if root can safely run or load code from `path`: it and every folder above it (as
+    written and with links resolved) belong to root and no one else can write to them. Otherwise
+    what is wrong."""
+    for p in dict.fromkeys((Path(os.path.abspath(path)), Path(os.path.realpath(path)))):
+        for q in (p, *p.parents):
+            try:
+                st = os.lstat(q)
+            except OSError:
+                return f"{q} is missing"
+            if st.st_uid != 0:
+                return f"{q} is not owned by root"
+            if stat.S_ISLNK(st.st_mode):
+                continue  # a link's own mode means nothing; its target is checked via realpath
+            if st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid != 0):
+                return f"{q} can be changed by users other than root"
+    return None
 
-    HELPER_CTL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    os.chown(HELPER_CTL_PATH.parent, 0, 0)
-    HELPER_CTL_PATH.parent.chmod(0o755)
 
-    HELPER_STATE_DIR.mkdir(parents=True, exist_ok=True)
-    os.chown(HELPER_STATE_DIR, 0, 0)
-    HELPER_STATE_DIR.chmod(0o755)
+def root_python_problem(python: Path = ROOT_PYTHON) -> str | None:
+    """None if the helper's interpreter, and every folder it loads modules from, is root's."""
+    problem = root_owned_problem(python)
+    if problem:
+        return problem
+    res = run([str(python), "-I", "-c",
+               "import sys, json; print(json.dumps([list(sys.version_info[:2]), sys.path]))"], timeout=20)
+    if res.returncode != 0:
+        return f"{python} doesn't run: {(res.stderr or res.stdout).strip()[-200:]}"
+    try:
+        version, paths = json.loads(res.stdout)
+    except ValueError:
+        return f"{python} printed something unexpected"
+    if tuple(version) < (3, 9):
+        return f"{python} is Python {version[0]}.{version[1]}; SplitNet needs 3.9 or newer"
+    for p in paths:
+        if os.path.exists(p):
+            problem = root_owned_problem(Path(p))
+            if problem:
+                return f"{python} loads modules from {p}, but {problem}"
+    return None
 
-    src = Path(__file__).resolve().read_text()
+
+def helper_source(src: str) -> str:
+    """The user's copy turned into the helper: its owner fixed, and the root-owned interpreter (in
+    isolated mode) named on the #! line instead of whatever `python3` is first on PATH."""
     src = re.sub(r'^DEFAULT_OWNER = .*$', f'DEFAULT_OWNER = {OWNER_USER!r}', src, count=1, flags=re.MULTILINE)
-    tmp_ctl = HELPER_CTL_PATH.with_name(".splitnet-ctl.tmp")
-    tmp_ctl.write_text(src)
-    os.chown(tmp_ctl, 0, 0)
-    tmp_ctl.chmod(0o755)
-    os.replace(tmp_ctl, HELPER_CTL_PATH)
+    first, _, rest = src.partition("\n")
+    if not first.startswith("#!"):
+        raise ValueError("the SplitNet script has no #! line")
+    return HELPER_SHEBANG + "\n" + rest
 
-    if not USER_DNS_KEEPER.exists() or USER_DNS_KEEPER.is_symlink():
-        print(c(f"Missing or invalid DNS helper binary: {USER_DNS_KEEPER}", RED))
+
+def install_root_file(dest: Path, data: bytes, check: list[str] | None = None) -> str | None:
+    """Writes a root-owned 0755 file next to dest, runs `check` on it (with {} for its path) and
+    only then moves it into place. Returns what went wrong, or None."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chown(tmp, 0, 0)
+    tmp.chmod(0o755)
+    if check:
+        res = run([str(tmp) if a == "{}" else a for a in check], timeout=20)
+        if res.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            return (res.stderr or res.stdout or f"exit {res.returncode}").strip()[-300:]
+    os.replace(tmp, dest)
+    return None
+
+
+def cmd_install_helper(args: argparse.Namespace) -> int:
+    if not AS_ROOT:
+        os.execv("/usr/bin/sudo", ["/usr/bin/sudo", str(_SCRIPT_PATH), "install-helper"])
+
+    def fail(msg: str) -> int:
+        print(c(f"Helper not installed: {msg}", RED))
         return 1
+
+    # Everything is checked before anything is replaced, so a failed install leaves the old helper.
+    problem = root_python_problem()
+    if problem:
+        if not ROOT_PYTHON.exists():
+            problem += " (install Apple's Command Line Tools: xcode-select --install)"
+        return fail(problem)
+    if not USER_DNS_KEEPER.exists() or USER_DNS_KEEPER.is_symlink():
+        return fail(f"missing or invalid DNS helper binary: {USER_DNS_KEEPER}")
+    singbox = next((p for p in USER_SINGBOX_CANDIDATES if os.path.isfile(p)), None)
+    if not singbox:
+        return fail("sing-box not found (brew install sing-box)")
+    try:
+        ctl_src = helper_source(_SCRIPT_PATH.read_text())
+    except (OSError, ValueError) as e:
+        return fail(str(e))
+
+    for d in (HELPER_CTL_PATH.parent, HELPER_SINGBOX_PATH.parent, HELPER_STATE_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chown(d, 0, 0)
+        d.chmod(0o755)
+    for d in (HELPER_CTL_PATH.parent, HELPER_SINGBOX_PATH.parent, HELPER_STATE_DIR):
+        problem = root_owned_problem(d)
+        if problem:
+            return fail(problem)
+    problem = secure_state_dir()
+    if problem:
+        return fail(problem)
+
+    # Root's own copy of sing-box: Homebrew's belongs to the user, so it could be swapped.
+    err = install_root_file(HELPER_SINGBOX_PATH, Path(os.path.realpath(singbox)).read_bytes(), ["{}", "version"])
+    if err:
+        return fail(f"copied sing-box doesn't run: {err}")
+    compile_check = [str(ROOT_PYTHON), "-I", "-c",
+                     "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec')", "{}"]
+    err = install_root_file(HELPER_CTL_PATH, ctl_src.encode(), compile_check)
+    if err:
+        return fail(f"{ROOT_PYTHON} can't run this version of SplitNet: {err}")
+
     tmp_dns = HELPER_DNS_PATH.with_name(".splitnet-dns.tmp")
     tmp_dns.write_bytes(USER_DNS_KEEPER.read_bytes())
     os.chown(tmp_dns, 0, 0)
@@ -2926,11 +3400,15 @@ def cmd_install_helper(args: argparse.Namespace) -> int:
 
 
 def cmd_uninstall_helper(args: argparse.Namespace) -> int:
-    if os.geteuid() != 0:
-        os.execvp("sudo", ["sudo", str(Path(__file__).resolve()), "uninstall-helper"])
-    for p in (SUDOERS_PATH, HELPER_CTL_PATH, HELPER_DNS_PATH):
+    if not AS_ROOT:
+        os.execv("/usr/bin/sudo", ["/usr/bin/sudo", str(_SCRIPT_PATH), "uninstall-helper"])
+    for p in (SUDOERS_PATH, HELPER_CTL_PATH, HELPER_DNS_PATH, HELPER_SINGBOX_PATH):
         if p.exists():
             p.unlink()
+    try:
+        HELPER_SINGBOX_PATH.parent.rmdir()
+    except OSError:
+        pass
     if HELPER_STATE_DIR.exists():
         shutil.rmtree(HELPER_STATE_DIR, ignore_errors=True)
     print(c("Removed SplitNet passwordless helper.", YELLOW))
@@ -2943,6 +3421,8 @@ def main() -> int:
 
     p_stat = sub.add_parser("status", help="Show status, bandwidth, active apps, and block/health checks")
     p_stat.add_argument("--fast", action="store_true", help="Skip external HTTP/DNS probes")
+    steam_help = "Also check whether Wi-Fi still blocks Steam (asks store.steampowered.com over Wi-Fi)"
+    p_stat.add_argument("--steam-wifi", action="store_true", help=steam_help)
     sub.add_parser("watch", help="Live 1s terminal monitor for bandwidth and active apps")
     sub.add_parser("start", help="Start SplitNet split router")
     sub.add_parser("stop", help="Stop SplitNet and restore normal NextDNS")
@@ -2977,9 +3457,11 @@ def main() -> int:
 
     p_json = sub.add_parser("json", help="Print status snapshot as JSON")
     p_json.add_argument("--checks", action="store_true", help="Include active network/block checks")
+    p_json.add_argument("--steam-wifi", action="store_true", help=steam_help + "; needs --checks")
 
     args = parser.parse_args()
     cmd = args.cmd or "status"
+    root_guard(cmd, sys.argv[1:])
 
     if cmd == "status":
         return cmd_status(args)
@@ -2990,7 +3472,7 @@ def main() -> int:
     if cmd == "stop":
         return cmd_stop(args)
     if cmd == "restart":
-        if os.geteuid() != 0:
+        if not AS_ROOT:
             require_sudo(["restart"])
         _stop_internal()
         time.sleep(0.4)
@@ -3046,7 +3528,7 @@ def main() -> int:
         print("Updated: " + (", ".join(refresh_rulesets(force=True)) or "nothing (download failed, old copies kept)"))
         return 0
     if cmd == "json":
-        snap = gather_snapshot(run_network_checks=args.checks)
+        snap = gather_snapshot(run_network_checks=args.checks, steam_wifi_probe=args.steam_wifi)
         print(json.dumps(snap))
         return 0
     return 1

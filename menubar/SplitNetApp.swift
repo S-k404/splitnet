@@ -181,6 +181,8 @@ final class SplitNetStore: ObservableObject {
     private var sessionBaselines: [String: (rx: Int64, tx: Int64)] = [:]
     private var prevConnBytes: [String: (dl: Int64, ul: Int64, ts: Date)] = [:]
     private var cachedIfaces: (wifi: String, cell: String, cellLabel: String, fetchedAt: Date)?
+    private var fastStatsInFlight = false
+    private var fastStatsRedetectPending = false
 
     let homeDir = FileManager.default.homeDirectoryForCurrentUser.path
     var splitnetBin: String { "\(homeDir)/.local/bin/splitnet" }
@@ -231,8 +233,10 @@ final class SplitNetStore: ObservableObject {
     nonisolated static func isHelperReady() -> Bool {
         let ctl = "/usr/local/libexec/splitnet-ctl"
         let dnsHelper = "/usr/local/libexec/splitnet-dns"
+        let singBox = "/usr/local/libexec/splitnet/sing-box"  // root's own copy, made by install-helper
         guard FileManager.default.fileExists(atPath: ctl),
-              FileManager.default.fileExists(atPath: dnsHelper) else { return false }
+              FileManager.default.fileExists(atPath: dnsHelper),
+              FileManager.default.fileExists(atPath: singBox) else { return false }
         let binPath = "\(NSHomeDirectory())/.local/bin/splitnet"
         if let expected = extractBuildTag(at: binPath),
            extractBuildTag(at: ctl) != expected {
@@ -391,13 +395,21 @@ final class SplitNetStore: ObservableObject {
     // MARK: - Polling & Checks
 
     func refreshFastStats(forceIfaceRedetect: Bool = false) {
+        // One refresh at a time. The timer fires every second; when a refresh took longer, each tick
+        // used to queue another behind it, and the backlog grew for as long as the app ran (the
+        // popover ended up hours behind, and every late refresh still redrew it).
+        if forceIfaceRedetect { fastStatsRedetectPending = true }
+        if fastStatsInFlight { return }
+        fastStatsInFlight = true
+        let redetect = fastStatsRedetectPending
+        fastStatsRedetectPending = false
         let secretPathCopy = secretPath
         let cached = cachedIfaces
         let prevConnSnap = prevConnBytes
         pollQueue.async { [weak self] in
             let running = Self.checkSingBoxRunning()
             let ifaces: (wifi: String, cell: String, cellLabel: String)
-            if !forceIfaceRedetect, let c = cached, Date().timeIntervalSince(c.fetchedAt) < 12 {
+            if !redetect, let c = cached, Date().timeIntervalSince(c.fetchedAt) < 12 {
                 ifaces = (c.wifi, c.cell, c.cellLabel)
             } else {
                 let d = Self.detectInterfaces()
@@ -421,6 +433,7 @@ final class SplitNetStore: ObservableObject {
 
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                self.fastStatsInFlight = false
                 self.prevConnBytes = clashData.nextPrev
 
                 let wRates = self.computeRatesAndSession(ifaces.wifi, netMap: netMap, now: now)
@@ -679,9 +692,9 @@ final class SplitNetStore: ObservableObject {
             self.steamCellMs = nil
         }
 
-        if let sw = checks["steam_wifi"] as? [String: Any] {
-            self.steamWifiBlocked = sw["blocked"] as? Bool
-        }
+        // Only present after `splitnet status --steam-wifi`: the periodic checks don't ask Steam over
+        // Wi-Fi, since that shows the name to the Wi-Fi's firewall. Absent means unknown.
+        self.steamWifiBlocked = (checks["steam_wifi"] as? [String: Any])?["blocked"] as? Bool
 
         if let r = obj["rules"] as? [String: Any] {
             var updated = CustomRulesConfig()
@@ -1052,6 +1065,9 @@ final class SplitNetStore: ObservableObject {
         return result
     }
 
+    /// Runs a command and returns its exit code and output. Waits on the exit itself rather than
+    /// polling `isRunning` (which noticed a 3 ms command only after ~100 ms, ~1 s in a busy app), and
+    /// reads the output while it runs, so output larger than the pipe's buffer can't stall it.
     nonisolated static func runCmdExit(_ path: String, _ args: [String], timeout: TimeInterval) -> (code: Int32, output: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: path)
@@ -1059,19 +1075,38 @@ final class SplitNetStore: ObservableObject {
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
         do {
             try proc.run()
         } catch {
             return (-1, "")
         }
-        let deadline = Date().addingTimeInterval(timeout)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.04)
+        let output = OutputBox()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            output.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
         }
-        if proc.isRunning { proc.terminate() }
-        proc.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return (proc.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            proc.terminate()
+            if exited.wait(timeout: .now() + 1) == .timedOut {
+                kill(proc.processIdentifier, SIGKILL)
+                exited.wait()
+            }
+        }
+        // A child the command left running could hold the pipe open; don't wait on it forever.
+        _ = readDone.wait(timeout: .now() + 1)
+        return (proc.terminationStatus, String(data: output.data, encoding: .utf8) ?? "")
+    }
+
+    private final class OutputBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _data = Data()
+        var data: Data {
+            get { lock.lock(); defer { lock.unlock() }; return _data }
+            set { lock.lock(); _data = newValue; lock.unlock() }
+        }
     }
 
     nonisolated static func runCmd(_ path: String, _ args: [String], timeout: TimeInterval) -> String {
@@ -1139,36 +1174,38 @@ struct LivePulseDot: View {
     let color: Color
     let active: Bool
     var size: CGFloat = 5.5
-    @State private var pulse = false
 
     var body: some View {
         ZStack {
             if active {
-                Circle()
-                    .fill(color.opacity(pulse ? 0.0 : 0.45))
-                    .frame(width: size, height: size)
-                    .scaleEffect(pulse ? 2.35 : 1.0)
+                PulseRing(color: color, size: size)
             }
             Circle()
                 .fill(color)
                 .frame(width: size, height: size)
         }
         .frame(width: size * 2.2, height: size * 2.2)
-        .onAppear { syncPulse() }
-        .onChange(of: active) { _, _ in syncPulse() }
     }
+}
 
-    private func syncPulse() {
-        if active {
-            pulse = false
-            withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
-                pulse = true
+/// Exists only while the dot is active, so it starts exactly one repeating animation and takes it
+/// along when it goes. Restarting a repeatForever animation on one long-lived view (each time
+/// `active` changed, or the popover reappeared) added another endless animation every time.
+private struct PulseRing: View {
+    let color: Color
+    let size: CGFloat
+    @State private var expanded = false
+
+    var body: some View {
+        Circle()
+            .fill(color.opacity(expanded ? 0.0 : 0.45))
+            .frame(width: size, height: size)
+            .scaleEffect(expanded ? 2.35 : 1.0)
+            .onAppear {
+                withAnimation(.easeOut(duration: 1.5).repeatForever(autoreverses: false)) {
+                    expanded = true
+                }
             }
-        } else {
-            withAnimation(.easeOut(duration: 0.2)) {
-                pulse = false
-            }
-        }
     }
 }
 
@@ -2602,9 +2639,8 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         pop.animates = true
         pop.delegate = self
         pop.appearance = NSAppearance(named: .darkAqua)
-        let hosting = NSHostingController(rootView: SplitNetPopoverView(store: store))
-        hosting.sizingOptions = [.preferredContentSize]
-        pop.contentViewController = hosting
+        // The SwiftUI content exists only while the popover is open: made in showPopover, dropped
+        // in popoverDidClose. Kept alive while closed, it went on re-rendering on every update.
         popover = pop
 
         store.onMenuBarNeedsRedraw = { [weak self] in
@@ -2658,7 +2694,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                 store.runHealthCheckAsync()
             }
             store.activateForeground()
-            popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+            showPopover(from: sender)
             watchForOutsideClicks()
         }
     }
@@ -2685,8 +2721,19 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         outsideClickMonitor = nil
     }
 
+    private func showPopover(from button: NSStatusBarButton) {
+        if popover.contentViewController == nil {
+            let hosting = NSHostingController(rootView: SplitNetPopoverView(store: store))
+            hosting.sizingOptions = [.preferredContentSize]
+            popover.contentViewController = hosting
+        }
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    }
+
     func popoverDidClose(_ notification: Notification) {
         stopWatchingOutsideClicks()
+        // Nothing renders while closed: no view tree left to update or animate.
+        popover.contentViewController = nil
     }
 
     private func showQuickContextMenu(sender: NSStatusBarButton, event: NSEvent) {

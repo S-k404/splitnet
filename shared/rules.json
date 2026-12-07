@@ -1,5 +1,5 @@
 {
-  "generated_by": "splitnet 2026-12-07-live-switch-v17",
+  "generated_by": "splitnet 2026-12-07-root-hardening-v18",
   "steam": {
     "domains": [
       "steampowered.com",
@@ -17,7 +17,8 @@
       "steamuserimages-a.akamaihd.net",
       "steamvideo-a.akamaihd.net",
       "steambroadcast.akamaized.net",
-      "steambroadcastchat.akamaized.net"
+      "steambroadcastchat.akamaized.net",
+      "steampipe.akamaized.net"
     ]
   },
   "categories": {

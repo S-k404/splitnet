@@ -15,5 +15,6 @@
   "extra_process_names": [],
   "extra_process_path_regex": [],
   "extra_domain_suffixes": [],
-  "wifi_domain_suffixes": []
+  "wifi_domain_suffixes": [],
+  "wifi_pinned_cidrs": []
 }

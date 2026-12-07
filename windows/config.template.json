@@ -64,7 +64,8 @@
           "steamuserimages-a.akamaihd.net",
           "steamvideo-a.akamaihd.net",
           "steambroadcast.akamaized.net",
-          "steambroadcastchat.akamaized.net"
+          "steambroadcastchat.akamaized.net",
+          "steampipe.akamaized.net"
         ],
         "server": "doh-wifi"
       },
@@ -193,7 +194,8 @@
           "steamuserimages-a.akamaihd.net",
           "steamvideo-a.akamaihd.net",
           "steambroadcast.akamaized.net",
-          "steambroadcastchat.akamaized.net"
+          "steambroadcastchat.akamaized.net",
+          "steampipe.akamaized.net"
         ],
         "outbound": "steam-via"
       },

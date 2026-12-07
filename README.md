@@ -81,13 +81,19 @@ Use USB or Bluetooth instead.
 
 ## macOS
 
-Needs macOS 14 or later, Xcode (or the Command Line Tools), and `brew install sing-box`.
+Needs macOS 14 or later, Apple's Command Line Tools (`xcode-select --install`; Xcode alone is not
+enough), and `brew install sing-box`.
 
 ```bash
 ./install.sh                                   # CLI, DNS helper and menu bar app, all for your user
 sudo ~/.local/bin/splitnet install-helper      # once: Start/Stop then never ask for a password
 open ~/Applications/SplitNet.app
 ```
+
+The root helper (`/usr/local/libexec/splitnet-ctl`) runs nothing your account can change: Apple's
+Python from the Command Line Tools in isolated mode (`-I`), its own copy of sing-box
+(`/usr/local/libexec/splitnet/sing-box`), system commands only, and runtime files in `/var/db/splitnet`.
+Run `install-helper` again after updating SplitNet or sing-box.
 
 Put your NextDNS profile ID in `~/.config/sing-box/custom-apps.json` (`"nextdns_id"`). Without one,
 lookups still go over NextDNS's encrypted DNS, just without your profile's filtering.
@@ -134,7 +140,7 @@ See `config/custom-apps.example.json`. Main keys:
 | `proton_scope` | `"blocked"` | `"all"` sends all non-Steam traffic through Proton when it's connected. |
 | `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |
 | `wifi_domain_suffixes` | `[]` | Sites that always stay on Wi-Fi. |
-| `wifi_pinned_cidrs` | `[]` | IP ranges kept on Wi-Fi and outside the tunnel entirely. |
+| `wifi_pinned_cidrs` | `[]` | IP ranges kept on Wi-Fi and outside the tunnel entirely: public IPv4 networks written like `"160.79.104.0/23"`, `/16` or narrower, at most 32. Anything else is ignored and listed by `splitnet status`. |
 
 ## Windows
 
@@ -160,7 +166,8 @@ make rules          # regenerate shared/rules.json and windows/config.template.j
 
 ## Privacy
 
-Nothing is uploaded anywhere. The learned-site list and probe cache stay on your Mac (in
-`/var/db/splitnet` while the root helper runs SplitNet), and probes only make a TLS handshake to sites
-you already opened. The menu bar's stats come from sing-box's local API on `127.0.0.1`, which is
-protected by a random secret.
+Nothing is uploaded anywhere. The log, learned-site list and probe cache stay on your Mac, in
+`/var/db/splitnet` while the root helper runs SplitNet. Only root and your account can open that
+folder (and `~/.config/sing-box`), so other accounts on the Mac can't read them. Probes only make a TLS
+handshake to sites you already opened, and never to sites already on a list. The menu bar's stats come
+from sing-box's local API on `127.0.0.1`, which is protected by a random secret.
