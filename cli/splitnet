@@ -287,11 +287,16 @@ def load_settings() -> dict:
     if mode not in ("auto", "nextdns", "phone"):
         mode = "auto"
 
+    fallback_dns = raw.get("fallback_dns", "cloudflare")
+    if fallback_dns not in (*FALLBACK_DOH, "off"):
+        fallback_dns = "cloudflare"
+
     pins, pins_ignored = parse_pinned_cidrs(raw.get("wifi_pinned_cidrs", []))
 
     return {
         "nextdns_id": nd,
         "cellular_dns_mode": mode,
+        "fallback_dns": fallback_dns,
         "wifi_interface": valid_iface(raw.get("wifi_interface", "auto")),
         "cellular_interface": valid_iface(raw.get("cellular_interface", "auto")),
         "clash_api_port": port,
@@ -813,11 +818,11 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
     # Lookups are encrypted (DoH to NextDNS), so the Wi-Fi's firewall can't read them, and they don't
     # need to share the phone link with a big Steam download. Steam's and blocked sites' lookups use
     # the everyday DNS link, except: a site sent through Proton is looked up through Proton, so it
-    # stays private; and if NextDNS can't be reached over Wi-Fi ("dhcp"), they follow their traffic.
+    # stays private; and if NextDNS can't be reached over Wi-Fi ("alt", "dhcp"), they follow their traffic.
     def lookups_for(route_out: str) -> str:
         if route_out == "proton-out":
             return "proton-out"
-        return route_out if dns_path == "dhcp" else sel["dns-via"]
+        return route_out if dns_path in ("alt", "dhcp") else sel["dns-via"]
 
     sel["steam-dns-via"] = lookups_for(sel["steam-via"])
     sel["blocked-dns-via"] = lookups_for(sel["blocked-via"])
@@ -848,6 +853,9 @@ def build_config(
     proton_dev = proton_dev or None
     dhcp_dns = get_dhcp_dns(wifi_dev)
     wifi_dns_ip = dhcp_dns[0] if dhcp_dns else None
+    fallback_ip = FALLBACK_DOH.get(settings.get("fallback_dns", "cloudflare"))
+    if dns_path == "alt" and not fallback_ip:
+        dns_path = "dhcp"  # the encrypted fallback was switched off after the watcher chose it
     if dns_path == "dhcp" and not wifi_dns_ip:
         dns_path = "wifi"  # no Wi-Fi DNS server to fall back to; stay on NextDNS
     dhcp_domain = get_dhcp_domain(wifi_dev)
@@ -910,7 +918,10 @@ def build_config(
         dns_servers.insert(0, {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53,
                                "bind_interface": wifi_dev})
         local_dns = "wifi-dhcp"
-    general_dns = "wifi-dhcp" if dns_path == "dhcp" else "nextdns"
+    if dns_path == "alt":
+        dns_servers.append({"tag": "fallback-doh", "type": "https", "server": fallback_ip, "server_port": 443,
+                            "path": "/dns-query", "detour": "dns-via"})
+    general_dns = {"alt": "fallback-doh", "dhcp": "wifi-dhcp"}.get(dns_path, "nextdns")
     proton_bind = proton_dev or proton_iface or PROTON_PLACEHOLDER
     selectors = plan_selectors(settings, cell_up, proton_dev, dns_path)
 
@@ -1946,14 +1957,53 @@ def wifi_doh_ok(settings: dict, wifi_dev: str) -> bool:
     return res.returncode == 0 and res.stdout.strip() == "200"
 
 
-def dns_fallback(wifi_up: bool, cell_up: bool, proton_dev: str | None) -> str:
-    """Where general DNS goes when NextDNS can't be reached over Wi-Fi. With no other link and no
-    Wi-Fi address either, nothing can answer: stay on "wifi", so DNS works the moment Wi-Fi is back
-    instead of first reloading sing-box into a fallback whose server couldn't even be looked up."""
+# Encrypted DNS tried over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton
+# is connected, before the Wi-Fi network's own, unencrypted DNS. Addressed by IP, so it works while
+# DNS itself is broken (both providers' certificates cover these IPs).
+FALLBACK_DOH = {"cloudflare": "1.1.1.1", "quad9": "9.9.9.9"}
+# A DNS query for example.com A in RFC 8484's base64url form, understood by every DoH server.
+EXAMPLE_DNS_QUERY = "AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE"
+
+
+def fallback_doh_ok(settings: dict, wifi_dev: str) -> bool:
+    """Does the fallback encrypted DNS (settings' fallback_dns) answer over Wi-Fi?"""
+    ip = FALLBACK_DOH.get(settings.get("fallback_dns", "cloudflare"))
+    if not ip:
+        return False
+    res = run(
+        [
+            "curl", "-4", "-sS", "-o", "/dev/null", "-w", "%{http_code} %{content_type}", "--max-time", "4",
+            "--interface", wifi_dev, "-H", "accept: application/dns-message",
+            f"https://{ip}/dns-query?dns={EXAMPLE_DNS_QUERY}",
+        ],
+        timeout=6,
+    )
+    out = res.stdout.split()
+    return res.returncode == 0 and len(out) == 2 and out[0] == "200" and out[1].startswith("application/dns-message")
+
+
+def dns_path_label(path: str, settings: dict) -> str:
+    provider = {"cloudflare": "Cloudflare", "quad9": "Quad9"}.get(settings.get("fallback_dns", "cloudflare"), "")
+    return {
+        "cellular": "the phone",
+        "proton": "Proton",
+        "alt": f"{provider}'s encrypted DNS over Wi-Fi",
+        "dhcp": "the Wi-Fi network's own DNS (unencrypted)",
+    }.get(path, path)
+
+
+def dns_fallback(wifi_up: bool, cell_up: bool, proton_dev: str | None, alt_ok: bool = False) -> str:
+    """Where general DNS goes when NextDNS can't be reached over Wi-Fi, most private first: NextDNS
+    over the phone, then over Proton, then another encrypted DNS over Wi-Fi if it answers (alt_ok),
+    and only then the Wi-Fi network's own DNS (wifi_up: Wi-Fi has an address and the network gave a
+    DNS server). With none of those, nothing can answer: stay on "wifi", so DNS works the moment
+    Wi-Fi is back instead of first reloading sing-box into a fallback that couldn't work either."""
     if cell_up:
         return "cellular"
     if proton_dev:
         return "proton"
+    if alt_ok:
+        return "alt"
     return "dhcp" if wifi_up else "wifi"
 
 
@@ -2130,7 +2180,13 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     pending, seen = None, 0
     dns_path = current.get("dns", "wifi")
     doh_fail = doh_ok_n = 0
+    fallback_vote: str | None = None
     api_fail = tunnel_dns_fail = 0
+
+    def choose_fallback() -> str:  # reads this pass's links and settings
+        alt_ok = bool(wifi_ip) and not cell_up and not proton_dev and fallback_doh_ok(settings, wifi_dev)
+        return dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev, alt_ok)
+
     learner = None
     tick = 0
     port = 9090
@@ -2179,8 +2235,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             append_splitnet_log(f"Wi-Fi ({wifi_dev}) address {event}: {wifi_ip}; reloading")
             force_reload = True
             doh_fail = doh_ok_n = tunnel_dns_fail = 0
-            if dns_path == "dhcp":
-                dns_path = "wifi"  # NextDNS gets another try on the new address
+            if dns_path in ("alt", "dhcp"):
+                dns_path, fallback_vote = "wifi", None  # NextDNS gets another try on the new address
         any_link = bool(wifi_ip or cell_up or proton_dev)
 
         if tick % 10 == 1:
@@ -2231,24 +2287,38 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     continue
                 dns_flush_due = True
 
-        # NextDNS over Wi-Fi: two failures in a row switch general DNS to another link, two
-        # successes switch it back. Checked every ~15 s. A Wi-Fi with no address counts as a
-        # failure without asking, but only moves DNS when another link is there to take it.
+        # NextDNS over Wi-Fi: two failures in a row switch general DNS to a fallback (see
+        # dns_fallback), two successes switch it back. Checked every ~15 s. A Wi-Fi with no address
+        # counts as a failure without asking, but only moves DNS when another link is there to take
+        # it. While on a fallback, a better choice (the phone or Proton back, the encrypted fallback
+        # answering again) or a worse one (it stopped answering) is taken once it has been the
+        # choice twice in a row, so one dropped probe doesn't reload sing-box.
         if tick % 5 == 0 and any_link:
             if wifi_ip and wifi_doh_ok(settings, wifi_dev):
                 doh_fail, doh_ok_n = 0, doh_ok_n + 1
             else:
                 doh_fail, doh_ok_n = doh_fail + 1, 0
             if dns_path == "wifi" and doh_fail >= 2:
-                fallback = dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev)
+                fallback = choose_fallback()
                 if fallback != "wifi":
-                    dns_path = fallback
-                    append_splitnet_log(f"NextDNS is unreachable over Wi-Fi; DNS now goes via {dns_path}")
+                    dns_path, fallback_vote = fallback, None
+                    append_splitnet_log(
+                        f"NextDNS is unreachable over Wi-Fi; DNS now goes via {dns_path_label(dns_path, settings)}")
             elif dns_path != "wifi" and doh_ok_n >= 2:
-                dns_path = "wifi"
+                dns_path, fallback_vote = "wifi", None
                 append_splitnet_log("NextDNS works over Wi-Fi again; DNS is back on Wi-Fi")
+            elif dns_path != "wifi" and doh_fail >= 2 and doh_fail % 2 == 0:  # every ~30 s: probes take time
+                choice = choose_fallback()
+                if choice in (dns_path, "wifi"):
+                    fallback_vote = None
+                elif choice != fallback_vote:
+                    fallback_vote = choice
+                else:
+                    dns_path, fallback_vote = choice, None
+                    append_splitnet_log(f"NextDNS is still unreachable over Wi-Fi; DNS now goes via "
+                                        f"{dns_path_label(dns_path, settings)}")
         if dns_path == "cellular" and not cell_up or dns_path == "proton" and not proton_dev:
-            dns_path = dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev)
+            dns_path, fallback_vote = choose_fallback(), None
 
         if settings.get("learn_blocked", True):
             try:
@@ -2739,11 +2809,13 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         first_ns = default_dns_server(sc_dns.stdout)
         if first_ns != "172.19.0.1":
             issues.append(f"SplitNet DNS (172.19.0.1) is not the first resolver (current: {first_ns or 'none'})")
+    proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
     if not cell_stats["active"]:
         if running:
+            steam_link = "Proton" if plan_routes(False, proton_dev)["steam"] == "proton" else "Wi-Fi"
             issues.append(
-                f"Cellular ({cell_label} / {cell_dev}) is inactive — Steam is using Wi-Fi until the iPhone reconnects "
-                "(check Hotspot & 'Disable unless needed')"
+                f"Cellular ({cell_label} / {cell_dev}) is inactive — Steam is using {steam_link} until the iPhone "
+                "reconnects (check Hotspot & 'Disable unless needed')"
             )
         else:
             issues.append(f"Cellular ({cell_label} / {cell_dev}) is inactive — check Hotspot & 'Disable unless needed'")
@@ -2757,10 +2829,10 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             f"Internet Sharing shares this Mac's connection to the phone ({', '.join(conflicts)}): the phone loses "
             "internet while plugged in. Start SplitNet (or run `splitnet fix-tether`) to fix it"
         )
-    proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
     mode = read_mode() if running else None
     if running and mode and mode.get("dns") not in (None, "wifi"):
-        issues.append(f"NextDNS is unreachable over Wi-Fi; DNS is going via {mode['dns']} until it recovers")
+        issues.append(f"NextDNS is unreachable over Wi-Fi; DNS is going via {dns_path_label(mode['dns'], settings)} "
+                      "until it recovers")
     learned = learned_sites()
 
     if run_network_checks:
@@ -2942,7 +3014,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             f"({', '.join(CATEGORY_LABELS[x] for x in snap['categories'])}, + {snap['learned']['count']} learned)"
         )
         if r.get("dns", "wifi") != "wifi":
-            print(f"  DNS (NextDNS) goes via: {c(r['dns'], YELLOW)} (Wi-Fi DoH is failing)")
+            print(f"  DNS goes via:          {c(dns_path_label(r['dns'], load_settings()), YELLOW)} "
+                  "(NextDNS over Wi-Fi is failing)")
     print()
 
     w = snap["wifi"]

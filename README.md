@@ -54,8 +54,10 @@ Wi-Fi with `splitnet keep-on-wifi example.com`.
 
 - NextDNS over HTTPS when you set a profile ID; each link uses its own copy, so a blocked site's
   lookup goes over the same link as the site.
-- If NextDNS stops answering over Wi-Fi (twice in a row), lookups move to the phone, then Proton, then
-  the Wi-Fi's own DNS. They move back when Wi-Fi recovers.
+- If NextDNS stops answering over Wi-Fi (twice in a row), lookups move to the first of these that
+  works: NextDNS over the phone, NextDNS over Proton, Cloudflare's encrypted DNS over Wi-Fi (or
+  Quad9's, see `fallback_dns`), and only then the Wi-Fi's own, unencrypted DNS. They move back when
+  NextDNS answers over Wi-Fi again.
 - Campus and local names use the Wi-Fi's DHCP DNS, so intranet sites and the login portal keep
   working.
 - The NextDNS app can stay connected alongside SplitNet.
@@ -142,6 +144,7 @@ See `config/custom-apps.example.json`. Main keys:
 | `learn_blocked` | `true` | Learn blocked sites automatically. |
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
 | `proton_scope` | `"blocked"` | `"all"` sends all non-Steam traffic through Proton when it's connected. |
+| `fallback_dns` | `"cloudflare"` | Encrypted DNS used over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton is connected: `"cloudflare"`, `"quad9"`, or `"off"` to go straight to the Wi-Fi's own DNS. |
 | `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |
 | `wifi_domain_suffixes` | `[]` | Sites that always stay on Wi-Fi. |
 | `wifi_pinned_cidrs` | `[]` | IP ranges kept on Wi-Fi and outside the tunnel entirely: public IPv4 networks written like `"160.79.104.0/23"`, `/16` or narrower, at most 32. Anything else is ignored and listed by `splitnet status`. |

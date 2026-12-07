@@ -276,6 +276,31 @@ class BuildConfig(Sandbox):
         cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="dhcp")
         self.assertEqual(cfg["dns"]["final"], "wifi-dhcp")
 
+    def test_encrypted_fallback_config(self):
+        cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="alt")
+        self.assertEqual(cfg["dns"]["final"], "fallback-doh")
+        srv = next(s for s in cfg["dns"]["servers"] if s["tag"] == "fallback-doh")
+        self.assertEqual((srv["type"], srv["server"], srv["server_port"], srv["path"]),
+                         ("https", "1.1.1.1", 443, "/dns-query"))
+        self.assertEqual(self.selected(cfg, srv["detour"]), "wifi-out")
+        cfg, _ = sn.build_config(settings(fallback_dns="quad9"), cell_up=False, proton_dev=None, dns_path="alt")
+        self.assertEqual(next(s for s in cfg["dns"]["servers"] if s["tag"] == "fallback-doh")["server"], "9.9.9.9")
+        # Its own reload-needing shape, and only in that mode.
+        _, wifi = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="wifi")
+        self.assertNotEqual(meta["shape"], wifi["shape"])
+        cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="wifi")
+        self.assertNotIn("fallback-doh", {s["tag"] for s in cfg["dns"]["servers"]})
+
+    def test_encrypted_fallback_switched_off_uses_the_networks_dns(self):
+        cfg, meta = sn.build_config(settings(fallback_dns="off"), cell_up=False, proton_dev=None, dns_path="alt")
+        self.assertEqual((cfg["dns"]["final"], meta["dns_path"]), ("wifi-dhcp", "dhcp"))
+
+    def test_lookups_follow_their_traffic_on_the_encrypted_fallback(self):
+        # NextDNS over Wi-Fi is what's broken, so Steam's and blocked sites' NextDNS lookups take
+        # their own link, as on the network's DNS.
+        cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev="utun5", dns_path="alt")
+        self.assertEqual(self.dns_link(cfg, "rule_set"), "proton-out")
+
     def test_no_wifi_dns_server_means_no_guessed_plain_dns(self):
         # Was: no DHCP DNS known -> a made-up 45.90.28.0 on port 53, used for every lookup in "dhcp".
         sn.get_dhcp_dns = lambda dev: []
@@ -301,6 +326,12 @@ class BuildConfig(Sandbox):
                 path.write_text(json.dumps(cfg))
                 res = subprocess.run([SING_BOX, "check", "-c", str(path)], capture_output=True, text=True)
                 self.assertEqual(res.returncode, 0, f"cell={cell} proton={proton}: {res.stderr}")
+        for provider in ("cloudflare", "quad9"):
+            cfg, _ = sn.build_config(settings(fallback_dns=provider), cell_up=False, proton_dev=None, dns_path="alt")
+            path = self.tmp / f"cfg-alt-{provider}.json"
+            path.write_text(json.dumps(cfg))
+            res = subprocess.run([SING_BOX, "check", "-c", str(path)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"encrypted fallback {provider}: {res.stderr}")
         sn.get_dhcp_dns = lambda dev: []
         cfg, _ = sn.build_config(settings(), cell_up=False, proton_dev=None, dns_path="dhcp")
         path = self.tmp / "cfg-no-dhcp-dns.json"
@@ -512,6 +543,12 @@ class WifiOutage(unittest.TestCase):
         self.assertEqual(sn.dns_fallback(True, False, None), "dhcp")
         self.assertEqual(sn.dns_fallback(False, False, None), "wifi")
 
+    def test_encrypted_fallback_comes_before_the_networks_plain_dns(self):
+        self.assertEqual(sn.dns_fallback(True, False, None, alt_ok=True), "alt")
+        self.assertEqual(sn.dns_fallback(False, False, None, alt_ok=True), "alt")  # no DHCP DNS needed
+        self.assertEqual(sn.dns_fallback(True, True, None, alt_ok=True), "cellular")
+        self.assertEqual(sn.dns_fallback(True, False, "utun5", alt_ok=True), "proton")
+
     def test_address_events(self):
         self.assertIsNone(sn.wifi_address_event("10.2.0.5", "10.2.0.5"))
         self.assertEqual(sn.wifi_address_event("10.2.0.5", None), "lost")
@@ -521,18 +558,28 @@ class WifiOutage(unittest.TestCase):
     def run_watcher(self, ips):
         """Runs the watcher loop once per entry in `ips` (Wi-Fi's address on that pass) with every
         side effect faked, and returns (reload calls, dns_path of every config written)."""
+        return self.run_passes([{"ip": ip, "nextdns": ip is not None, "alt": False} for ip in ips])
+
+    def run_passes(self, passes, probes=None):
+        """Like run_watcher, but each pass says Wi-Fi's address and whether NextDNS ("nextdns") and
+        the encrypted fallback ("alt") answer over Wi-Fi. Fallback probes are appended to `probes`."""
 
         class Done(BaseException):
             pass
 
-        script = iter(ips)
-        state = {"ip": next(script)}
+        script = iter(passes)
+        state = dict(next(script))
 
         def next_pass(seconds):  # every pass of the loop ends in a sleep
             try:
-                state["ip"] = next(script)
+                state.update(next(script))
             except StopIteration:
                 raise Done()
+
+        def fallback_doh_ok(s, dev):
+            if probes is not None:
+                probes.append(dev)
+            return state["ip"] is not None and state["alt"]
 
         def iface_info(dev):
             return {"exists": True, "active": True, "ipv4": state["ip"], "ipv6": []}
@@ -558,7 +605,9 @@ class WifiOutage(unittest.TestCase):
             "pin_wifi_routes": lambda s, d: None,
             "clash_get": lambda *a, **k: {"version": "1.14"},
             "dns_through_tunnel_ok": lambda: state["ip"] is not None,
-            "wifi_doh_ok": lambda s, d: state["ip"] is not None,
+            "wifi_doh_ok": lambda s, d: state["ip"] is not None and state["nextdns"],
+            "fallback_doh_ok": fallback_doh_ok,
+            "get_dhcp_dns": lambda dev: ["10.0.58.108"],
             "write_and_check_config": write_config,
             "apply_selectors": lambda sel, port=9090: True,
             "reload_singbox": reloads,
@@ -585,6 +634,46 @@ class WifiOutage(unittest.TestCase):
     def test_steady_wifi_never_reloads(self):
         reloads, written = self.run_watcher(["10.2.34.156"] * 40)
         self.assertEqual((reloads, written), (0, []))
+
+    IP = "10.2.34.156"
+
+    def phase(self, n, nextdns, alt):
+        return [{"ip": self.IP, "nextdns": nextdns, "alt": alt}] * n
+
+    def test_nextdns_blocked_on_wifi_uses_encrypted_dns_not_the_networks(self):
+        probes = []
+        _, written = self.run_passes(self.phase(15, False, True), probes)
+        self.assertEqual(written, ["alt"])
+        self.assertTrue(probes and set(probes) == {"en0"}, probes)
+
+    def test_fallbacks_follow_the_encrypted_dns_and_return_to_nextdns(self):
+        # NextDNS blocked throughout the first three phases: the encrypted fallback answers, stops
+        # answering (-> the network's DNS), answers again (-> back to it); then NextDNS is back.
+        # NextDNS is checked every 5 passes; on a fallback the choice is re-checked every other time.
+        passes = (self.phase(30, False, True) + self.phase(30, False, False) + self.phase(30, False, True)
+                  + self.phase(15, True, True))
+        _, written = self.run_passes(passes)
+        self.assertEqual(written, ["alt", "dhcp", "alt", "wifi"])
+
+    def test_one_dropped_fallback_probe_changes_nothing(self):
+        passes = self.phase(30, False, True) + self.phase(10, False, False) + self.phase(30, False, True)
+        _, written = self.run_passes(passes)
+        self.assertEqual(written, ["alt"])
+
+    def test_fallback_is_probed_every_other_check_once_on_it(self):
+        probes = []
+        self.run_passes(self.phase(60, False, True), probes)
+        # NextDNS checks at passes 5..60 (12): the switch at the 2nd, then re-checks at 4, 6, ... 12.
+        self.assertEqual(len(probes), 1 + 5)
+
+    def test_without_the_encrypted_fallback_the_networks_dns_is_used(self):
+        _, written = self.run_passes(self.phase(15, False, False))
+        self.assertEqual(written, ["dhcp"])
+
+    def test_new_wifi_address_gives_nextdns_another_try(self):
+        passes = self.phase(15, False, True) + [{"ip": "10.2.40.7", "nextdns": True, "alt": True}] * 5
+        _, written = self.run_passes(passes)
+        self.assertEqual(written, ["alt", "wifi"])
 
 
 class PinnedCidrSettings(unittest.TestCase):
@@ -924,12 +1013,72 @@ class PeriodicChecks(unittest.TestCase):
         self.assertIn(("https://store.steampowered.com", "en0"), probes)
         self.assertIn("steam_wifi", snap["checks"])
 
+    def test_phone_gone_names_where_steam_really_goes(self):
+        # Seen live: Proton connected, phone unplugged; status said Steam was on Wi-Fi, but it was on Proton.
+        running = {
+            "singbox_pid": lambda: 4242,
+            "clash_get": lambda *a, **k: None,
+            "read_mode": lambda: {"dns": "wifi"},
+            "run": lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+            "default_dns_server": lambda out: "172.19.0.1",
+            "iface_info": lambda dev: {"exists": True, "active": dev != "en7", "ipv4": "192.0.2.5", "ipv6": []},
+        }
+        for proton, link in (("utun12", "Proton"), (None, "Wi-Fi")):
+            snap, _ = self.snapshot(extra_fakes=dict(running, detect_proton=lambda p=proton: p))
+            msg = next(i for i in snap["issues"] if i.startswith("Cellular"))
+            self.assertIn(f"Steam is using {link} until", msg)
+
     def test_cli_flag(self):
         with mock.patch.object(sn, "gather_snapshot", return_value={}) as g, \
                 mock.patch.object(sn.sys, "argv", ["splitnet", "json", "--checks"]), \
                 contextlib.redirect_stdout(io.StringIO()):
             sn.main()
         g.assert_called_once_with(run_network_checks=True, steam_wifi_probe=False)
+
+
+class EncryptedFallback(unittest.TestCase):
+    """When NextDNS is blocked on Wi-Fi with no phone or Proton, lookups went to the campus DNS in
+    plain text. Another encrypted DNS is tried first."""
+
+    def test_setting(self):
+        for value, want in (("quad9", "quad9"), ("off", "off"), ("cloudflare", "cloudflare"),
+                            ("8.8.8.8", "cloudflare"), (None, "cloudflare"), (3, "cloudflare")):
+            raw = {} if value is None else {"fallback_dns": value}
+            with mock.patch.object(sn, "raw_settings", return_value=raw), mock.patch.object(sn, "ensure_dirs"):
+                self.assertEqual(sn.load_settings()["fallback_dns"], want, value)
+
+    def test_probe_query_is_example_com_a(self):
+        import base64
+        wire = base64.urlsafe_b64decode(sn.EXAMPLE_DNS_QUERY + "=" * (-len(sn.EXAMPLE_DNS_QUERY) % 4))
+        self.assertEqual(wire[4:6], b"\x00\x01")  # one question
+        self.assertEqual(wire[12:], b"\x07example\x03com\x00\x00\x01\x00\x01")  # example.com IN A
+
+    def probe(self, provider, out="200 application/dns-message", code=0):
+        calls = []
+
+        def run(cmd, timeout=None):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, code, out, "")
+
+        with mock.patch.object(sn, "run", run):
+            return sn.fallback_doh_ok(settings(fallback_dns=provider), "en0"), calls
+
+    def test_probe_goes_over_wifi_to_the_providers_ip(self):
+        ok, calls = self.probe("quad9")
+        self.assertTrue(ok)
+        cmd = calls[0]
+        self.assertEqual(cmd[cmd.index("--interface") + 1], "en0")
+        self.assertTrue(cmd[-1].startswith("https://9.9.9.9/dns-query?dns="), cmd[-1])
+
+    def test_probe_failures(self):
+        self.assertFalse(self.probe("cloudflare", out="403 text/html")[0])  # a firewall's block page
+        self.assertFalse(self.probe("cloudflare", out="000 ", code=28)[0])  # timed out
+        ok, calls = self.probe("off")
+        self.assertEqual((ok, calls), (False, []))
+
+    def test_labels(self):
+        self.assertEqual(sn.dns_path_label("alt", settings(fallback_dns="quad9")), "Quad9's encrypted DNS over Wi-Fi")
+        self.assertIn("unencrypted", sn.dns_path_label("dhcp", settings()))
 
 
 PROTON_PROXY = {"name": "Proton VPN Split tunneling", "app": "ProtonVPN", "bundle": "ch.protonvpn.mac.Transparent-Proxy"}

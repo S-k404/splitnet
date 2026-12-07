@@ -12,6 +12,7 @@
   "learn_blocked": true,
   "proton": "auto",
   "proton_scope": "blocked",
+  "fallback_dns": "cloudflare",
   "extra_process_names": [],
   "extra_process_path_regex": [],
   "extra_domain_suffixes": [],
