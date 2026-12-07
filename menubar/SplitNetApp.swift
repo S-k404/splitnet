@@ -2523,6 +2523,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private var pollTimer: Timer?
     private var pingTimer: Timer?
     private var healthTimer: Timer?
+    private var outsideClickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -2580,6 +2581,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func statusBarClicked(_ sender: NSStatusBarButton) {
         if let ev = NSApp.currentEvent, ev.type == .rightMouseUp {
+            if popover.isShown { popover.performClose(sender) }
             showQuickContextMenu(sender: sender, event: ev)
             return
         }
@@ -2596,7 +2598,34 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             }
             store.activateForeground()
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+            watchForOutsideClicks()
         }
+    }
+
+    /// `.transient` alone misses clicks in other apps when this menu-bar-only app never became active.
+    private func watchForOutsideClicks() {
+        stopWatchingOutsideClicks()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in
+                // `.applicationDefined` means an alert or file picker is open on the popover's behalf.
+                guard let self = self, self.popover.isShown, self.popover.behavior == .transient else { return }
+                // A click on the menu bar item belongs to its button; closing here would just reopen it.
+                if let frame = self.statusItem.button?.window?.frame,
+                   frame.insetBy(dx: 0, dy: -1).contains(NSEvent.mouseLocation) { return }
+                self.popover.performClose(nil)
+            }
+        }
+    }
+
+    private func stopWatchingOutsideClicks() {
+        if let monitor = outsideClickMonitor { NSEvent.removeMonitor(monitor) }
+        outsideClickMonitor = nil
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        stopWatchingOutsideClicks()
     }
 
     private func showQuickContextMenu(sender: NSStatusBarButton, event: NSEvent) {
@@ -2674,13 +2703,11 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         let topVal: String
         let botPrefix: String
         let botVal: String
-        let botIsTeal: Bool
         if style == .stackedSplit {
             topPrefix = "W"
             topVal = store.wifiActive ? store.formatRate(store.wifiRxBps, compact: true) : "Off"
             botPrefix = "C"
             botVal = store.cellActive ? store.formatRate(store.cellRxBps, compact: true) : "Off"
-            botIsTeal = isRunning
         } else {
             let dl = store.wifiRxBps + store.cellRxBps
             let ul = store.wifiTxBps + store.cellTxBps
@@ -2688,7 +2715,6 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             topVal = store.formatRate(dl, compact: true)
             botPrefix = "↑"
             botVal = store.formatRate(ul, compact: true)
-            botIsTeal = false
         }
 
         let prefixFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold)
@@ -2711,70 +2737,52 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
         let height = MB.height
 
+        // Monochrome like the system's own items; colour only when something needs attention.
+        let needsAttention = isBusy || (isRunning && hasIssues)
+        let isOff = !(isRunning || isBusy)
+
         let img = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
             appearance.performAsCurrentDrawingAppearance {
+                // A template image is tinted by macOS, so only its alpha matters. A coloured one has to
+                // pick black or white for the text itself.
                 let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-                let primaryColor = isDark ? NSColor.white : NSColor.black
-                let secondaryColor = isDark ? NSColor.white.withAlphaComponent(0.68) : NSColor.black.withAlphaComponent(0.62)
-                let prefixColor = isDark ? NSColor.white.withAlphaComponent(0.55) : NSColor.black.withAlphaComponent(0.52)
-
-                let iconColor: NSColor
-                if isBusy {
-                    iconColor = isDark
-                        ? NSColor(srgbRed: 1.0, green: 0.78, blue: 0.25, alpha: 1.0)
-                        : NSColor.systemOrange
-                } else if isRunning {
-                    if hasIssues {
-                        iconColor = isDark
-                            ? NSColor(srgbRed: 1.0, green: 0.65, blue: 0.22, alpha: 1.0)
-                            : NSColor.systemOrange
-                    } else {
-                        iconColor = isDark
-                            ? NSColor(srgbRed: 0.24, green: 0.90, blue: 0.48, alpha: 1.0)
-                            : NSColor(srgbRed: 0.08, green: 0.65, blue: 0.30, alpha: 1.0)
-                    }
-                } else {
-                    iconColor = isDark
-                        ? NSColor(srgbRed: 1.0, green: 0.36, blue: 0.36, alpha: 1.0)
-                        : NSColor.systemRed
-                }
+                let ink = needsAttention && isDark ? NSColor.white : NSColor.black
 
                 let glyphRect = NSRect(x: MB.inset, y: (height - MB.glyph) / 2, width: MB.glyph, height: MB.glyph)
-                SplitGlyph.draw(
-                    in: glyphRect,
-                    color: iconColor,
-                    cellularColor: iconColor,
-                    cellularOff: !(isRunning || isBusy),
-                    lineWidth: 1.7
-                )
+                let glyphColor = needsAttention ? NSColor.systemOrange : ink
+                if let ctx = NSGraphicsContext.current?.cgContext {
+                    ctx.saveGState()
+                    ctx.setAlpha(isOff ? 0.45 : 1.0)
+                    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                    SplitGlyph.draw(in: glyphRect, color: glyphColor, cellularColor: glyphColor,
+                                    cellularOff: isOff, lineWidth: 1.6)
+                    ctx.endTransparencyLayer()
+                    ctx.restoreGState()
+                }
 
                 guard style != .iconOnly else { return }
 
                 let prefixX = MB.inset + MB.glyph + MB.glyphToText
-                let valueX = prefixX + prefixColumn + MB.prefixToValue
+                let valueRight = prefixX + prefixColumn + MB.prefixToValue + valueColumn
 
-                func drawLine(prefix: String, value: String, y: CGFloat, prefixColor pc: NSColor, valueColor vc: NSColor, weight: NSFont.Weight) {
+                func drawLine(prefix: String, value: String, y: CGFloat) {
                     NSString(string: prefix).draw(
                         at: NSPoint(x: prefixX, y: y + 0.5),
-                        withAttributes: [.font: prefixFont, .foregroundColor: pc]
+                        withAttributes: [.font: prefixFont, .foregroundColor: ink.withAlphaComponent(0.55)]
                     )
-                    let vAttrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: weight),
-                        .foregroundColor: vc,
-                    ]
-                    NSString(string: value).draw(at: NSPoint(x: valueX, y: y), withAttributes: vAttrs)
+                    let attrs: [NSAttributedString.Key: Any] = [.font: valueFont, .foregroundColor: ink]
+                    let text = NSString(string: value)
+                    text.draw(at: NSPoint(x: valueRight - text.size(withAttributes: attrs).width, y: y),
+                              withAttributes: attrs)
                 }
 
-                drawLine(prefix: topPrefix, value: topVal, y: MB.topLineY,
-                         prefixColor: prefixColor, valueColor: primaryColor, weight: .semibold)
-                drawLine(prefix: botPrefix, value: botVal, y: MB.bottomLineY,
-                         prefixColor: botIsTeal ? NSColor.systemTeal.withAlphaComponent(0.85) : prefixColor,
-                         valueColor: botIsTeal ? NSColor.systemTeal : secondaryColor, weight: .medium)
+                drawLine(prefix: topPrefix, value: topVal, y: MB.topLineY)
+                drawLine(prefix: botPrefix, value: botVal, y: MB.bottomLineY)
             }
             return true
         }
-        img.isTemplate = false
-        img.accessibilityDescription = "SplitNet"
+        img.isTemplate = !needsAttention
+        img.accessibilityDescription = isOff ? "SplitNet, off" : "SplitNet"
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         button.image = img
