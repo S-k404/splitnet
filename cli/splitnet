@@ -35,7 +35,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-phone-check-logs-v25"
+SPLITNET_BUILD = "2026-12-07-log-trim-v26"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -1851,7 +1851,8 @@ def read_mode() -> dict | None:
 
 
 def rotate_log_if_big(limit: int = 10 * 1024 * 1024, keep: int = 512 * 1024) -> None:
-    """Keep the log bounded while sing-box runs. Both writers append, so truncating in place is safe."""
+    """Keep the log bounded (the watcher while sing-box runs, and `start`), keeping its last `keep`
+    bytes in splitnet.log.1. Both writers append, so truncating in place is safe."""
     try:
         if LOG_PATH.stat().st_size <= limit:
             return
@@ -2792,9 +2793,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                 break
             time.sleep(0.25)
 
-    # Rotate log if > 5 MB
-    if LOG_PATH.exists() and LOG_PATH.stat().st_size > 5 * 1024 * 1024:
-        LOG_PATH.unlink()
+    # Trim the log past 5 MB, keeping its last part in splitnet.log.1: deleting it lost the lines just
+    # written about why SplitNet stopped or restarted (2026-12-07 19:44).
+    rotate_log_if_big(limit=5 * 1024 * 1024)
 
     with open(LOG_PATH, "a") as logf:
         proc = subprocess.Popen(
