@@ -25,7 +25,7 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v11"
+SPLITNET_BUILD = "2026-12-07-live-switch-v12"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -128,7 +128,11 @@ def c(text: str, code: str) -> str:
 
 
 def run(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    """A command that overruns its timeout counts as a failed command (exit 124), not a crash."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"timed out after {timeout}s")
 
 
 def chown_to_owner(path: Path) -> None:
