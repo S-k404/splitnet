@@ -341,5 +341,22 @@ class Retries(unittest.TestCase):
         self.assertEqual(self.attempts(results, passed=sn.steam_passed), ((True, "200", 1), 2))
 
 
+class BusyLink(unittest.TestCase):
+    TIMEOUT = "curl: (28) Connection timed out after 6006 milliseconds"
+
+    def check(self, detail, busy):
+        result = {"ok": False, "detail": detail}
+        return sn.excused_as_busy(result, busy), result["detail"]
+
+    def test_timeout_on_a_busy_link_is_not_a_warning(self):
+        self.assertEqual(self.check(self.TIMEOUT, True), (True, "Link busy, check timed out"))
+
+    def test_timeout_on_an_idle_link_still_warns(self):
+        self.assertEqual(self.check(self.TIMEOUT, False), (False, self.TIMEOUT))
+
+    def test_other_errors_warn_even_when_busy(self):
+        self.assertEqual(self.check("HTTP 403", True), (False, "HTTP 403"))
+
+
 if __name__ == "__main__":
     unittest.main()
