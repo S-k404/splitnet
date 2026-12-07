@@ -1862,5 +1862,30 @@ class RootHardening(unittest.TestCase):
         self.assertIsInstance(json.loads(res.stdout), dict)
 
 
+class LogTrim(Sandbox):
+    def test_a_big_log_keeps_its_last_part(self):
+        # 2026-12-07 19:44: `start` deleted a log past 5 MB, and with it the "Restarting (asked ...)"
+        # line written just before. Now its last part moves to splitnet.log.1.
+        last = b"Restarting (asked from the menu bar or `splitnet restart`)\n"
+        sn.LOG_PATH.write_bytes(b"x" * (6 * 1024 * 1024) + last)
+        sn.rotate_log_if_big(limit=5 * 1024 * 1024)
+        self.assertEqual(sn.LOG_PATH.stat().st_size, 0)
+        kept = sn.LOG_PATH.with_suffix(".log.1").read_bytes()
+        self.assertTrue(kept.endswith(last))
+        self.assertEqual(len(kept), 512 * 1024)
+
+    def test_a_small_log_is_left_alone(self):
+        sn.LOG_PATH.write_bytes(b"short\n")
+        sn.rotate_log_if_big(limit=5 * 1024 * 1024)
+        self.assertEqual(sn.LOG_PATH.read_bytes(), b"short\n")
+        self.assertFalse(sn.LOG_PATH.with_suffix(".log.1").exists())
+
+    def test_start_trims_instead_of_deleting(self):
+        src = (Path(__file__).resolve().parent.parent / "cli" / "splitnet").read_text()
+        start = src[src.index("def cmd_start("):src.index("\ndef ", src.index("def cmd_start(") + 1)]
+        self.assertIn("rotate_log_if_big(limit=5 * 1024 * 1024)", start)
+        self.assertNotIn("LOG_PATH.unlink()", start)
+
+
 if __name__ == "__main__":
     unittest.main()

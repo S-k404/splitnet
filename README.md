@@ -255,3 +255,7 @@ Nothing is uploaded anywhere. The log, learned-site list and probe cache stay on
 folder (and `~/.config/sing-box`), so other accounts on the Mac can't read them. Probes only make a TLS
 handshake to sites you already opened, and never to sites already on a list. The menu bar's stats come
 from sing-box's local API on `127.0.0.1`, which is protected by a random secret.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
