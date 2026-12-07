@@ -1101,6 +1101,23 @@ def test_nextdns_live(
         return {"ok": False, "error": f"Invalid JSON ({e})", "latency_ms": ms}
 
 
+def probe_passed(result: tuple | dict) -> bool:
+    return bool(result.get("ok") if isinstance(result, dict) else result[0])
+
+
+def steam_passed(result: tuple) -> bool:
+    return result[0] and result[1] in ("200", "301", "302")
+
+
+def retry_once(probe, *args, passed=probe_passed):
+    """Phone links often drop a single request, so only a second failure is worth a warning."""
+    result = probe(*args)
+    if passed(result):
+        return result
+    time.sleep(0.5)
+    return probe(*args)
+
+
 def append_splitnet_log(msg: str) -> None:
     try:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
@@ -2105,21 +2122,23 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
     if run_network_checks:
         dhcp_dns = get_dhcp_dns(wifi_dev)
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            f_wifi_ip = pool.submit(curl_probe, "https://api.ipify.org", wifi_dev, False, 3.5)
+            f_wifi_ip = pool.submit(retry_once, curl_probe, "https://api.ipify.org", wifi_dev, False, 3.5)
             f_wifi_ping = pool.submit(ping_probe, wifi_dev, "1.1.1.1", 4)
-            f_wifi_dns = pool.submit(test_udp_dns, wifi_dev, dhcp_dns[0])
+            f_wifi_dns = pool.submit(retry_once, test_udp_dns, wifi_dev, dhcp_dns[0])
             f_wifi_doh = pool.submit(
+                retry_once,
                 curl_probe,
                 f"https://dns.nextdns.io/{settings['nextdns_id']}?name=example.com&type=A",
                 wifi_dev,
                 False,
                 3.5,
             )
-            f_sys_nd = pool.submit(test_nextdns_live, 4.0)
+            f_sys_nd = pool.submit(retry_once, test_nextdns_live, 4.0)
             if cell_stats["active"]:
-                f_cell_ip = pool.submit(curl_probe, "https://api.ipify.org", cell_dev, False, 6.0)
+                f_cell_ip = pool.submit(retry_once, curl_probe, "https://api.ipify.org", cell_dev, False, 6.0)
                 f_cell_ping = pool.submit(ping_probe, cell_dev, "1.1.1.1", 4)
                 f_cell_doh = pool.submit(
+                    retry_once,
                     curl_probe,
                     f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
                     cell_dev,
@@ -2127,12 +2146,15 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
                     6.0,
                 )
                 f_cell_nd_live = pool.submit(
+                    retry_once,
                     test_nextdns_live,
                     6.0,
                     cell_dev,
                     settings["nextdns_id"],
                 )
-                f_st_cell = pool.submit(curl_probe, "https://store.steampowered.com", cell_dev, True, 8.0)
+                f_st_cell = pool.submit(
+                    retry_once, curl_probe, "https://store.steampowered.com", cell_dev, True, 8.0, passed=steam_passed
+                )
                 f_st_wifi = pool.submit(curl_probe, "https://store.steampowered.com", wifi_dev, True, 3.5)
             else:
                 f_cell_ip = f_cell_ping = f_cell_doh = f_cell_nd_live = f_st_cell = f_st_wifi = None
@@ -2186,7 +2208,7 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
 
             st_cell_ok, st_cell_code, st_cell_ms = f_st_cell.result()
             checks["steam_cell"] = {
-                "ok": st_cell_ok and st_cell_code in ("200", "301", "302"),
+                "ok": steam_passed((st_cell_ok, st_cell_code)),
                 "detail": f"HTTP {st_cell_code}" if st_cell_ok else st_cell_code,
                 "latency_ms": st_cell_ms,
             }
