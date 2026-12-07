@@ -195,6 +195,7 @@ See `config/custom-apps.example.json`. Main keys:
 
 | Key | Default | Meaning |
 |---|---|---|
+| `steam_5g_only` | `false` | Steam and games use the phone only while it's on 5G (see Troubleshooting). |
 | `nextdns_id` | `""` | NextDNS profile ID. Empty means NextDNS without a profile (no filtering). |
 | `categories` | all `true` | `games` (stores phone only, with Steam; engines phone first), `gambling`, `streaming`, `torrents` |
 | `learn_blocked` | `true` | Learn blocked sites automatically. |
@@ -216,6 +217,11 @@ See `config/custom-apps.example.json`. Main keys:
   lists each time Steam couldn't use the phone, why, and the network the phone was on. If the drops
   come on 5G, set *Settings → Mobile Service → Mobile Data Options → Voice & Data → 5G On* (not
   *5G Auto*) on the phone: it stays on 5G instead of switching to LTE and back.
+- **Steam only on 5G:** turn on *Steam Only on 5G* in the menu bar (or `splitnet steam-5g-only on`)
+  and Steam and games use the phone only while it says it's on 5G. On LTE they wait, offline, and
+  come back by themselves within about 15 seconds of 5G returning; blocked sites and game engines use
+  Proton or the Wi-Fi meanwhile. It needs the same Bluetooth report as *Phone Network*: with no report
+  for 15 minutes, Steam isn't held back.
 - **Steam downloads are slow on a good phone link:** Steam can hand out download servers far away,
   even for the nearest *Download Region*, and every extra 100 ms of round trip slows each download.
   The server names in Steam's `logs/content_log.txt` carry airport codes (`hkg`, `sgp`, `bom`...);

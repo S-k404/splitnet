@@ -351,6 +351,17 @@ class BuildConfig(Sandbox):
         cfg, meta = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False, phone_no_data=True)
         self.assertEqual((self.selected(cfg, "steam-via"), meta["phone_no_data"]), ("cellular-out", False))
 
+    def test_a_phone_off_5g_is_shown_as_such(self):
+        cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=False, phone_not_5g=True)
+        self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
+        self.assertEqual(sn.steam_route_label(meta), "nothing (the phone isn't on 5G; Steam only on 5G is on)")
+        self.assertTrue(sn.state_record(meta, "sig")["phone_not_5g"])
+        _, with_phone = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False)
+        self.assertEqual(meta["shape"], with_phone["shape"])  # switched live
+        _, meta = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False, phone_not_5g=True)
+        self.assertFalse(meta["phone_not_5g"])
+        self.assertEqual(sn.link_sig(None, None, "wifi", phone_not_5g=True), "cell=- proton=- dns=wifi phone=not5g")
+
     def test_anthropic_stays_out_of_the_tunnel(self):
         cfg, _ = self.build(True, False)
         self.assertIn("160.79.104.0/23", cfg["inbounds"][0]["route_exclude_address"])
@@ -895,7 +906,7 @@ class WifiOutage(unittest.TestCase):
         return self.run_passes([{"ip": ip, "nextdns": ip is not None, "alt": False} for ip in ips])
 
     def run_passes(self, passes, probes=None, config_changed=None, configs=None, shape="S", selected=None,
-                   start_sig="cell=- proton=- dns=wifi", logs=None):
+                   start_sig="cell=- proton=- dns=wifi", logs=None, five_g_only=False):
         """Like run_watcher, but each pass says Wi-Fi's address and whether NextDNS ("nextdns") and
         the encrypted fallback ("alt") answer over Wi-Fi, and optionally whether the Wi-Fi is the
         phone's hotspot ("hotspot"), whether the phone's link is up ("phone") and whether its data
@@ -944,7 +955,7 @@ class WifiOutage(unittest.TestCase):
         restarts = mock.Mock()
         fakes = {
             "read_mode": lambda: {"sig": start_sig, "shape": "S", "dns": "wifi"},
-            "load_settings": lambda: settings(learn_blocked=False),
+            "load_settings": lambda: settings(learn_blocked=False, steam_5g_only=five_g_only),
             "detect_interfaces": lambda s: ("en0", "en7", "iPhone USB"),
             "cell_link_up": lambda dev: bool(state.get("phone")),
             "tcp_connects": lambda dev, *a, **k: state.get("data", True),
@@ -1038,6 +1049,36 @@ class WifiOutage(unittest.TestCase):
         nets = [m for m in logs if m.startswith("Phone network")]
         self.assertEqual(nets, ["Phone network: ? -> LTE (signal 2/4, at 18:43:55)",
                                 "Phone network: LTE -> 5G (signal 1/4, at 18:44:26)"])
+
+    def test_steam_only_on_5g_holds_the_phone_back_on_lte(self):
+        # The toggle: on LTE the phone counts as gone (Steam waits, live), on 5G it's back.
+        configs, selected, logs = [], [], []
+        lte = {"type": "LTE", "signal": 2, "at": "00:33:10"}
+        five_g = {"type": "5G", "signal": 2, "at": "00:35:40"}
+        on = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}
+        passes = [dict(on, net=lte)] * 20 + [dict(on, net=five_g)] * 20
+        restarts, _ = self.run_passes(passes, configs=configs, config_changed=False, selected=selected,
+                                      start_sig="cell=en7 proton=- dns=wifi", logs=logs, five_g_only=True)
+        self.assertEqual(restarts, 0)
+        self.assertEqual([(c["cell_up"], c["phone_not_5g"]) for c in configs], [(False, True), (True, False)])
+        self.assertEqual(len(selected), 2)  # both switched live
+        self.assertIn("Steam only on 5G: the phone is on LTE; Steam waits for 5G", logs)
+        self.assertIn("Steam only on 5G: the phone is on 5G; Steam may use it again", logs)
+
+    def test_steam_on_lte_is_left_alone_with_the_toggle_off(self):
+        configs = []
+        on = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True,
+              "net": {"type": "LTE", "signal": 2, "at": "00:33:10"}}
+        self.run_passes([on] * 40, configs=configs, config_changed=False, selected=[],
+                        start_sig="cell=en7 proton=- dns=wifi")
+        self.assertEqual(configs, [])
+
+    def test_steam_only_on_5g_lets_an_unknown_network_through(self):
+        configs = []
+        on = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}  # Bluetooth off: no reports
+        self.run_passes([on] * 40, configs=configs, config_changed=False, selected=[],
+                        start_sig="cell=en7 proton=- dns=wifi", five_g_only=True)
+        self.assertEqual(configs, [])
 
     def test_the_phones_network_is_not_read_without_the_phone(self):
         logs = []
