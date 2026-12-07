@@ -681,6 +681,62 @@ def detect_proton() -> str | None:
     return tenish[0] if len(tenish) == 1 else None
 
 
+NE_PREFS = "/Library/Preferences/com.apple.networkextension.plist"
+
+
+def dns_capturing_proxies(prefs: str = NE_PREFS) -> list[dict]:
+    """Transparent proxies that are on right now, e.g. Proton VPN's Split Tunneling. One takes over
+    the connections of the apps on its list, including the DNS lookups macOS makes for them, and
+    sends them itself, bound to Wi-Fi, where SplitNet's DNS (172.19.0.1) can't be reached: those
+    lookups never get an answer, and macOS keeps retrying them while other apps' lookups for the
+    same name wait behind them.
+
+    Switching Split Tunneling off disconnects the proxy but leaves its configuration Enabled and its
+    extension process running, so "on" means the extension is holding connections."""
+    try:
+        with open(prefs, "rb") as fh:
+            objs = plistlib.load(fh).get("$objects") or []
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return []
+
+    def deref(v):
+        return objs[v.data] if isinstance(v, plistlib.UID) and v.data < len(objs) else v
+
+    found = []
+    for obj in objs:
+        if not isinstance(obj, dict) or "VPN" not in obj or "Name" not in obj:
+            continue
+        vpn = deref(obj["VPN"])
+        # TunnelType 2 is an app proxy; 1 (packet tunnels such as Proton's VPN itself) is harmless here.
+        if not isinstance(vpn, dict) or deref(vpn.get("TunnelType")) != 2 or deref(vpn.get("Enabled")) is not True:
+            continue
+        proto = deref(vpn.get("Protocol"))
+        bundle = deref(proto.get("NEProviderBundleIdentifier")) if isinstance(proto, dict) else None
+        if isinstance(bundle, str) and bundle:
+            app = deref(obj.get("ApplicationName"))
+            found.append({"name": str(deref(obj["Name"])), "app": app if isinstance(app, str) else "", "bundle": bundle})
+    if not found:
+        return []
+    procs = run(["ps", "-axo", "pid=,command="], timeout=3).stdout.splitlines()
+    return [p for p in found
+            if any(proxy_has_flows(line.split(None, 1)[0]) for line in procs if p["bundle"] in line)]
+
+
+def proxy_has_flows(pid: str) -> bool:
+    out = run(["nettop", "-p", pid, "-L", "1", "-n", "-x", "-J", "bytes_in,bytes_out"], timeout=5).stdout
+    return any(line.startswith(("tcp", "udp")) for line in out.splitlines())
+
+
+def proxy_dns_warning(proxy: dict) -> str:
+    if proxy["bundle"].startswith("ch.protonvpn."):
+        return ("Proton VPN's Split Tunneling is on: it takes over DNS lookups for the apps on its list and sends "
+                "them where SplitNet can't answer, so sites fail to load in those apps. Turn it off in Proton VPN's "
+                "settings; SplitNet already decides what goes through Proton")
+    who = f"{proxy['name']} ({proxy['app']})" if proxy["app"] and proxy["app"] not in proxy["name"] else proxy["name"]
+    return (f"{who} is a transparent proxy and is on. If it handles DNS for the apps on its list, it sends their "
+            "lookups where SplitNet can't answer and sites fail to load in those apps: turn it off if that happens")
+
+
 def plan_routes(cell_up: bool, proton_dev: str | None) -> dict:
     """Which egress each class of traffic uses, given what is connected right now."""
     steam = "cellular" if cell_up else ("proton" if proton_dev else "wifi")
@@ -2273,6 +2329,19 @@ def state_record(meta: dict, sig: str) -> dict:
     }
 
 
+def wifi_preflight(wifi_dev: str, attempts: int = 3, pause: float = 1.5) -> tuple[bool, str]:
+    """Is there internet over Wi-Fi? Right after a stop (or `restart`) macOS is still moving DNS off
+    SplitNet and the first lookup can time out, so a failure is retried before giving up."""
+    ok, detail = False, "not checked"
+    for attempt in range(attempts):
+        ok, detail = curl_check("https://api.ipify.org", iface=wifi_dev, timeout=4)
+        if ok:
+            break
+        if attempt + 1 < attempts:
+            time.sleep(pause)
+    return ok, detail
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     settings = load_settings()
     ok, msg, meta = write_and_check_config(settings)
@@ -2294,7 +2363,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     elif not has_ifscope_default(cell_dev):
         cell_note = f"Cellular ({cell_dev}) has no scoped default route yet"
 
-    w_ok, w_ip = curl_check("https://api.ipify.org", iface=wifi_dev, timeout=4)
+    w_ok, w_ip = wifi_preflight(wifi_dev)
     if not w_ok:
         print(c(f"Pre-flight Wi-Fi ({wifi_dev}) check failed: {w_ip}", RED))
         return 1
@@ -2313,6 +2382,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     if singbox_pid() is not None:
         print(c("SplitNet is already running.", YELLOW))
         return 0
+
+    if os.geteuid() != 0:  # once, before handing over to the root helper
+        for proxy in dns_capturing_proxies():
+            print(c(proxy_dns_warning(proxy), YELLOW))
 
     require_sudo(["start"])
 
@@ -2691,6 +2764,9 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
     learned = learned_sites()
 
     if run_network_checks:
+        if running:
+            # First, so the app's two-line banner shows it: it's why lookups in some apps fail.
+            issues[:0] = [proxy_dns_warning(p) for p in dns_capturing_proxies()]
         dhcp_dns = get_dhcp_dns(wifi_dev)
         before, started = net_bytes(), time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:

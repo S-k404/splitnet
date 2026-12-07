@@ -878,7 +878,7 @@ dispatchMain()
 class PeriodicChecks(unittest.TestCase):
     """The app runs `json --checks` every 30 s. Nothing in it may name Steam to the Wi-Fi."""
 
-    def snapshot(self, settings_over=None, **kw):
+    def snapshot(self, settings_over=None, extra_fakes=None, **kw):
         probes = []
 
         def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
@@ -906,7 +906,9 @@ class PeriodicChecks(unittest.TestCase):
             "helper_is_current": lambda: False,
             "primary_default_dev": lambda: "en0",
             "recent_log_issues": lambda n=8: [],
+            "dns_capturing_proxies": lambda: [],
         }
+        fakes.update(extra_fakes or {})
         with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"):
             snap = sn.gather_snapshot(run_network_checks=True, **kw)
         return snap, probes
@@ -928,6 +930,173 @@ class PeriodicChecks(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             sn.main()
         g.assert_called_once_with(run_network_checks=True, steam_wifi_probe=False)
+
+
+PROTON_PROXY = {"name": "Proton VPN Split tunneling", "app": "ProtonVPN", "bundle": "ch.protonvpn.mac.Transparent-Proxy"}
+PROTON_PROXY_PROCESS = "98836 /Library/SystemExtensions/BD24/ch.protonvpn.mac.Transparent-Proxy.systemextension/x\n"
+# nettop -p 98836 -L 1 -n -x -J bytes_in,bytes_out, while it relays lookups that get no answer
+PROXY_FLOWS = ",bytes_in,bytes_out,\nch.protonvpn.ma.98836,26843,233702,\nudp4 *:60861<->*:*,71,32,\nudp4 *:55300<->*:*,0,2400,\n"
+NO_FLOWS = ",bytes_in,bytes_out,\n"
+
+
+class TransparentProxies(unittest.TestCase):
+    """Proton VPN's Split Tunneling took over macOS's DNS lookups for the apps on its list and sent
+    them out bound to Wi-Fi, where 172.19.0.1 never answers: www.google.com failed for 30 s at a time."""
+
+    def prefs(self, *configs):
+        """A keyed archive shaped like /Library/Preferences/com.apple.networkextension.plist."""
+        objs = ["$null"]
+
+        def add(obj):
+            objs.append(obj)
+            return plistlib.UID(len(objs) - 1)
+
+        for name, app, tunnel_type, enabled, bundle in configs:
+            proto = add({"NEProviderBundleIdentifier": add(bundle), "ServerAddress": add("127.0.0.1")})
+            vpn = add({"TunnelType": tunnel_type, "Enabled": enabled, "Protocol": proto})
+            add({"Name": add(name), "ApplicationName": add(app), "VPN": vpn})
+        add({"Name": add("com.apple.preferences.application-firewall"), "ContentFilter": plistlib.UID(0)})
+        path = Path(tempfile.mkdtemp()) / "ne.plist"
+        path.write_bytes(plistlib.dumps({"$archiver": "NSKeyedArchiver", "$objects": objs}, fmt=plistlib.FMT_BINARY))
+        self.addCleanup(shutil.rmtree, path.parent)
+        return str(path)
+
+    def found(self, prefs, processes=PROTON_PROXY_PROCESS, flows=PROXY_FLOWS):
+        asked = []
+
+        def run(cmd, **kw):
+            asked.append(cmd)
+            out = {"ps": processes, "nettop": flows}[cmd[0]]
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        with mock.patch.object(sn, "run", run):
+            result = sn.dns_capturing_proxies(prefs)
+        nettop = [c for c in asked if c[0] == "nettop"]
+        self.assertTrue(all(c[1:3] == ["-p", "98836"] for c in nettop), nettop)
+        return result
+
+    PROTON = ("Proton VPN Split tunneling", "ProtonVPN", 2, True, "ch.protonvpn.mac.Transparent-Proxy")
+
+    def test_finds_a_switched_on_proxy_whose_extension_runs(self):
+        self.assertEqual(self.found(self.prefs(self.PROTON)), [PROTON_PROXY])
+
+    def test_disabled_or_not_running_is_ignored(self):
+        off = self.PROTON[:3] + (False,) + self.PROTON[4:]
+        self.assertEqual(self.found(self.prefs(off)), [])
+        self.assertEqual(self.found(self.prefs(self.PROTON), processes="1140 /usr/sbin/mDNSResponder\n"), [])
+
+    def test_toggled_off_in_proton_is_ignored(self):
+        """Seen live: after the toggle the config stays Enabled and the extension keeps running,
+        but the proxy session is disconnected and holds no connections."""
+        self.assertEqual(self.found(self.prefs(self.PROTON), flows=NO_FLOWS), [])
+
+    def test_packet_tunnel_vpns_are_ignored(self):
+        vpns = [("ProtonVPN", "ProtonVPN", 1, True, "ch.protonvpn.mac.WireGuard-Extension"),
+                ("NextDNS", "NextDNS", 1, True, "io.nextdns.NextDNSMac.extension")]
+        running = "22634 ch.protonvpn.mac.WireGuard-Extension\n500 io.nextdns.NextDNSMac.extension\n"
+        self.assertEqual(self.found(self.prefs(*vpns), processes=running), [])
+
+    def test_unreadable_settings_mean_none(self):
+        bad = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bad)
+        (bad / "junk.plist").write_text("not a plist")
+        self.assertEqual(self.found(str(bad / "missing.plist")), [])
+        self.assertEqual(self.found(str(bad / "junk.plist")), [])
+
+    def test_warning_names_the_setting_to_turn_off(self):
+        self.assertIn("Turn it off in Proton VPN's settings", sn.proxy_dns_warning(PROTON_PROXY))
+        other = sn.proxy_dns_warning({"name": "Web Shield", "app": "Acme", "bundle": "com.acme.proxy"})
+        self.assertTrue(other.startswith("Web Shield (Acme) is a transparent proxy and is on. If it handles DNS"), other)
+        same = sn.proxy_dns_warning({"name": "Acme Filter", "app": "Acme", "bundle": "com.acme.proxy"})
+        self.assertTrue(same.startswith("Acme Filter is a transparent proxy"), same)
+
+    def running_snapshot(self, proxies, running=True):
+        extra = {
+            "singbox_pid": lambda: 4242 if running else None,
+            "clash_get": lambda *a, **k: None,
+            "read_mode": lambda: {"dns": "wifi"},
+            "run": lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+            "default_dns_server": lambda out: "172.19.0.1",
+            "get_dhcp_dns": lambda dev: [],  # adds an issue of its own, which must come after
+            "dns_capturing_proxies": lambda: proxies,
+        }
+        snap, _ = PeriodicChecks.snapshot(PeriodicChecks(), extra_fakes=extra)
+        return snap["issues"]
+
+    def test_checks_put_the_warning_first_while_running(self):
+        issues = self.running_snapshot([PROTON_PROXY])
+        self.assertTrue(issues[0].startswith("Proton VPN's Split Tunneling is on"), issues)
+        self.assertGreater(len(issues), 1)
+        self.assertFalse(any("Split Tunneling" in i for i in self.running_snapshot([])))
+
+    def test_no_warning_while_stopped(self):
+        self.assertFalse(any("Split Tunneling" in i for i in self.running_snapshot([PROTON_PROXY], running=False)))
+
+
+class StartPreflight(unittest.TestCase):
+    """`splitnet restart` failed with "Resolving timed out" because the pre-flight lookup ran 0.4 s
+    after the stop, while macOS was still moving DNS off SplitNet."""
+
+    def preflight(self, results):
+        check = mock.Mock(side_effect=results)
+        with mock.patch.object(sn, "curl_check", check), mock.patch.object(sn.time, "sleep") as nap:
+            return sn.wifi_preflight("en0"), check.call_count, nap.call_count
+
+    def test_a_slow_first_lookup_is_retried(self):
+        timeout = (False, "curl: (28) Resolving timed out after 4001 milliseconds")
+        self.assertEqual(self.preflight([timeout, (True, "203.0.113.9")]), ((True, "203.0.113.9"), 2, 1))
+
+    def test_success_is_not_retried(self):
+        self.assertEqual(self.preflight([(True, "203.0.113.9")]), ((True, "203.0.113.9"), 1, 0))
+
+    def test_gives_up_after_three_tries(self):
+        results = [(False, "a"), (False, "b"), (False, "c")]
+        self.assertEqual(self.preflight(results), ((False, "c"), 3, 2))
+
+    def start(self, curl_results, proxies=(), euid=501):
+        class Handover(Exception):
+            pass
+
+        def handover(args):
+            raise Handover
+
+        meta = {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
+        fakes = {
+            "load_settings": lambda: settings(),
+            "write_and_check_config": lambda s, **k: (True, "", meta),
+            "iface_info": lambda dev: {"exists": True, "active": True, "ipv4": "192.0.2.5", "ipv6": []},
+            "has_ifscope_default": lambda dev: True,
+            "curl_check": mock.Mock(side_effect=curl_results),
+            "singbox_pid": lambda: None,
+            "dns_capturing_proxies": lambda: list(proxies),
+            "require_sudo": handover,
+        }
+        out = io.StringIO()
+        with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"), \
+                mock.patch.object(sn.os, "geteuid", return_value=euid), contextlib.redirect_stdout(out):
+            try:
+                code = sn.cmd_start(mock.Mock())
+            except Handover:
+                code = "handed to root"
+        return code, out.getvalue()
+
+    def test_start_survives_a_slow_first_lookup(self):
+        code, out = self.start([(False, "curl: (28) Resolving timed out"), (True, "203.0.113.9"), (True, "198.51.100.7")])
+        self.assertEqual(code, "handed to root", out)
+        self.assertNotIn("Pre-flight", out)
+
+    def test_start_still_stops_when_wifi_has_no_internet(self):
+        code, out = self.start([(False, "timed out")] * 3)
+        self.assertEqual(code, 1)
+        self.assertIn("Pre-flight Wi-Fi (en0) check failed", out)
+
+    def test_start_warns_about_a_dns_capturing_proxy_once(self):
+        ok = [(True, "203.0.113.9"), (True, "198.51.100.7")]
+        code, out = self.start(list(ok), proxies=[PROTON_PROXY])
+        self.assertEqual(code, "handed to root")
+        self.assertEqual(out.count("Split Tunneling is on"), 1, out)
+        _, as_root = self.start(list(ok), proxies=[PROTON_PROXY], euid=0)
+        self.assertNotIn("Split Tunneling", as_root)
 
 
 class RootHardening(unittest.TestCase):

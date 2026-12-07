@@ -59,6 +59,10 @@ Wi-Fi with `splitnet keep-on-wifi example.com`.
 - Campus and local names use the Wi-Fi's DHCP DNS, so intranet sites and the login portal keep
   working.
 - The NextDNS app can stay connected alongside SplitNet.
+- Keep Proton VPN's **Split Tunneling** off (SplitNet already decides what goes through Proton). It
+  takes over DNS lookups for the apps on its list and sends them where SplitNet can't answer, so
+  sites fail to load in those apps. `splitnet status`, `start` and the menu bar warn when it, or
+  another app's transparent proxy, is on.
 
 ### The phone keeps its own internet
 
