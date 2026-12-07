@@ -182,6 +182,35 @@ class BuildConfig(Sandbox):
         cfg, _ = self.build(True, False, proton_scope="all")
         self.assertEqual(self.selected(cfg, cfg["route"]["final"]), "wifi-out")
 
+    def dns_link(self, cfg, rule_key):
+        """The outbound a DNS rule's lookups leave on."""
+        if rule_key == "steam":
+            rule = next(r for r in cfg["dns"]["rules"] if "steampowered.com" in r.get("domain_suffix", []))
+        else:
+            rule = next(r for r in cfg["dns"]["rules"] if rule_key in r and "server" in r)
+        srv = next(x for x in cfg["dns"]["servers"] if x["tag"] == rule["server"])
+        return self.selected(cfg, srv["detour"])
+
+    def test_lookups_leave_on_the_same_link_as_the_traffic(self):
+        # (phone link up, Proton connected) -> (Steam lookups, blocked-site lookups)
+        expect = {
+            (True, True): ("cellular-out", "proton-out"),
+            (True, False): ("cellular-out", "cellular-out"),
+            (False, True): ("proton-out", "proton-out"),
+            (False, False): ("wifi-out", "wifi-out"),
+        }
+        for (cell, proton), (steam, blocked) in expect.items():
+            cfg, _ = self.build(cell, proton)
+            self.assertEqual(self.dns_link(cfg, "steam"), steam, (cell, proton))
+            self.assertEqual(self.dns_link(cfg, "rule_set"), blocked, (cell, proton))
+            self.assertEqual(self.selected(cfg, "dns-via"), "wifi-out", (cell, proton))
+
+    def test_proton_scope_all_moves_everyday_lookups_too(self):
+        cfg, _ = self.build(True, True, proton_scope="all")
+        self.assertEqual(self.selected(cfg, "dns-via"), "proton-out")
+        cfg, _ = self.build(True, False, proton_scope="all")
+        self.assertEqual(self.selected(cfg, "dns-via"), "wifi-out")
+
     def test_keep_on_wifi_wins(self):
         cfg, _ = self.build(True, False, wifi_domain_suffixes=["itch.io"])
         rules = cfg["route"]["rules"]
@@ -356,6 +385,50 @@ class BusyLink(unittest.TestCase):
 
     def test_other_errors_warn_even_when_busy(self):
         self.assertEqual(self.check("HTTP 403", True), (False, "HTTP 403"))
+
+
+class DefaultResolver(unittest.TestCase):
+    # Shaped like `scutil --dns` with a VPN that is the primary service: it is printed first, but
+    # SplitNet's resolver has the lower order, so it is the one macOS uses.
+    SCUTIL = """DNS configuration
+
+resolver #1
+  nameserver[0] : 192.0.2.1
+  if_index : 46 (utun12)
+  flags    : Supplemental, Request A records
+  order    : 104600
+
+resolver #2
+  nameserver[0] : 172.19.0.1
+  flags    : Supplemental, Request A records
+  order    : 1000
+
+resolver #3
+  domain   : local
+  options  : mdns
+  order    : 300000
+
+resolver #4
+  domain   : example.test
+  nameserver[0] : 192.0.2.9
+  order    : 1
+
+DNS configuration (for scoped queries)
+
+resolver #1
+  nameserver[0] : 192.0.2.7
+  order    : 0
+"""
+
+    def test_lowest_order_wins_not_print_position(self):
+        self.assertEqual(sn.default_dns_server(self.SCUTIL), "172.19.0.1")
+
+    def test_vpn_first_when_it_outranks(self):
+        text = self.SCUTIL.replace("order    : 1000", "order    : 105400")
+        self.assertEqual(sn.default_dns_server(text), "192.0.2.1")
+
+    def test_empty(self):
+        self.assertEqual(sn.default_dns_server(""), "")
 
 
 if __name__ == "__main__":

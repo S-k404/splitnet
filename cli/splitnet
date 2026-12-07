@@ -25,7 +25,7 @@ from pathlib import Path
 os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-live-switch-v13"
+SPLITNET_BUILD = "2026-12-07-live-switch-v14"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 HELPER_STATE_DIR = Path("/var/db/splitnet")
@@ -562,6 +562,43 @@ def pinned_cidrs(settings: dict) -> list[str]:
     return list(dict.fromkeys(DEFAULT_WIFI_PINNED_CIDRS + settings.get("wifi_pinned_cidrs", [])))
 
 
+def default_dns_server(scutil_dns: str) -> str:
+    """The server macOS sends ordinary lookups to: of the resolvers that match every domain, the one
+    with the lowest `order`. `scutil --dns` doesn't print them in that order (a VPN that is the
+    primary service is listed first even when SplitNet's resolver outranks it)."""
+    best: tuple[int, int, str] | None = None
+    cur: dict = {}
+
+    def flush(idx: int) -> None:
+        nonlocal best
+        if cur.get("ns") and not cur.get("domain") and "mdns" not in cur.get("options", ""):
+            key = (cur.get("order", 1 << 31), idx, cur["ns"])
+            if best is None or key < best:
+                best = key
+
+    idx = 0
+    for line in scutil_dns.splitlines():
+        s = line.strip()
+        if s.startswith("DNS configuration (for scoped"):
+            break
+        if s.startswith("resolver #"):
+            flush(idx)
+            idx += 1
+            cur = {}
+        elif ":" in s:
+            k, v = (x.strip() for x in s.split(":", 1))
+            if k == "nameserver[0]":
+                cur["ns"] = v
+            elif k == "domain":
+                cur["domain"] = v
+            elif k == "options":
+                cur["options"] = v
+            elif k == "order" and v.isdigit():
+                cur["order"] = int(v)
+    flush(idx)
+    return best[2] if best else ""
+
+
 def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_path: str) -> dict:
     """What each selector outbound should point at. Changing these needs no reload: the watcher
     switches them live through the Clash API, so connections on other routes are left alone."""
@@ -574,6 +611,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
     }
     if settings.get("proton_scope", "blocked") == "all":
         sel["general-via"] = "proton-out" if proton_dev else "wifi-out"
+        if proton_dev and dns_link == "wifi":
+            sel["dns-via"] = "proton-out"  # everyday traffic is in Proton, so its lookups are too
     return sel
 
 
@@ -640,21 +679,20 @@ def build_config(
     blocked_sets = [r["tag"] for r in rule_sets]
     blocked_paths = [p for c in cats for p in CATEGORY_APP_PATHS.get(c, [])]
 
-    # One NextDNS server; which link it uses is the dns-via selector, so a DNS fallback needs no reload.
-    # Steam and blocked sites resolve through it too (the answers don't depend on the link, and
-    # NextDNS over Wi-Fi is much faster and steadier than over the phone).
+    # NextDNS once per route: everyday lookups follow dns-via, Steam's follow steam-via and blocked
+    # sites' follow blocked-via. So a lookup leaves on the same link as the traffic it is for: a site
+    # sent through Proton is looked up through Proton too, and Wi-Fi never sees it. Each detour is a
+    # selector, so switching links (or a DNS fallback) still needs no reload.
+    def nextdns(tag: str, via: str) -> dict:
+        return {"tag": tag, "type": "https", "server": "dns.nextdns.io", "server_port": 443,
+                "path": f"/{nextdns_id}", "domain_resolver": "nextdns-hosts", "detour": via}
+
     dns_servers = [
         {"tag": "wifi-dhcp", "type": "udp", "server": wifi_dns_ip, "server_port": 53, "bind_interface": wifi_dev},
         {"tag": "nextdns-hosts", "type": "hosts", "predefined": {"dns.nextdns.io": nextdns_ips}},
-        {
-            "tag": "nextdns",
-            "type": "https",
-            "server": "dns.nextdns.io",
-            "server_port": 443,
-            "path": f"/{nextdns_id}",
-            "domain_resolver": "nextdns-hosts",
-            "detour": "dns-via",
-        },
+        nextdns("nextdns", "dns-via"),
+        nextdns("nextdns-steam", "steam-via"),
+        nextdns("nextdns-blocked", "blocked-via"),
     ]
     general_dns = "wifi-dhcp" if dns_path == "dhcp" else "nextdns"
     proton_bind = proton_dev or proton_iface or PROTON_PLACEHOLDER
@@ -690,14 +728,14 @@ def build_config(
         dns_rules.append({"domain_suffix": wifi_forced, "server": general_dns})
         route_rules.append({"domain_suffix": wifi_forced, "outbound": "wifi-out"})
 
-    dns_rules.append({"domain_suffix": steam_domains, "server": "nextdns"})
+    dns_rules.append({"domain_suffix": steam_domains, "server": "nextdns-steam"})
     route_rules += [
         {"process_name": steam_procs, "outbound": "steam-via"},
         {"process_path_regex": steam_paths, "outbound": "steam-via"},
         {"domain_suffix": steam_domains, "outbound": "steam-via"},
     ]
 
-    dns_rules.append({"rule_set": blocked_sets, "server": "nextdns"})
+    dns_rules.append({"rule_set": blocked_sets, "server": "nextdns-blocked"})
     if blocked_paths:
         route_rules.append({"process_path_regex": blocked_paths, "outbound": "blocked-via"})
     route_rules.append({"rule_set": blocked_sets, "outbound": "blocked-via"})
@@ -1763,7 +1801,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
 
     # Keep NextDNS.app active alongside SplitNet: NextDNS.app's NetworkExtension session prevents
-    # macOS SingleHop ODoH from bypassing 172.19.0.1 while SplitNet (ServiceIndex 50) stays resolver #1.
+    # macOS SingleHop ODoH from bypassing 172.19.0.1 while SplitNet's resolver (SupplementalMatchOrders 1000) ranks first.
     nd_state = nextdns_app_status()
     if nd_state == "Disconnected":
         run_as_owner(["/usr/sbin/scutil", "--nc", "start", "NextDNS"])
@@ -2095,19 +2133,9 @@ def gather_snapshot(run_network_checks: bool = True) -> dict:
     nd_app = nextdns_app_status()
     if running:
         sc_dns = run(["scutil", "--dns"], timeout=2)
-        first_ns = ""
-        in_r1 = False
-        for line in sc_dns.stdout.splitlines():
-            s = line.strip()
-            if s == "resolver #1":
-                in_r1 = True
-            elif in_r1 and s.startswith("nameserver[0]"):
-                first_ns = s.split(":", 1)[1].strip()
-                break
-            elif in_r1 and s.startswith("resolver #"):
-                break
+        first_ns = default_dns_server(sc_dns.stdout)
         if first_ns != "172.19.0.1":
-            issues.append(f"SplitNet DNS (172.19.0.1) is not resolver #1 (current: {first_ns or 'none'})")
+            issues.append(f"SplitNet DNS (172.19.0.1) is not the first resolver (current: {first_ns or 'none'})")
     if not cell_stats["active"]:
         if running:
             issues.append(
