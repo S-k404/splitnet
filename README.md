@@ -103,6 +103,8 @@ unless needed** off. In *Set Service Order*, keep Wi-Fi above the phone.
 - Where Steam and blocked sites go right now, whether Proton is connected, and how many sites were
   learned. Hover to see which.
 - Start/Stop, plus custom app and domain rules.
+- Icon theme: **Colour** (green running, red off, orange busy or a problem) or **Monochrome** (orange
+  only for busy or a problem). Switch it by right-clicking the icon, or in Settings.
 
 ### Commands
 
