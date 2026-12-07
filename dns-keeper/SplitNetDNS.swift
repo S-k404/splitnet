@@ -43,7 +43,11 @@ let svcDict = [
 let dnsDict = [
     "InterfaceName": ifaceName,
     "ServerAddresses": [dnsIP],
-    "SupplementalMatchDomains": [""]
+    "SupplementalMatchDomains": [""],
+    // Without an explicit order, macOS ranks catch-all resolvers by service order, and a VPN that
+    // marks itself PrimaryRank First (Proton) sorts ahead of SplitNet. Lower wins; services default
+    // to 100000 and up.
+    "SupplementalMatchOrders": [1000]
 ] as CFDictionary
 
 let ipv4Dict = [
