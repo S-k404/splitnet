@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -306,6 +307,17 @@ class SharedRules(unittest.TestCase):
         import re
         for tok in set(re.findall(r"__[A-Z_]+__", (ROOT / "windows" / "config.template.json").read_text())):
             self.assertIn(tok, ps)
+
+
+class SlowCommands(unittest.TestCase):
+    def test_timeout_is_a_failed_command(self):
+        res = sn.run(["/bin/sleep", "5"], timeout=0.1)
+        self.assertEqual((res.returncode, res.stdout), (124, ""))
+
+    def test_slow_nextdns_lookup_uses_the_fallback_addresses(self):
+        timeout = subprocess.TimeoutExpired("dig", 3.0)
+        with mock.patch.object(sn.subprocess, "run", side_effect=timeout):
+            self.assertEqual(sn.resolve_nextdns_ips(), ["45.90.28.0", "45.90.30.0"])
 
 
 if __name__ == "__main__":
