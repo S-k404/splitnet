@@ -563,7 +563,7 @@ final class SplitNetStore: ObservableObject {
         isCheckingHealth = true
         let bin = splitnetBin
         checkQueue.async { [weak self] in
-            let out = Self.runCmd(bin, ["json", "--checks"], timeout: 16)
+            let out = Self.runCmd(bin, ["json", "--checks"], timeout: 30)
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.isCheckingHealth = false

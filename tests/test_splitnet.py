@@ -320,5 +320,26 @@ class SlowCommands(unittest.TestCase):
             self.assertEqual(sn.resolve_nextdns_ips(), ["45.90.28.0", "45.90.30.0"])
 
 
+class Retries(unittest.TestCase):
+    def attempts(self, results, **kw):
+        probe = mock.Mock(side_effect=results)
+        with mock.patch.object(sn.time, "sleep"):
+            return sn.retry_once(probe, **kw), probe.call_count
+
+    def test_success_is_not_retried(self):
+        self.assertEqual(self.attempts([(True, "ip", 50)]), ((True, "ip", 50), 1))
+
+    def test_one_timeout_is_forgiven(self):
+        self.assertEqual(self.attempts([{"ok": False}, {"ok": True}]), ({"ok": True}, 2))
+
+    def test_two_failures_are_reported(self):
+        results = [(False, "first", 1), (False, "second", 1)]
+        self.assertEqual(self.attempts(results), ((False, "second", 1), 2))
+
+    def test_bad_steam_status_is_retried(self):
+        results = [(True, "503", 1), (True, "200", 1)]
+        self.assertEqual(self.attempts(results, passed=sn.steam_passed), ((True, "200", 1), 2))
+
+
 if __name__ == "__main__":
     unittest.main()
