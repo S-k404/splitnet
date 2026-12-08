@@ -182,6 +182,12 @@ final class SplitNetStore: ObservableObject {
     // Internal polling state
     private let pollQueue = DispatchQueue(label: "local.splitnet.poll", qos: .utility)
     private let checkQueue = DispatchQueue(label: "local.splitnet.checks", qos: .utility)
+    /// Warnings from the last health check, by `issueKey`. A warning shows only once two checks in a
+    /// row report it: just after a start, a restart or the phone joining, macOS takes a few seconds to
+    /// rank SplitNet's resolver first and give the phone its scoped default route, and a single check
+    /// caught in that gap kept a false warning up until the next check, 30 s or more later.
+    private var lastCheckIssueKeys: Set<String> = []
+    private var issueRecheckPending = false
     private var prevBytes: [String: (rx: Int64, tx: Int64, ts: Date)] = [:]
     private var sessionBaselines: [String: (rx: Int64, tx: Int64)] = [:]
     private var prevConnBytes: [String: (dl: Int64, ul: Int64, ts: Date)] = [:]
@@ -631,12 +637,31 @@ final class SplitNetStore: ObservableObject {
         }
     }
 
+    /// A warning without the details that change from check to check (addresses, timings, counts),
+    /// so the same problem matches across two checks.
+    nonisolated static func issueKey(_ issue: String) -> String {
+        issue.replacingOccurrences(of: #"\([^)]*\)|\d+"#, with: "", options: .regularExpression)
+    }
+
     private func applyHealthJSON(_ obj: [String: Any]) {
         if let hr = obj["helper_ready"] as? Bool { self.helperReady = hr }
         if let ndId = obj["nextdns_id"] as? String { self.nextdnsID = ndId }
         if let ndApp = obj["nextdns_app"] as? String { self.nextdnsAppState = ndApp }
         let checks = obj["checks"] as? [String: Any] ?? [:]
-        self.issues = obj["issues"] as? [String] ?? []
+        let reported = obj["issues"] as? [String] ?? []
+        let keys = reported.map(Self.issueKey)
+        let confirmed = zip(reported, keys).filter { lastCheckIssueKeys.contains($0.1) }.map { $0.0 }
+        lastCheckIssueKeys = Set(keys)
+        if self.issues != confirmed { self.issues = confirmed }
+        if confirmed.count < reported.count && !issueRecheckPending {
+            // Something new: check again shortly instead of waiting for the 30 s timer.
+            issueRecheckPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self = self else { return }
+                self.issueRecheckPending = false
+                self.runHealthCheckAsync()
+            }
+        }
         // Proton comes from refreshFastStats; routes too, while the mode file can be read. This JSON
         // was gathered over the last 15-30 s and would put back what has changed since.
         if Date().timeIntervalSince(routesFromModeAt) > 5, let rt = obj["routes"] as? [String: Any] {
@@ -2055,8 +2080,9 @@ struct SplitNetPopoverView: View {
             Text(store.nextdnsID.isEmpty ? "NextDNS" : "NextDNS (\(store.nextdnsID))")
                 .font(.system(size: 10))
                 .foregroundColor(.white.opacity(0.54))
-                .frame(width: 88, alignment: .leading)
-            Spacer()
+                .lineLimit(1)
+                .fixedSize()  // one line at its own width; a fixed 88 pt wrapped "NextDNS (829db5)"
+            Spacer(minLength: 6)
             interfaceLine(ok: ok, detail: detail)
         }
         .padding(.horizontal, 2)
