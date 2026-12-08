@@ -2365,3 +2365,10 @@ class Update(unittest.TestCase):
     def test_finds_its_checkout(self):
         self.assertEqual(sn.checkout_of(self.src), self.repo)
         self.assertIsNone(sn.checkout_of(self.tmp / "bin" / "splitnet"))
+
+    def test_upgrade_alias_calls_update(self):
+        with mock.patch.object(sn.sys, "argv", ["splitnet", "upgrade", "--no-restart"]), \
+                mock.patch.object(sn, "cmd_update", return_value=0) as m:
+            self.assertEqual(sn.main(), 0)
+        self.assertEqual(m.call_count, 1)
+        self.assertTrue(m.call_args[0][0].no_restart)

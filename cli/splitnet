@@ -4673,7 +4673,7 @@ def main() -> int:
     sub.add_parser("install-helper", help="One-time install of root helper so Start/Stop needs no password")
     sub.add_parser("uninstall-helper", help="Remove root helper and restore password prompt")
     sub.add_parser("helper-status", help="Print helper installation status as JSON")
-    p_upd = sub.add_parser("update", help="Install the checkout's version (CLI and root helper, one password) and restart")
+    p_upd = sub.add_parser("update", aliases=["upgrade"], help="Install the checkout's version (CLI and root helper, one password) and restart")
     p_upd.add_argument("--source", help="The SplitNet checkout to install from (remembered for next time)")
     p_upd.add_argument("--no-restart", action="store_true", help="Install only; the new version runs from the next start")
     sub.add_parser("version", help="Which version is installed, and whether the root helper matches it")
@@ -4735,7 +4735,7 @@ def main() -> int:
         return cmd_install_helper(args)
     if cmd == "uninstall-helper":
         return cmd_uninstall_helper(args)
-    if cmd == "update":
+    if cmd in ("update", "upgrade"):
         return cmd_update(args)
     if cmd == "version":
         return cmd_version(args)
