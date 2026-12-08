@@ -1028,14 +1028,17 @@ def default_dns_server(scutil_dns: str) -> str:
 
 
 def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_path: str,
-                   wifi_phone: bool = False) -> dict:
+                   wifi_phone: bool = False, phone_not_5g: bool = False) -> dict:
     """What each selector outbound should point at. Changing these needs no reload: the watcher
     switches them live through the Clash API, so connections on other routes are left alone."""
     routes = plan_routes(cell_up, proton_dev, wifi_phone)
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
     sel = {
         # The phone or nothing (see plan_routes); "wifi-out" only when the Wi-Fi is the phone's hotspot.
-        "steam-via": "wifi-out" if routes["steam"] == "wifi" else "cellular-out",
+        # Held back off 5G (steam_5g_only), the phone still works, so "cellular-out" would carry Steam
+        # on LTE: until 2026-12-08 it did, while the log said Steam was waiting. "hold-out" goes nowhere.
+        "steam-via": ("wifi-out" if routes["steam"] == "wifi"
+                      else "hold-out" if phone_not_5g and routes["steam"] == "none" else "cellular-out"),
         "engines-via": OUT_FOR[routes["engines"]],
         # Proton, else the phone (even while it's gone: they wait); "wifi-out" only as the phone's hotspot.
         "game-via": OUT_FOR.get(routes["games_online"], "cellular-out"),
@@ -1052,6 +1055,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
     # the everyday DNS link, except: a site sent through Proton is looked up through Proton, so it
     # stays private; and if NextDNS can't be reached over Wi-Fi ("alt", "dhcp"), they follow their traffic.
     def lookups_for(route_out: str) -> str:
+        if route_out == "hold-out":  # nothing to look up for: the everyday link, as usual
+            return sel["dns-via"]
         if route_out == "proton-out":
             return "proton-out"
         return route_out if dns_path in ("alt", "dhcp") else sel["dns-via"]
@@ -1180,7 +1185,7 @@ def build_config(
                             "path": "/dns-query", "detour": "dns-via"})
     general_dns = {"alt": "fallback-doh", "dhcp": "wifi-dhcp"}.get(dns_path, "nextdns")
     proton_out, proton_bind = proton_binding(proton_dev, proton_iface)
-    selectors = plan_selectors(settings, cell_up, proton_dev, dns_path, wifi_phone)
+    selectors = plan_selectors(settings, cell_up, proton_dev, dns_path, wifi_phone, phone_not_5g)
 
     def selector(tag: str, order: list[str]) -> dict:
         # Traffic selectors cut old connections so they reconnect on the new link. DNS selectors
@@ -1192,8 +1197,10 @@ def build_config(
         {"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev},
         {"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev},
         {"type": "direct", "tag": "proton-out", **proton_out},
+        # Nowhere: bound to loopback, a connection to the internet fails at once (Steam held back off 5G).
+        {"type": "direct", "tag": "hold-out", "bind_interface": "lo0"},
         # The phone only, even when it's gone; the Wi-Fi only when it is the phone's hotspot.
-        selector("steam-via", ["cellular-out", "wifi-out"]),
+        selector("steam-via", ["cellular-out", "wifi-out", "hold-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "wifi-out"]),
         selector("game-via", ["proton-out", "cellular-out", "wifi-out"]),
         selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),

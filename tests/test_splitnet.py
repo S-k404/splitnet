@@ -152,6 +152,17 @@ class RoutePlan(unittest.TestCase):
             self.assertEqual(sn.plan_selectors(settings(), False, proton, "wifi")["steam-via"], "cellular-out")
         self.assertEqual(sn.plan_selectors(settings(), True, "utun5", "wifi")["steam-via"], "cellular-out")
 
+    def test_steam_is_held_back_off_5g_but_only_then(self):
+        held = lambda *a, **k: sn.plan_selectors(settings(), *a, **k)["steam-via"]
+        for dns in ("wifi", "alt", "dhcp"):
+            sel = sn.plan_selectors(settings(), False, None, dns, phone_not_5g=True)
+            self.assertEqual(sel["steam-via"], "hold-out")
+            self.assertNotEqual(sel["steam-dns-via"], "hold-out")  # not one of that selector's outbounds
+        self.assertEqual(held(False, "utun5", "wifi", phone_not_5g=True), "hold-out")  # never Proton either
+        self.assertEqual(held(False, None, "wifi"), "cellular-out")  # no phone or no data: waits on it
+        self.assertEqual(held(True, None, "wifi", phone_not_5g=True), "cellular-out")  # on 5G after all
+        self.assertEqual(held(False, None, "wifi", True, phone_not_5g=True), "wifi-out")  # the phone's hotspot
+
     def test_link_signature_marks_a_phone_without_data(self):
         self.assertEqual(sn.link_sig(None, None, "wifi", phone_no_data=True), "cell=- proton=- dns=wifi phone=nodata")
         self.assertEqual(sn.link_sig("en7", None, "wifi", phone_no_data=True), "cell=en7 proton=- dns=wifi")
@@ -279,7 +290,7 @@ class BuildConfig(Sandbox):
                         for t in o["outbounds"]:
                             self.assertIn(t, outs)
                 # The phone or nothing; the Wi-Fi only when it is the phone's hotspot (not here).
-                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out", "wifi-out"])
+                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out", "wifi-out", "hold-out"])
                 self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
                 self.assertEqual(self.selected(cfg, "blocked-via"), sn.OUT_FOR[meta["routes"]["blocked"]])
                 dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
@@ -366,7 +377,11 @@ class BuildConfig(Sandbox):
 
     def test_a_phone_off_5g_is_shown_as_such(self):
         cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=False, phone_not_5g=True)
-        self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
+        # Not "cellular-out": the phone works on LTE, and until 2026-12-08 Steam went on using it there.
+        self.assertEqual(self.selected(cfg, "steam-via"), "hold-out")
+        hold = next(o for o in cfg["outbounds"] if o["tag"] == "hold-out")
+        self.assertEqual(hold["bind_interface"], "lo0")
+        self.assertNotEqual(self.selected(cfg, "steam-dns-via"), "hold-out")
         self.assertEqual(sn.steam_route_label(meta), "nothing (the phone isn't on 5G; Steam only on 5G is on)")
         self.assertTrue(sn.state_record(meta, "sig")["phone_not_5g"])
         _, with_phone = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False)
@@ -405,7 +420,7 @@ class BuildConfig(Sandbox):
                 self.assertEqual(self.game_rule(cfg, "rule_set")["outbound"], "steam-via")
                 self.assertEqual(self.game_rule(cfg, "process_path_regex")["outbound"], "steam-via")
                 sel = next(o for o in cfg["outbounds"] if o["tag"] == "steam-via")
-                self.assertEqual((sel["outbounds"], sel["default"]), (["cellular-out", "wifi-out"], "cellular-out"))
+                self.assertEqual((sel["outbounds"], sel["default"]), (["cellular-out", "wifi-out", "hold-out"], "cellular-out"))
                 # Gambling, streaming and torrents (and learned sites) still go the blocked-sites way.
                 rs = next(r for r in cfg["route"]["rules"] if "curated" in r.get("rule_set", []))
                 self.assertEqual(rs["outbound"], "blocked-via")
