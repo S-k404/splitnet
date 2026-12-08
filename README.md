@@ -14,6 +14,12 @@ It is built on [sing-box](https://github.com/SagerNet/sing-box): a local TUN ada
 connection, which network to send it out on. It is not a VPN service; nothing leaves your machine
 except your own traffic on your own links.
 
+**Contents:** [What goes where](#what-goes-where) ·
+[Phones and computers](#phones-and-computers) · [Install on macOS](#install-on-macos) ·
+[Using it on the Mac](#using-it-on-the-mac) · [Bypassing SplitNet](#bypassing-splitnet) ·
+[Troubleshooting](#troubleshooting) · [Windows and Linux](#windows-and-linux) ·
+[Layout](#layout) · [Privacy](#privacy)
+
 ## What goes where
 
 | Traffic | Phone connected | Phone and Proton connected | Only Proton | Neither |
@@ -34,14 +40,15 @@ connections open through it, not just that a page loads in a few seconds. SplitN
 15 seconds or so. When two checks in a row fail, the phone's mobile data has really stopped (no
 signal, or the plan's limit): `splitnet status` and the menu bar say so, blocked sites and engines
 move to Proton or the Wi-Fi, and Steam stays on the phone and waits. Two good checks bring the
-rest back, and Steam's download carries on.
+rest back, and Steam's download carries on: SplitNet closes the connections Steam had left hanging
+on the dead link, so it reconnects by itself instead of needing a restart.
 
 Some addresses always stay on Wi-Fi, outside the tunnel, so they survive SplitNet starting, stopping
 and switching: Anthropic's API (`160.79.104.0/23`, so Claude sessions don't drop), plus anything you
 add to `wifi_pinned_cidrs`.
 
 To send *everything* through Proton when it's connected (Steam and games still stay on the phone), set
-`"proton_scope": "all"` in your settings.
+`"proton_scope": "all"` in your settings, or run `splitnet set general proton`.
 
 ### How it decides what's blocked
 
@@ -65,7 +72,7 @@ phone-only way with Steam, everything else the blocked-sites way:
    mistaken for a block.
 
 Turn whole categories off in settings (`"categories": {"gambling": false}`), or keep one site on
-Wi-Fi with `splitnet keep-on-wifi example.com`.
+Wi-Fi with `splitnet keep-on-wifi example.com` (see [Bypassing SplitNet](#bypassing-splitnet)).
 
 ### DNS
 
@@ -107,19 +114,29 @@ uses the phone or Proton.
 Every version picks the adapters by itself, and every tray and menu bar app lets you pick them by
 hand. On the Mac, SplitNet finds the phone: first an adapter macOS names after a phone (*iPhone USB*, an
 Android phone's name), then any other wired adapter macOS marks as a metered phone connection, then
-Bluetooth. Other Ethernet adapters,
-Thunderbolt ports and adapters shared by Internet Sharing are never picked.
+Bluetooth. Other Ethernet adapters, Thunderbolt ports and adapters shared by Internet Sharing are
+never picked. If it still guesses wrong, set `cellular_interface` (see [Settings](#settings)).
 
 If the Mac's Wi-Fi itself is joined to the phone's hotspot, there is no other Wi-Fi to split from:
 SplitNet sees that, and Steam and the games use the Wi-Fi (the phone) instead of going offline. A
 phone plugged in as well is still preferred.
 
-## macOS
+## Install on macOS
 
-Needs macOS 14 or later, Apple's Command Line Tools (`xcode-select --install`), and
-`brew install sing-box`. The Command Line Tools are enough to build everything; Xcode is used
-instead when it's installed. Xcode alone is not enough, because the root helper runs the Command Line
-Tools' Python.
+### 1. What you need
+
+- macOS 14 or later, on an Apple silicon or Intel Mac.
+- Apple's **Command Line Tools**: `xcode-select --install`. They're enough to build everything;
+  Xcode is used instead when it's installed. Xcode *alone* is not enough, because the root helper
+  runs the Command Line Tools' Python (`/Library/Developer/CommandLineTools/usr/bin/python3`).
+- [Homebrew](https://brew.sh), then **sing-box**: `brew install sing-box` (tested with 1.14).
+- A phone that can share its mobile data (see [Phones and computers](#phones-and-computers)).
+- Optional: the **Proton VPN** app (for blocked sites and engines) and a **NextDNS** profile ID.
+
+### 2. Install
+
+Clone this repository (or download it from GitHub as a ZIP and unzip it), open a terminal in its
+folder, and run:
 
 ```bash
 ./install.sh                                   # CLI, DNS helper and menu bar app, all for your user
@@ -127,33 +144,91 @@ sudo ~/.local/bin/splitnet install-helper      # once: Start/Stop then never ask
 open ~/Applications/SplitNet.app
 ```
 
-The root helper (`/usr/local/libexec/splitnet-ctl`) runs nothing your account can change: Apple's
-Python from the Command Line Tools in isolated mode (`-I`), its own copy of sing-box
-(`/usr/local/libexec/splitnet/sing-box`), system commands only, and runtime files in `/var/db/splitnet`.
+`install.sh` puts:
 
-Put your NextDNS profile ID in `~/.config/sing-box/custom-apps.json` (`"nextdns_id"`). Without one,
-lookups still go over NextDNS's encrypted DNS, just without your profile's filtering.
+| What | Where |
+|---|---|
+| The `splitnet` command | `~/.local/bin/splitnet` |
+| The DNS helper | `~/.local/libexec/splitnet-dns` |
+| The menu bar app | `~/Applications/SplitNet.app`, opened at login by `~/Library/LaunchAgents/local.splitnet.menubar.plist` |
+| Your settings (only made if missing, never overwritten) | `~/.config/sing-box/custom-apps.json` |
 
-Phone settings on the Mac: in *System Settings → Network → iPhone USB → Details*, turn **Disable
-unless needed** off. In *Set Service Order*, keep Wi-Fi above the phone.
+`install-helper` copies the CLI, the DNS helper and sing-box into root-owned places and lets your
+account run exactly `start`, `stop`, `restart` and `fix-tether` without a password
+(`/etc/sudoers.d/splitnet`). The root helper (`/usr/local/libexec/splitnet-ctl`) runs nothing your
+account can change: Apple's Python from the Command Line Tools in isolated mode (`-I`), its own copy
+of sing-box (`/usr/local/libexec/splitnet/sing-box`), system commands only, and runtime files in
+`/var/db/splitnet`.
+
+If your shell says `splitnet: command not found`, add `~/.local/bin` to your `PATH`:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && exec zsh
+```
+
+### 3. Connect the phone
+
+**iPhone over USB** (the fastest and steadiest):
+
+1. On the phone, turn on *Settings → Personal Hotspot → Allow Others to Join*.
+2. Plug it in with a data cable, unlock it and tap **Trust**.
+3. On the Mac, in *System Settings → Network → iPhone USB → Details*, turn **Disable unless needed**
+   off. Otherwise macOS drops the phone whenever the Wi-Fi works, and Steam goes offline.
+4. In *System Settings → Network → ⋯ → Set Service Order*, keep **Wi-Fi above iPhone USB**.
+
+**Android over USB:** turn on *USB tethering* in the phone's hotspot settings. On a Mac this needs a
+phone that tethers over NCM (most Android 11+ phones); otherwise use Bluetooth tethering.
+
+**Bluetooth (either phone):** pair the phone, then connect to its network from the Bluetooth menu.
+It works, but slowly.
+
+**No cable at all:** join the Mac's Wi-Fi to the phone's hotspot. Steam and games then use the
+Wi-Fi, because it *is* the phone.
+
+### 4. Optional: Proton VPN and NextDNS
+
+- **Proton VPN:** use the Proton VPN app with the **WireGuard** protocol. SplitNet finds it by
+  itself (by its `10.2.0.2` address) whenever it's connected; nothing to set up. Keep Proton's
+  **Split Tunneling off** (see [DNS](#dns)). Set `"proton": "off"` to ignore Proton entirely.
+- **NextDNS:** put your profile ID (the 6 characters in your NextDNS setup page) in
+  `~/.config/sing-box/custom-apps.json` as `"nextdns_id"`. Without one, lookups still go over
+  NextDNS's encrypted DNS, just without your profile's filtering. The NextDNS app can stay on.
+
+### 5. Start it and check
+
+Press **Start** in the menu bar app, or run `splitnet start`, then:
+
+```bash
+splitnet status        # every link, the routes, DNS and any problems; "--fast" skips the network checks
+splitnet watch         # live: open Steam and its connections should show on CELL
+```
+
+A healthy `status` says *Steam & games go via* the phone, shows Proton as connected if it is, and
+passes every check under *Connectivity, DNS & Block Checks*. If something's wrong, it says what and
+how to fix it; see [Troubleshooting](#troubleshooting).
+
+`start` checks the Wi-Fi works before it changes anything, and checks again afterwards: if the
+Wi-Fi or DNS fails once SplitNet is on, it undoes itself, so a bad start leaves you on plain Wi-Fi.
+SplitNet can start without the phone: Steam waits, offline, until it's plugged in.
 
 The menu bar app opens at login, but SplitNet itself stays off until you press **Start** (or run
 `splitnet start`), so a reboot always leaves you on plain Wi-Fi.
 
-#### Updating
+### Updating
 
 After pulling changes, or after `brew upgrade sing-box`, install again and refresh the root helper
 (it keeps its own copies, so it won't pick up the new version by itself):
 
 ```bash
+git pull
 ./install.sh
 sudo ~/.local/bin/splitnet install-helper
 splitnet restart
 ```
 
-Then quit the menu bar app and open it again to load its new build.
+Then quit the menu bar app and open it again to load its new build. Your settings file is kept.
 
-#### Uninstalling
+### Uninstalling
 
 ```bash
 splitnet stop
@@ -164,6 +239,8 @@ rm -rf ~/Applications/SplitNet.app ~/Library/LaunchAgents/local.splitnet.menubar
 ```
 
 Your settings stay in `~/.config/sing-box/custom-apps.json`; delete it too if you won't reinstall.
+
+## Using it on the Mac
 
 ### Menu bar app
 
@@ -186,70 +263,200 @@ Your settings stay in `~/.config/sing-box/custom-apps.json`; delete it too if yo
 | `splitnet start` / `stop` / `restart` | Turn routing on or off. Stop puts everything back on plain Wi-Fi. |
 | `splitnet status` | Links, routes, DNS, active apps and any problems (`--fast` skips the network checks). |
 | `splitnet watch` | Live speeds and apps in the terminal. |
+| `splitnet json` | The status as JSON, for scripts (`--checks` adds the network checks). |
 | `splitnet apps` | The apps and domains sent over the phone. |
 | `splitnet probe <site>…` | Is a site blocked on Wi-Fi, and does it open over the phone or Proton? |
 | `splitnet learned` | Sites learned as blocked. |
-| `splitnet keep-on-wifi <domain>` | Never send this domain over the phone (`--undo` to remove). |
-| `splitnet add-app <App.app or name>` / `remove-app` | Send an app over the phone. |
-| `splitnet add-domain <domain>` / `remove-domain` | Send a domain over the phone. |
+| `splitnet keep-on-wifi <domain>` | Never send this domain over the phone or Proton (`--undo` to remove). |
+| `splitnet add-app <App.app or name>` / `remove-app` | Send an app over the phone, with Steam. |
+| `splitnet add-domain <domain>` / `remove-domain` | Send a domain (and its subdomains) over the phone, with Steam. |
+| `splitnet set general wifi\|proton` | Everyday traffic: Wi-Fi, or Proton while it's connected. |
+| `splitnet set proton auto\|off` | Blocked sites and engines: Proton first, or the phone only. |
+| `splitnet steam-5g-only on\|off` | Steam and games use the phone only while it's on 5G. |
 | `splitnet fix-tether` | Stop sharing the Mac's connection back to the phone. |
 | `splitnet refresh-rules` | Download the category lists now. |
 | `splitnet sync` | Rebuild and check the sing-box config from your settings. |
 | `splitnet install-helper` / `uninstall-helper` | Install or remove the root helper. |
 
-### Settings (`~/.config/sing-box/custom-apps.json`)
+`set` and `steam-5g-only` take effect within a few seconds while SplitNet runs. After the other rule
+commands, or after editing the settings file by hand, run `splitnet restart` to apply them.
 
-See `config/custom-apps.example.json`. Main keys:
+### Settings
+
+`~/.config/sing-box/custom-apps.json`, started from `config/custom-apps.example.json`. Main keys:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `steam_5g_only` | `false` | Steam and games use the phone only while it's on 5G (see Troubleshooting). |
+| `steam_5g_only` | `false` | Steam and games use the phone only while it's on 5G (see [Troubleshooting](#steam-and-games)). |
 | `nextdns_id` | `""` | NextDNS profile ID. Empty means NextDNS without a profile (no filtering). |
 | `categories` | all `true` | `games` (stores phone only, with Steam; engines phone first), `gambling`, `streaming`, `torrents` |
 | `learn_blocked` | `true` | Learn blocked sites automatically. |
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
 | `proton_scope` | `"blocked"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected. |
 | `fallback_dns` | `"cloudflare"` | Encrypted DNS used over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton is connected: `"cloudflare"`, `"quad9"`, or `"off"` to go straight to the Wi-Fi's own DNS. |
+| `wifi_interface`, `cellular_interface` | `"auto"` | Force the Wi-Fi or phone adapter by its BSD name (`en0`, `en7`…), when SplitNet picks the wrong one. `networksetup -listallhardwareports` lists them. |
 | `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |
 | `wifi_domain_suffixes` | `[]` | Sites that always stay on Wi-Fi. |
 | `wifi_pinned_cidrs` | `[]` | IP ranges kept on Wi-Fi and outside the tunnel entirely: public IPv4 networks written like `"160.79.104.0/23"`, `/16` or narrower, at most 32. Anything else is ignored and listed by `splitnet status`. |
 
-### Troubleshooting
+## Bypassing SplitNet
 
-- **Run `splitnet status` first.** It checks every link and DNS and lists anything wrong. The full
-  log is `/var/db/splitnet/splitnet.log`. It also notes each stop and restart and who asked for it,
-  and why a check of the phone's data failed. SplitNet's own lines also go to `events.log` next to
-  it, which keeps weeks of them (sing-box fills the log within hours).
-- **Status shows the phone's network and its last day.** *Phone Network* is 5G or LTE and the signal,
-  as the iPhone advertises them for Instant Hotspot (Bluetooth on, same Apple Account). *Phone Link*
-  lists each time Steam couldn't use the phone, why, and the network the phone was on. If the drops
-  come on 5G, set *Settings → Mobile Service → Mobile Data Options → Voice & Data → 5G On* (not
-  *5G Auto*) on the phone: it stays on 5G instead of switching to LTE and back.
-- **Steam only on 5G:** turn on *Steam Only on 5G* in the menu bar (or `splitnet steam-5g-only on`)
-  and Steam and games use the phone only while it says it's on 5G. On LTE they wait, offline, and
-  come back by themselves within about 15 seconds of 5G returning; blocked sites and game engines use
-  Proton or the Wi-Fi meanwhile. It needs the same Bluetooth report as *Phone Network*: with no report
-  for 15 minutes, Steam isn't held back.
-- **Phone stuck on 5G:** if the phone says it's on 5G but its data hasn't got through for 2 minutes,
-  SplitNet turns its network service (*iPhone USB*) off and on, at most every 10 minutes, and logs it.
-  If the phone is on LTE or its network isn't known, it's left alone: toggle Airplane Mode on the phone.
-- **Steam downloads are slow on a good phone link:** Steam can hand out download servers far away,
-  even for the nearest *Download Region*, and every extra 100 ms of round trip slows each download.
-  The server names in Steam's `logs/content_log.txt` carry airport codes (`hkg`, `sgp`, `bom`...);
-  if they're far from you, try a neighbouring region in *Steam → Settings → Downloads → Download Region*.
-- **Steam or a game store won't connect:** they only use the phone. Check that the phone is plugged in
-  with Personal Hotspot (or USB tethering) on, and that *Disable unless needed* is off for its network
-  service.
+Ways to keep something off the phone and Proton, from the narrowest to the widest:
+
+| To… | Do this | Notes |
+|---|---|---|
+| Keep one site (and its subdomains) on Wi-Fi | `splitnet keep-on-wifi example.com`, then `splitnet restart` | Wins over the category lists and learned sites. `--undo` removes it. Same as adding it to `wifi_domain_suffixes`. |
+| Keep an IP range completely outside the tunnel | Add it to `wifi_pinned_cidrs`, then `splitnet restart` | Routed straight to the Wi-Fi's gateway, so it survives SplitNet and Proton starting, stopping and switching. For services that hate their connections moving, like Anthropic's API (always pinned). |
+| Stop sending blocked sites through Proton | `splitnet set proton off` (or *Blocked Sites & Engines → Phone Only*) | They use the phone instead. |
+| Stop learning blocked sites | `"learn_blocked": false` | Undo a wrong guess with `keep-on-wifi`; `splitnet learned` lists them. |
+| Turn off a whole category | `"categories": {"streaming": false}` | That category then follows everyday traffic. |
+| Put everything back on plain Wi-Fi for a while | **Stop** in the menu bar, or `splitnet stop` | Nothing is left behind: routes, DNS and the NextDNS app go back to how they were. **Start** brings it all back. |
+
+There is no setting that sends Steam or the game stores over the Wi-Fi or Proton: that's the point
+of SplitNet. To use Steam without the phone, stop SplitNet first, and mind your network's rules.
+
+Your own traffic to other devices (Internet Sharing to a Raspberry Pi, for example) never goes
+through SplitNet anyway: see [The phone keeps its own internet](#the-phone-keeps-its-own-internet).
+
+### Emergency: back to plain Wi-Fi
+
+If the internet is broken and **Stop** doesn't fix it, try these in order. Each one is safe to run
+even if SplitNet is already off.
+
+```bash
+# 1. The normal way.
+splitnet stop
+
+# 2. The root helper itself, if the splitnet command is broken or missing (no password needed).
+sudo /usr/local/libexec/splitnet-ctl stop
+
+# 3. By hand: the watcher first, or it starts sing-box again.
+sudo kill $(pgrep -f 'splitnet-ctl cell-watch')
+sudo kill $(pgrep -f '/usr/local/libexec/splitnet/sing-box')
+sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder
+
+# Check: no output means macOS no longer uses SplitNet's DNS.
+scutil --dns | grep 172.19.0.1
+```
+
+macOS drops SplitNet's DNS entry and its tunnel's routes by itself once sing-box exits, so step 3
+leaves nothing behind except the pinned Wi-Fi routes. They only matter if you then join a different
+network and Claude (or another pinned range) stops connecting:
+`sudo route -n delete -net 160.79.104.0/23`.
+
+4. **Restart the Mac.** SplitNet always stays off after a reboot until you press **Start**.
+
+On Windows run `.\splitnet.ps1 stop` from an Administrator PowerShell (or **Stop** in the tray); on
+Linux `sudo systemctl stop splitnet`, and `sudo systemctl disable splitnet` if you made it start at
+boot. Both stay off after a restart unless you set them up otherwise.
+
+## Troubleshooting
+
+**Run `splitnet status` first.** It checks every link and DNS, lists anything wrong, and says how to
+fix most of it. Then look in the logs:
+
+- `/var/db/splitnet/splitnet.log`: everything, including sing-box. It notes each stop and restart and
+  who asked for it, and why a check of the phone's data failed. sing-box fills it within hours; past
+  5 MB, `start` keeps its last part as `splitnet.log.1`.
+- `/var/db/splitnet/events.log`: only SplitNet's own lines, so it keeps weeks of them.
+
+### Start doesn't work
+
+| What you see | What to do |
+|---|---|
+| `splitnet: command not found` | Add `~/.local/bin` to your `PATH` (see [Install](#2-install)), or run `~/.local/bin/splitnet`. |
+| *The root helper is missing or out of date* | Run `sudo ~/.local/bin/splitnet install-helper`. Needed once after installing and after every update. |
+| Start asks for a password every time | Same: the helper is missing or older than the CLI. |
+| *Wi-Fi (en0) is not connected. Connect Wi-Fi first.* | SplitNet needs a working Wi-Fi to split from. Join one (or the phone's hotspot). |
+| *Pre-flight Wi-Fi check failed* | The Wi-Fi is joined but has no internet yet. On a campus or hotel network, log in to its portal first, then start. |
+| *Config check failed* | Run `splitnet sync` to see the error. Usually a typo in the settings file: `python3 -m json.tool ~/.config/sing-box/custom-apps.json` points at it. |
+| *sing-box failed to start. Rolling back...* | The lines after it say why. If it's *address already in use* on `127.0.0.1:9090`, something else holds the port the menu bar reads: `lsof -nP -iTCP:9090 -sTCP:LISTEN` shows what, so quit it. Run `splitnet sync` to check the config. |
+| *Post-start DNS/Wi-Fi check FAILED! Automatically rolling back* | SplitNet started but the Wi-Fi or DNS didn't work through it, so it undid itself. Check for another VPN's split tunneling or a proxy app (`splitnet status` warns about them), then start again. |
+
+### No internet, or some sites won't load
+
+- **Nothing loads while SplitNet runs:** stop it. If plain Wi-Fi works, run `splitnet status` and
+  start again. If even stopping doesn't help, see [Emergency](#emergency-back-to-plain-wi-fi).
+- **Sites fail in one app but work in others:** turn off Proton VPN's Split Tunneling (see
+  [DNS](#dns)), or the transparent proxy that `status` names.
+- ***SplitNet DNS (172.19.0.1) is not the first resolver*:** another VPN or DNS app took over DNS
+  after SplitNet started. Run `splitnet restart`; if it comes back, look for that app.
+- ***NextDNS is unreachable over Wi-Fi; DNS is going via …*:** not a fault. The Wi-Fi blocks NextDNS
+  right now, so lookups use the next way that works, and move back by themselves.
+- **A campus or intranet site, or the login portal, doesn't open:** it should stay on Wi-Fi. If it
+  was learned as blocked by mistake (`splitnet learned`), run `splitnet keep-on-wifi <domain>` and
+  `splitnet restart`.
+- **A blocked site still doesn't open:** run `splitnet probe <site>` to see how it fares on each link.
+  If it's blocked on Wi-Fi but opens over the phone or Proton, and wasn't learned, run
+  `splitnet add-domain <site>` and `splitnet restart` (that sends it over the phone, with Steam).
+- **Claude Code or other API sessions drop when SplitNet starts or stops:** add the service's range to
+  `wifi_pinned_cidrs` (Anthropic's is already there).
+
+### The phone
+
+- ***Cellular (iPhone USB / en7) is inactive*:** the Mac doesn't see the phone. Check the cable,
+  that Personal Hotspot (or USB tethering) is on, that the phone is unlocked and trusts the Mac, and
+  that *Disable unless needed* is off for *iPhone USB*.
+- ***Service Order: 'iPhone USB' is above 'Wi-Fi'*:** drag Wi-Fi to the top in *System Settings →
+  Network → ⋯ → Set Service Order*.
+- ***Cellular (en7) lacks an IFSCOPE default route*:** the phone's adapter is up but macOS hasn't
+  given it a route yet. Wait a few seconds, or unplug the phone and plug it in again.
+- **SplitNet picks the wrong adapter as the phone (or the Wi-Fi):** set `cellular_interface` (or
+  `wifi_interface`) in the settings to the right BSD name from `networksetup -listallhardwareports`,
+  then `splitnet restart`. `"auto"` goes back to finding it by itself.
+- **The phone has no internet while plugged in** (or `status` says *Internet Sharing shares this
+  Mac's connection to the phone*): run `splitnet fix-tether`.
 - **The icon turns yellow and status says the phone *is connected, but its mobile data isn't getting
   through*:** the phone itself has lost its data (signal, or the plan's daily limit): open a page on
   the phone to check. Restarting SplitNet won't bring it back; turning Airplane mode on and off on
   the phone usually does. Steam waits for it, and SplitNet picks the phone up again when its data
   returns.
+- **Status shows the phone's network and its last day.** *Phone Network* is 5G or LTE and the signal,
+  as the iPhone advertises them for Instant Hotspot (Bluetooth on, same Apple Account). *Phone Link*
+  lists each time Steam couldn't use the phone, why, and the network the phone was on. If the drops
+  come on 5G, set *Settings → Mobile Service → Mobile Data Options → Voice & Data → 5G On* (not
+  *5G Auto*) on the phone: it stays on 5G instead of switching to LTE and back.
+- **Phone stuck on 5G:** if the phone says it's on 5G but its data hasn't got through for 2 minutes,
+  SplitNet turns its network service (*iPhone USB*) off and on, at most every 10 minutes, and logs it.
+  If the phone is on LTE or its network isn't known, it's left alone: toggle Airplane Mode on the phone.
+
+### Steam and games
+
+- **Steam or a game store won't connect:** they only use the phone, by design. Check that the phone
+  is plugged in with Personal Hotspot (or USB tethering) on, and that `status` shows its data getting
+  through. ***Steam blocked/unreachable even on Cellular*** means the phone's own network can't reach
+  Steam either: try opening the Steam store on the phone.
+- **A download stalls after the phone drops:** it should carry on by itself once the phone's data is
+  back (SplitNet closes the dead connections, and any big download idle for 30 seconds). If it
+  doesn't within a minute, pause and resume it in Steam.
+- **Steam only on 5G:** turn on *Steam Only on 5G* in the menu bar (or `splitnet steam-5g-only on`)
+  and Steam and games use the phone only while it says it's on 5G. On LTE they wait, offline, and
+  come back by themselves within about 15 seconds of 5G returning; blocked sites and game engines use
+  Proton or the Wi-Fi meanwhile. It needs the same Bluetooth report as *Phone Network*: with no report
+  for 15 minutes, Steam isn't held back.
+- **Steam downloads are slow on a good phone link:** Steam can hand out download servers far away,
+  even for the nearest *Download Region*, and every extra 100 ms of round trip slows each download.
+  The server names in Steam's `logs/content_log.txt` carry airport codes (`hkg`, `sgp`, `bom`...);
+  if they're far from you, try a neighbouring region in *Steam → Settings → Downloads → Download Region*.
 - **Steam pages (store, Community) are slow while a game downloads:** both share the phone. Set a
   limit in *Steam → Settings → Downloads → Limit bandwidth to* to leave room.
-- **Sites fail in one app but work in others:** turn off Proton VPN's Split Tunneling (see DNS above).
-- **The phone has no internet while plugged in:** run `splitnet fix-tether`.
-- **The menu bar shows old labels after an update:** quit it and open it again.
+- **A game or launcher isn't on the phone:** check with `splitnet watch` while it runs. If it shows
+  as WIFI, add it with `splitnet add-app /Applications/Game.app` (or its process name) and
+  `splitnet restart`.
+
+### Menu bar app
+
+- **It shows old labels after an update:** quit it and open it again.
+- **It doesn't open at login:** run `./install.sh` again, which rewrites its login item, or open
+  `~/Applications/SplitNet.app` by hand.
+- **It's missing from the menu bar** on a crowded screen: macOS hides icons that don't fit beside the
+  notch. Quit some other menu bar apps, or use the `splitnet` commands.
+
+### Reporting a problem
+
+Include the output of `splitnet status`, and the lines from `/var/db/splitnet/events.log` (and
+`splitnet.log`) around the time it went wrong. Look through them first: they contain the names of
+sites you visited, and your Wi-Fi's and phone's IP addresses.
 
 ## Windows and Linux
 
@@ -264,13 +471,15 @@ everything else on the Wi-Fi. Each has a tray icon with the state at a glance an
 | Quick picks | Everyday traffic (Wi-Fi, Proton or the phone), blocked sites (Proton first, or the phone only), which adapter is the phone or the Wi-Fi, and whether the Wi-Fi is the phone's hotspot | the same |
 | Icon | green on, blue waiting for the phone, amber a problem, grey off | the same |
 | After a restart | Off until you press Start, like the Mac; the tray icon opens at sign-in | Off until you press Start; `sudo systemctl enable splitnet` turns it on at boot instead |
+| Turn it off | **Stop** in the tray, or `.\splitnet.ps1 stop` (Administrator PowerShell) | **Stop** in the tray, or `splitnet stop` (`sudo systemctl stop splitnet`) |
 
 Both build their sing-box config from `shared/config.template.json` and switch routes live through
 sing-box's local API, so plugging the phone in or out, or connecting Proton, switches within a few
 seconds without dropping other connections. Neither learns blocked sites yet: add them with
 `add-domain`.
 
-Setup: [windows/README.md](windows/README.md) and [linux/README.md](linux/README.md).
+Setup, commands and notes: [windows/README.md](windows/README.md) and
+[linux/README.md](linux/README.md).
 
 > Neither has been tried with a real phone yet. The Linux version is tested end to end in Docker
 > (real routing through network namespaces standing in for the Wi-Fi, phone and Proton, the tray in a
