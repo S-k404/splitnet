@@ -1004,6 +1004,8 @@ class WifiOutage(unittest.TestCase):
             "append_splitnet_log": lambda m: logs.append(m) if logs is not None else None,
             "LogTail": lambda: mock.Mock(read=lambda: b""),
             "ResolverWatch": lambda: mock.Mock(stuck=lambda: False),
+            # A pass's "feed" is what the live log reader reports on that pass only.
+            "PhoneNetFeed": lambda: mock.Mock(poll=lambda: state.pop("feed", None), close=lambda: None),
         }
         with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep", side_effect=next_pass), \
                 mock.patch.object(sn.signal, "signal"):
@@ -1038,6 +1040,16 @@ class WifiOutage(unittest.TestCase):
         self.assertEqual([(c["cell_up"], c["phone_no_data"]) for c in configs], [(False, True), (True, False)])
         self.assertEqual(len(selected), 2)  # both switched live
         self.assertTrue(any("mobile data isn't getting through" in m for m in logs), logs)
+        self.assertTrue(any("getting through again" in m for m in logs), logs)
+
+    def test_the_phone_is_used_again_within_a_few_passes_of_its_data_returning(self):
+        # 2026-12-08: 17 drops in a day, and after each one Steam got the phone back only ~30 s
+        # after its data had (one check every 5 passes, two good ones needed).
+        configs, logs = [], []
+        dead = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": False}
+        passes = [dead] * 3 + [dict(dead, data=True)] * 3
+        self.run_passes(passes, configs=configs, config_changed=False, selected=[],
+                        start_sig="cell=- proton=- dns=wifi phone=nodata", logs=logs)
         self.assertTrue(any("getting through again" in m for m in logs), logs)
 
     def test_a_failed_check_before_switching_back_is_logged(self):
@@ -1085,6 +1097,26 @@ class WifiOutage(unittest.TestCase):
         self.assertEqual(len(selected), 2)  # both switched live
         self.assertIn("Steam only on 5G: the phone is on LTE; Steam waits for 5G", logs)
         self.assertIn("Steam only on 5G: the phone is on 5G; Steam may use it again", logs)
+
+    def test_steam_only_on_5g_acts_on_the_pass_the_phone_reports_lte(self):
+        # 2026-12-07/08: polling noticed a switch a median 9 s late (up to 6 min), all of it LTE data.
+        configs, logs = [], []
+        lte = {"type": "LTE", "signal": 2, "at": "19:02:42"}
+        on = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True,
+              "net": {"type": "5G", "signal": 3, "at": "19:01:03"}}
+        passes = [on] * 3 + [dict(on, net=lte, feed=lte)] + [{}]
+        self.run_passes(passes, configs=configs, config_changed=False, selected=[],
+                        start_sig="cell=en7 proton=- dns=wifi", logs=logs, five_g_only=True)
+        self.assertEqual([(c["cell_up"], c["phone_not_5g"]) for c in configs], [(False, True)])
+        self.assertIn("Phone network: 5G -> LTE (signal 2/4, at 19:02:42)", logs)
+
+    def test_the_live_phone_feed_parses_and_hands_each_report_over_once(self):
+        feed = sn.PhoneNetFeed.__new__(sn.PhoneNetFeed)
+        feed.lock, feed.proc, feed.started = sn.threading.Lock(), mock.Mock(poll=lambda: None), 0.0
+        feed.text = ["2026-12-08 19:17:12.842 Df sharingd[785:11708b7] [com.apple.\n",
+                     ": network type: 5G, signal strength: 3, group: 1, model iPhone\n"]
+        self.assertEqual(feed.poll(), {"type": "5G", "signal": 3, "at": "19:17:12"})
+        self.assertIsNone(feed.poll())
 
     def test_steam_on_lte_is_left_alone_with_the_toggle_off(self):
         configs = []

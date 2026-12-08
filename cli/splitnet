@@ -2637,6 +2637,49 @@ class ResolverWatch:
             self.proc.kill()
 
 
+class PhoneNetFeed:
+    """Follows sharingd's log for the phone's network reports (see phone_network) as they come,
+    instead of asking `log show` every ~15 s. Polling noticed a 5G/LTE switch a median 9 s late
+    and up to 6 minutes late (2026-12-07/08, 60 switches), so with steam_5g_only Steam kept using
+    LTE data after the switch, and came back to 5G late."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.text: list[str] = []
+        self.proc: subprocess.Popen | None = None
+        self.started = 0.0
+        self.start()
+
+    def start(self) -> None:
+        self.started = time.monotonic()
+        try:
+            self.proc = subprocess.Popen(
+                ["/usr/bin/log", "stream", "--style", "compact", "--predicate",
+                 'process == "sharingd" AND eventMessage CONTAINS "network type:"'],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        except Exception:
+            self.proc = None
+            return
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc: subprocess.Popen) -> None:
+        for line in proc.stdout:
+            with self.lock:
+                self.text.append(line.decode("utf-8", "replace"))
+
+    def poll(self) -> dict | None:
+        """The phone's latest report since the last call, or None if it reported nothing new."""
+        if (self.proc is None or self.proc.poll() is not None) and time.monotonic() - self.started >= 30:
+            self.start()
+        with self.lock:
+            text, self.text = "".join(self.text), []
+        return parse_phone_network(text) if text else None
+
+    def close(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.kill()
+
+
 DNS_FAIL_RE = re.compile(rb"ERROR \[[^\]]*\] dns: exchange failed for ")
 
 
@@ -2745,13 +2788,18 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     port = 9090
     dns_log = LogTail()
     resolver = ResolverWatch()
+    net_feed: PhoneNetFeed | None = None
 
-    def on_term(signum, frame):  # `stop` ends the watcher with SIGTERM; take the log reader along
+    def on_term(signum, frame):  # `stop` ends the watcher with SIGTERM; take the log readers along
         resolver.close()
+        if net_feed is not None:
+            net_feed.close()
         sys.exit(0)
 
     def hand_over(reason: str, unexpected: bool) -> int:  # this watcher ends; `start` runs a new one
         resolver.close()
+        if net_feed is not None:
+            net_feed.close()
         if learner is not None:
             _save_json(PROBE_CACHE, learner.cache, 0o600)
         supervise_restart(reason, unexpected=unexpected)
@@ -2783,21 +2831,36 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         # The phone's network (5G or LTE), about once a minute while it's connected (every ~15 s with
         # steam_5g_only on): each change goes in the log, so status can tell which network the phone
         # was on when its data dropped.
+        # With steam_5g_only on, its reports are also followed live (PhoneNetFeed), so Steam stops
+        # within a pass of the phone leaving 5G and comes back as soon as it returns; the periodic
+        # read stays for the first report and in case the live one stops.
         five_g_only = settings.get("steam_5g_only", False)
-        if (cell_up or wifi_phone) and tick % (5 if five_g_only else 20) == 2:
+        if five_g_only and net_feed is None:
+            net_feed = PhoneNetFeed()
+        elif not five_g_only and net_feed is not None:
+            net_feed.close()
+            net_feed = None
+        net = net_feed.poll() if net_feed is not None else None
+        if not (cell_up or wifi_phone):
+            net = None
+        elif net is None and tick % (5 if five_g_only else 20) == 2:
             net = phone_network("3m" if phone_net else "1h")
-            if net:
-                net_seen = time.monotonic()
-            if net and net["type"] != phone_net:
-                append_splitnet_log(f"Phone network: {phone_net or '?'} -> {net['type']} "
-                                    f"(signal {net['signal']}/4, at {net['at']})")
-                phone_net = net["type"]
+        if net:
+            net_seen = time.monotonic()
+        if net and net["type"] != phone_net:
+            append_splitnet_log(f"Phone network: {phone_net or '?'} -> {net['type']} "
+                                f"(signal {net['signal']}/4, at {net['at']})")
+            phone_net = net["type"]
 
         # A plain connect, so a phone full of a Steam download still passes (see tcp_connects).
         if not cell_up:
             no_data, phone_bad, phone_good = False, 0, 0
-        elif tick % 5 == 3 and (no_data or f"cell={cell_dev}" in applied):
-            if tcp_connects(cell_dev):
+        # Marking the phone dead stays slow (two failed checks ~15 s apart, so a busy link isn't
+        # dropped), but once it is dead it's checked every pass: Steam got the phone back ~30 s after
+        # its data had (2026-12-08, 17 drops in a day). A short timeout keeps a dead phone from
+        # holding up the rest of the pass.
+        elif no_data or (tick % 5 == 3 and f"cell={cell_dev}" in applied):
+            if tcp_connects(cell_dev, timeout=2.0 if no_data else 4.0):
                 phone_bad, phone_good = 0, phone_good + 1
             else:
                 phone_bad, phone_good = phone_bad + 1, 0
