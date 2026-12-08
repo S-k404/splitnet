@@ -2346,6 +2346,22 @@ class Update(unittest.TestCase):
         unescaped = body.replace('\\"', '"').replace("\\\\", "\\")
         self.assertEqual(shlex.split(unescaped)[2:], ['/tmp/we"ird\\/splitnet', "install-helper"])
 
+    def test_output_stays_in_order_when_piped(self):
+        # 2026-12-08, from the ! prompt: restart's output came out before "Installing ...".
+        order = []
+        with mock.patch.object(sn.sys.stdout, "flush", side_effect=lambda: order.append("flush")):
+            with mock.patch.object(sn, "run_as_admin", side_effect=lambda a: order.append("admin") or self.install_helper(a)), \
+                    mock.patch.object(sn.subprocess, "call", side_effect=lambda a: order.append("restart") or 0), \
+                    mock.patch("builtins.print"):
+                sn.cmd_update(mock.Mock(source=str(self.repo), no_restart=False))
+        self.assertEqual(order[-2:], ["flush", "restart"])
+        with mock.patch.object(sn.sys.stdout, "flush", side_effect=lambda: order.append("flush")), \
+                mock.patch.object(sn.subprocess, "run", side_effect=lambda *a, **k: order.append("dialog") or mock.Mock(returncode=0, stdout="", stderr="")), \
+                mock.patch.object(sn.sys.stdin, "isatty", return_value=False):
+            order.clear()
+            sn.run_as_admin(["/x", "install-helper"])
+        self.assertEqual(order, ["flush", "dialog"])
+
     def test_finds_its_checkout(self):
         self.assertEqual(sn.checkout_of(self.src), self.repo)
         self.assertIsNone(sn.checkout_of(self.tmp / "bin" / "splitnet"))
