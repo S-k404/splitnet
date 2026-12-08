@@ -1599,6 +1599,16 @@ class MenuBarIdle(unittest.TestCase):
         self.assertIn(".repeatForever(", ring)
         self.assertNotIn("onChange", swift_func(APP_SRC, "struct LivePulseDot"))
 
+    def test_health_checks_drop_stale_results_and_recheck_active_warnings(self):
+        fast = swift_func(APP_SRC, "func refreshFastStats(")
+        self.assertIn("self.healthCheckGeneration &+= 1", fast)
+        self.assertIn("self.scheduleHealthCheck(", fast)
+        check = swift_func(APP_SRC, "func runHealthCheckAsync(")
+        self.assertIn("if gen != self.healthCheckGeneration", check)
+        self.assertIn("healthRecheckQueued", check)
+        apply_fn = swift_func(APP_SRC, "private func applyHealthJSON(")
+        self.assertIn("scheduleHealthCheck(after: 10)", apply_fn)
+
     @unittest.skipUnless(shutil.which("xcrun"), "needs the Swift compiler")
     def test_command_runner(self):
         """The app's own runCmdExit, compiled: fast, keeps big output, cuts off a hung command."""
@@ -1723,6 +1733,84 @@ class PeriodicChecks(unittest.TestCase):
         snap, _ = self.snapshot(extra_fakes=fakes)
         self.assertEqual(len([i for i in snap["issues"] if "Cellular" in i and "NextDNS" in i]), 2, snap["issues"])
         self.assertNotIn("standby", snap["checks"]["cell_nextdns"])
+
+    def test_busy_fallback_also_excuses_steam_cell_timeout(self):
+        # 2026-12-08: cell_ip timed out below 1 MB/s, tcp_connects passed and marked cell_ip busy,
+        # but cell_busy stayed False so steam_cell raised a false "Steam blocked" orange warning.
+        err_msg = "curl: (28) Connection timed out after 8002 milliseconds"
+        calls = iter([{"en7": (0, 0)}, {"en7": (350_000, 10_000)}, {"en7": (350_000, 10_000)}, {"en7": (700_000, 20_000)}])
+        tcp_kwargs = []
+
+        def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
+            if iface == "en7":
+                return False, err_msg, 8000
+            return True, "203.0.113.7", 5
+
+        def fake_tcp(dev, *a, **kw):
+            tcp_kwargs.append(kw)
+            return True
+
+        snap, _ = self.snapshot(extra_fakes={
+            "net_bytes": lambda: next(calls, {"en7": (700_000, 20_000)}),
+            "curl_probe": curl_probe,
+            "tcp_connects": fake_tcp,
+            "test_nextdns_live": lambda *a, **k: {"ok": False, "error": err_msg} if k.get("iface") == "en7" or (len(a) > 1 and a[1] == "en7") else {"ok": True, "data": {}},
+        })
+        self.assertEqual(snap["issues"], [])
+        self.assertTrue(snap["checks"]["cell_ip"]["busy"])
+        self.assertTrue(snap["checks"]["steam_cell"]["busy"])
+        self.assertEqual(tcp_kwargs, [{"hosts": ("1.1.1.1",), "timeout": 3.0, "http_check": False}])
+
+    def test_upload_traffic_counts_as_busy_and_skips_cell_retries(self):
+        # High upload (tx >= 1 MB/s, rx == 0) must count as busy and run each cell curl once (no
+        # retries piling onto a saturated phone link or stalling health checks for 20 s).
+        err_msg = "curl: (28) Connection timed out after 5000 milliseconds"
+        calls = iter([{"en7": (0, 0)}, {"en7": (0, 2_000_000)}, {"en7": (0, 2_000_000)}, {"en7": (0, 4_000_000)}])
+        seen_cell_probes = []
+
+        def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
+            if iface == "en7":
+                seen_cell_probes.append((url, timeout))
+                return False, err_msg, 5000
+            return True, "203.0.113.7", 5
+
+        snap, _ = self.snapshot(extra_fakes={
+            "net_bytes": lambda: next(calls, {"en7": (0, 4_000_000)}),
+            "curl_probe": curl_probe,
+            "test_nextdns_live": lambda *a, **k: {"ok": False, "error": err_msg} if (len(a) > 1 and a[1] == "en7") else {"ok": True, "data": {}},
+        })
+        self.assertEqual(snap["issues"], [])
+        self.assertTrue(snap["checks"]["cell_ip"]["busy"])
+        self.assertTrue(snap["checks"]["steam_cell"]["busy"])
+        # Each cellular curl ran once (no retry_once) with the shorter busy timeouts.
+        self.assertEqual(len(seen_cell_probes), 3, seen_cell_probes)
+        self.assertIn(("https://store.steampowered.com", 5.0), seen_cell_probes)
+
+    def test_idle_half_dead_phone_requires_http_reply_and_reports_no_data(self):
+        # 2026-12-08 23:39-23:52: on an idle half-dead 5G link, SYN/SYN-ACK answered while all HTTP
+        # payloads timed out. gather_snapshot must pass http_check=True and report PHONE_NO_DATA
+        # rather than falsely claiming "Link busy" or "Steam blocked".
+        err_msg = "curl: (28) Connection timed out after 6000 milliseconds"
+        tcp_kwargs = []
+
+        def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
+            if iface == "en7":
+                return False, err_msg, 6000
+            return True, "203.0.113.7", 5
+
+        def fake_tcp(dev, *a, **kw):
+            tcp_kwargs.append(kw)
+            return not kw.get("http_check")
+
+        snap, _ = self.snapshot(extra_fakes={
+            "curl_probe": curl_probe,
+            "tcp_connects": fake_tcp,
+            "test_nextdns_live": lambda *a, **k: {"ok": False, "error": err_msg} if (len(a) > 1 and a[1] == "en7") else {"ok": True, "data": {}},
+        })
+        self.assertEqual(tcp_kwargs, [{"hosts": ("1.1.1.1",), "timeout": 3.0, "http_check": True}])
+        self.assertEqual(len(snap["issues"]), 1, snap["issues"])
+        self.assertIn("mobile data isn't getting through", snap["issues"][0])
+        self.assertNotIn("Steam blocked", snap["issues"][0])
 
     def test_cli_flag(self):
         with mock.patch.object(sn, "gather_snapshot", return_value={}) as g, \
@@ -2313,10 +2401,12 @@ class SteamStallWatch(unittest.TestCase):
         self.assertEqual(w.step([hs, cdn], 14), [])
         self.assertEqual(sorted(w.step([hs, cdn], 15)), ["cdn", "hs"])  # full stall: closes both
 
-        # While another download moves, only the stuck handshake closes at 15 s.
+        # While another download saturates the phone, slow TLS handshakes get 30 s (not 15 s) and
+        # quiet < 1 MB CDN keep-alives are spared instead of churning every 30 s.
         w2 = sn.StallWatch()
-        w2.step([hs, self.conn("ok", 5 * self.MB)], 0)
-        self.assertEqual(w2.step([hs, self.conn("ok", 10 * self.MB)], 15), ["hs"])
+        w2.step([hs, cdn, self.conn("ok", 5 * self.MB)], 0)
+        self.assertEqual(w2.step([hs, cdn, self.conn("ok", 10 * self.MB)], 15), [])
+        self.assertEqual(w2.step([hs, cdn, self.conn("ok", 15 * self.MB)], 30), ["hs"])
 
     def test_half_dead_cm_websocket_is_closed_while_healthy_cm_is_spared(self):
         # 2026-12-08: ext1-maa2.steamserver.net kept sending RPCs/heartbeats (up grew 17866 -> 19032)
@@ -2494,6 +2584,34 @@ class Update(unittest.TestCase):
             self.assertEqual(sn.main(), 0)
         self.assertEqual(m.call_count, 1)
         self.assertTrue(m.call_args[0][0].no_restart)
+
+    def test_update_rebuilds_and_relaunches_menubar_app_when_changed(self):
+        (self.repo / "menubar").mkdir()
+        swift_src = self.repo / "menubar" / "SplitNetApp.swift"
+        swift_src.write_text("print(\"v1\")\n")
+        app_dest = self.tmp / "SplitNet.app"
+        app_bin = app_dest / "Contents" / "MacOS" / "SplitNet"
+        app_bin.parent.mkdir(parents=True)
+        app_bin.write_text("old-bin")
+        built, relaunched = [], []
+        with mock.patch.object(sn, "USER_APP", app_dest), \
+                mock.patch.object(sn, "build_menubar_app", side_effect=lambda r, d: built.append((r, d)) or None), \
+                mock.patch.object(sn, "relaunch_menubar_app", side_effect=lambda d: relaunched.append(d) or True):
+            self.assertEqual(self.update(no_restart=True), 0)
+            self.assertEqual(len(built), 1)
+            self.assertEqual(relaunched, [app_dest])
+            self.assertEqual(json.loads(sn.INSTALLED_PATH.read_text())["menubar_sha"], sn.menubar_source_hash(self.repo))
+            # Running update again with unchanged Swift skips rebuilding and relaunching.
+            built.clear()
+            relaunched.clear()
+            self.assertEqual(self.update(no_restart=True), 0)
+            self.assertEqual(built, [])
+            self.assertEqual(relaunched, [])
+            # Editing the Swift file triggers a fresh rebuild and relaunch.
+            swift_src.write_text("print(\"v2\")\n")
+            self.assertEqual(self.update(no_restart=True), 0)
+            self.assertEqual(len(built), 1)
+            self.assertEqual(relaunched, [app_dest])
 
 
 if __name__ == "__main__":

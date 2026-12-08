@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import ipaddress
 import json
 import os
@@ -635,20 +636,34 @@ PHONE_NO_DATA = ("The phone ({dev}) is connected, but its mobile data isn't gett
 IP_BOUND_IF = 25  # <netinet/in.h>: send this socket's packets out of one interface only
 
 
-def tcp_connects(dev: str, hosts: tuple[str, ...] = ("1.1.1.1", "8.8.8.8"), timeout: float = 4.0) -> bool:
+def tcp_connects(
+    dev: str,
+    hosts: tuple[str, ...] = ("1.1.1.1", "8.8.8.8"),
+    timeout: float = 4.0,
+    http_check: bool = False,
+) -> bool:
     """Can a connection be opened out of `dev`? One round trip, so it still works on a phone link
     that a Steam download fills: there a full HTTPS fetch took over 6 s (2026-12-07 17:45, the
-    phone was marked "no internet" and Steam went offline), while connecting took under a second."""
+    phone was marked "no internet" and Steam went offline), while connecting took under a second.
+    With `http_check=True` (used when the phone isn't moving bulk data), also requires a tiny
+    plain-HTTP HEAD reply (no DNS, no TLS): catches a half-dead 5G link where SYN/SYN-ACK still
+    answers in ~40 ms while all payload packets time out with 0 bytes received (2026-12-08)."""
     try:
         idx = socket.if_nametoindex(dev)
     except OSError:
         return False
-    for host in hosts:
+    targets = ("1.1.1.1", "1.0.0.1") if (http_check and hosts == ("1.1.1.1", "8.8.8.8")) else hosts
+    port = 80 if http_check else 443
+    for host in targets:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             s.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, idx)
             s.settimeout(timeout)
-            s.connect((host, 443))
+            s.connect((host, port))
+            if http_check:
+                s.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+                if not s.recv(32).startswith(b"HTTP/"):
+                    continue
             return True
         except OSError:
             continue
@@ -1592,11 +1607,12 @@ def close_phone_connections(port: int = 9090, ids: list[str] | None = None) -> i
 # the phone's address changes. Closing dead/stalled ones lets Steam open fresh sockets and resume
 # downloading or uploading instead of sitting at 0 until Steam's 60-180 s timeouts or a restart.
 STALL_SECS = 30                  # a transfer or unreplied connection with no progress for this long is stuck
-STALL_HANDSHAKE_SECS = 15        # a connection that sent bytes and got 0 bytes back is stuck sooner
+STALL_HANDSHAKE_SECS = 15        # when nothing is moving, a zero-reply handshake is stuck sooner
+STALL_PARTIAL_HANDSHAKE_SECS = 30  # while other transfers saturate the phone, slow TLS handshakes get longer
 STALL_MIN_BYTES = 1 << 20        # 1 MB: any download or upload this big counts as a transfer
 STALL_UNREPLIED_MAX_UP = 16 << 10  # 16 KB: small unreplied RPCs/heartbeats (never an active bulk upload)
 STALL_GAP = 60                   # full-stall closes at most this often, so a dead phone isn't hammered
-STALL_PARTIAL_GAP = 30           # partial closes (while other transfers still move) at most this often
+STALL_PARTIAL_GAP = 60           # partial closes (while other transfers still move) at most this often
 
 STEAM_TRANSFER_HOSTS = (
     "steamcontent.com",
@@ -1671,14 +1687,20 @@ class StallWatch:
                 return False  # long-lived CM WebSocket: never killed for being idle, only if unreplied
             return down >= STALL_MIN_BYTES or up >= STALL_MIN_BYTES
 
+        moving = any(now - rec[2] < 5 for rec in seen.values() if is_transfer(rec))
+        handshake_secs = STALL_PARTIAL_HANDSHAKE_SECS if moving else STALL_HANDSHAKE_SECS
+
         def is_stuck(rec: tuple) -> bool:
-            down, up, moved_at, up_at_down, unreplied, _, _ = rec
+            down, up, moved_at, up_at_down, unreplied, host_xfer, host_ctrl = rec
             # 1. Sent TLS ClientHello / HTTP request and received zero bytes back.
-            if down == 0 and up > 0 and unreplied is not None and now - unreplied >= STALL_HANDSHAKE_SECS:
+            if down == 0 and up > 0 and unreplied is not None and now - unreplied >= handshake_secs:
                 return True
             # 2. Active download, upload, or Steam CDN/Cloud transfer stopped moving in both directions.
+            #    While other transfers still move, leave quiet < 1 MB keep-alive sockets alone (they
+            #    only go if they have an unreplied request or when the whole transfer stalls).
             if is_transfer(rec) and now - moved_at >= STALL_SECS:
-                return True
+                if not moving or down >= STALL_MIN_BYTES or up >= STALL_MIN_BYTES:
+                    return True
             # 3. Half-dead control/RPC connection: small requests/heartbeats go out, zero bytes come back.
             if (down > 0 and unreplied is not None
                     and 0 < up - up_at_down < STALL_UNREPLIED_MAX_UP
@@ -1689,7 +1711,6 @@ class StallWatch:
         stuck = [cid for cid, rec in seen.items() if is_stuck(rec)]
         if not stuck:
             return []
-        moving = any(now - rec[2] < 5 for rec in seen.values() if is_transfer(rec))
         if moving:
             if self.last_partial_close is not None and now - self.last_partial_close < STALL_PARTIAL_GAP:
                 return []
@@ -2010,6 +2031,9 @@ def retry_once(probe, *args, passed=probe_passed):
 
 
 BUSY_LINK_BYTES_PER_SEC = 1_000_000
+# Below this combined rate (~1 Mbps), the phone link isn't congested by bulk traffic, so a
+# half-dead cellular link (SYN answers, payload times out) is verified with a tiny HTTP HEAD.
+PHONE_FLOWING_BYTES_PER_SEC = 128_000
 
 
 # How a new connection fails on a phone link that a download fills: on 2026-12-07 at 22:20, with
@@ -2018,10 +2042,15 @@ BUSY_LINK_BYTES_PER_SEC = 1_000_000
 BUSY_LINK_FAILURES = ("timed out", "ssl_error_syscall", "connection reset", "recv failure", "empty reply")
 
 
+def is_busy_failure(detail: str) -> bool:
+    s = str(detail).lower()
+    return any(k in s for k in BUSY_LINK_FAILURES)
+
+
 def excused_as_busy(check: dict, busy: bool) -> bool:
     """A connection failing on a link that is busy moving data means it is slow to answer, not down.
     An answer that came back wrong (an HTTP status, a bad DNS reply) still warns."""
-    if busy and not check["ok"] and any(k in str(check["detail"]).lower() for k in BUSY_LINK_FAILURES):
+    if busy and not check["ok"] and is_busy_failure(check["detail"]):
         check["busy"] = True
         check["detail"] = "Link busy, check timed out"
     return check.get("busy", False)
@@ -2875,6 +2904,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     no_data_since = last_bounce = 0.0
     stall = StallWatch()
     phone_addr: frozenset[str] | None = None
+    cell_bytes_prev: tuple[str, int, int, float] | None = None
     tick = 0
     port = 9090
     dns_log = LogTail()
@@ -2943,15 +2973,25 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                                 f"(signal {net['signal']}/4, at {net['at']})")
             phone_net = net["type"]
 
-        # A plain connect, so a phone full of a Steam download still passes (see tcp_connects).
+        # A plain connect when bulk traffic is moving, or a tiny plain-HTTP HEAD when the phone is
+        # nearly idle (catches a half-dead 5G link where SYN answers but payload times out).
         if not cell_up:
             no_data, phone_bad, phone_good = False, 0, 0
+            cell_bytes_prev = None
         # Marking the phone dead stays slow (two failed checks ~15 s apart, so a busy link isn't
         # dropped), but once it is dead it's checked every pass: Steam got the phone back ~30 s after
         # its data had (2026-12-08, 17 drops in a day). A short timeout keeps a dead phone from
         # holding up the rest of the pass.
         elif no_data or (tick % 5 == 3 and f"cell={cell_dev}" in applied):
-            if tcp_connects(cell_dev, timeout=2.0 if no_data else 4.0):
+            now_b = time.monotonic()
+            rx_b, tx_b = net_bytes().get(cell_dev, (0, 0))
+            cell_flowing = False
+            if cell_bytes_prev and cell_bytes_prev[0] == cell_dev:
+                dt_b = max(now_b - cell_bytes_prev[3], 1.0)
+                moved_b = max(0, rx_b - cell_bytes_prev[1]) + max(0, tx_b - cell_bytes_prev[2])
+                cell_flowing = (moved_b / dt_b) >= PHONE_FLOWING_BYTES_PER_SEC
+            cell_bytes_prev = (cell_dev, rx_b, tx_b, now_b)
+            if tcp_connects(cell_dev, timeout=2.0 if no_data else 4.0, http_check=no_data or not cell_flowing):
                 phone_bad, phone_good = 0, phone_good + 1
             else:
                 phone_bad, phone_good = phone_bad + 1, 0
@@ -3691,6 +3731,16 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             issues[:0] = [proxy_dns_warning(p) for p in dns_capturing_proxies()]
         dhcp_dns = get_dhcp_dns(wifi_dev)
         before, started = net_bytes(), time.monotonic()
+        cell_pre_rate = cell_stats["rx_bps"] + cell_stats["tx_bps"]
+        cell_pre_busy = cell_pre_rate >= BUSY_LINK_BYTES_PER_SEC
+        cell_timeout = 4.0 if cell_pre_busy else 6.0
+        steam_timeout = 5.0 if cell_pre_busy else 8.0
+
+        def cell_run(probe, *a, passed=probe_passed):
+            # When the phone is already moving >= 1 MB/s, skip retries so health checks finish in
+            # ~5 s instead of ~20 s and don't pile failing TLS handshakes onto a live download.
+            return probe(*a) if cell_pre_busy else retry_once(probe, *a, passed=passed)
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
             f_wifi_ip = pool.submit(retry_once, curl_probe, IP_URL, wifi_dev, False, 3.5)
             f_wifi_ping = pool.submit(ping_probe, wifi_dev, "1.1.1.1", 4)
@@ -3705,34 +3755,39 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             )
             f_sys_nd = pool.submit(retry_once, test_nextdns_live, 4.0)
             if cell_stats["active"]:
-                f_cell_ip = pool.submit(retry_once, curl_probe, IP_URL, cell_dev, False, 6.0)
+                f_cell_ip = pool.submit(cell_run, curl_probe, IP_URL, cell_dev, False, cell_timeout)
                 f_cell_ping = pool.submit(ping_probe, cell_dev, "1.1.1.1", 4)
                 f_cell_doh = pool.submit(
-                    retry_once,
+                    cell_run,
                     curl_probe,
                     f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
                     cell_dev,
                     False,
-                    6.0,
+                    cell_timeout,
                 )
                 f_cell_nd_live = pool.submit(
-                    retry_once,
+                    cell_run,
                     test_nextdns_live,
-                    6.0,
+                    cell_timeout,
                     cell_dev,
                     settings["nextdns_id"],
                 )
                 f_st_cell = pool.submit(
-                    retry_once, curl_probe, "https://store.steampowered.com", cell_dev, True, 8.0, passed=steam_passed
+                    cell_run, curl_probe, "https://store.steampowered.com", cell_dev, True, steam_timeout,
+                    passed=steam_passed,
                 )
                 f_st_wifi = (pool.submit(curl_probe, "https://store.steampowered.com", wifi_dev, True, 3.5)
                              if steam_wifi_probe else None)
             else:
                 f_cell_ip = f_cell_ping = f_cell_doh = f_cell_nd_live = f_st_cell = f_st_wifi = None
 
-        # Measured across the checks themselves, so it reflects the load they ran under.
-        received = net_bytes().get(cell_dev, (0, 0))[0] - before.get(cell_dev, (0, 0))[0]
-        cell_busy = received / max(time.monotonic() - started, 1.0) >= BUSY_LINK_BYTES_PER_SEC
+        # Measured across the checks themselves (both directions) plus the 1 s pre-check rate,
+        # so uploads and brief pauses between chunks still count as a busy link.
+        after_r, after_t = net_bytes().get(cell_dev, (0, 0))
+        before_r, before_t = before.get(cell_dev, (0, 0))
+        moved = max(0, after_r - before_r) + max(0, after_t - before_t)
+        cell_rate = max(moved / max(time.monotonic() - started, 1.0), cell_pre_rate)
+        cell_busy = cell_rate >= BUSY_LINK_BYTES_PER_SEC
 
         w_ok, w_ip, w_ms = f_wifi_ip.result()
         checks["wifi_ip"] = {"ok": w_ok, "detail": w_ip, "latency_ms": w_ms}
@@ -3758,10 +3813,19 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         if cell_stats["active"] and f_cell_ip is not None:
             c_ok, c_ip, c_ms = f_cell_ip.result()
             checks["cell_ip"] = {"ok": c_ok, "detail": c_ip, "latency_ms": c_ms}
+            st_cell_ok, st_cell_code, st_cell_ms = f_st_cell.result()
+            steam_ok = steam_passed((st_cell_ok, st_cell_code))
             phone_dead = not c_ok and not excused_as_busy(checks["cell_ip"], cell_busy)
-            if phone_dead and tcp_connects(cell_dev, hosts=("1.1.1.1",), timeout=3.0):
-                phone_dead = False  # full of a download, but connections still open (see tcp_connects)
-                checks["cell_ip"].update(busy=True, detail="Link busy, check timed out")
+            if phone_dead and is_busy_failure(c_ip):
+                # If traffic is moving on a congested link (or Steam itself answered) and TCP
+                # connects, excuse all cellular checks as busy so Steam doesn't raise a false
+                # "Steam blocked" warning. If the phone is idle and Steam also failed, require a
+                # real HTTP reply so a half-dead 5G link still reports PHONE_NO_DATA.
+                cell_flowing = cell_rate >= PHONE_FLOWING_BYTES_PER_SEC or steam_ok
+                if tcp_connects(cell_dev, hosts=("1.1.1.1",), timeout=3.0, http_check=not cell_flowing):
+                    phone_dead = False
+                    checks["cell_ip"].update(busy=True, detail="Link busy, check timed out")
+                    cell_busy = True
             if phone_dead:
                 # One plain issue: the NextDNS and Steam checks below fail with it, and say nothing more.
                 issues.append(PHONE_NO_DATA.format(dev=cell_dev, detail=c_ip))
@@ -3805,9 +3869,8 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
                 if cell_dns_failed(checks["cell_nextdns_live"]):
                     issues.append(f"Cellular NextDNS ({settings['nextdns_id']}) check failed: {checks['cell_nextdns_live']['detail']}")
 
-            st_cell_ok, st_cell_code, st_cell_ms = f_st_cell.result()
             checks["steam_cell"] = {
-                "ok": steam_passed((st_cell_ok, st_cell_code)),
+                "ok": steam_ok,
                 "detail": f"HTTP {st_cell_code}" if st_cell_ok else st_cell_code,
                 "latency_ms": st_cell_ms,
             }
@@ -4548,6 +4611,8 @@ def install_root_file(dest: Path, data: bytes, check: list[str] | None = None) -
 # 2026-12-08 `restart` ran another branch's build after the CLI had been updated, and nothing said.
 # ---------------------------------------------------------------------------------------------
 USER_BIN = USER_HOME / ".local" / "bin" / "splitnet"
+USER_APP = USER_HOME / "Applications" / "SplitNet.app"
+MENUBAR_LABEL = "local.splitnet.menubar"
 SOURCE_PATH = CONFIG_DIR / "source"            # the checkout `update` installs from
 INSTALLED_PATH = CONFIG_DIR / "installed.json"  # what it installed last
 
@@ -4564,7 +4629,7 @@ def git_info(repo: Path) -> dict:
         res = run(["/usr/bin/git", "-C", str(repo), *a], timeout=5.0)
         return res.stdout.strip() if res.returncode == 0 else ""
     return {"branch": git("rev-parse", "--abbrev-ref", "HEAD") or "?", "commit": git("rev-parse", "--short", "HEAD") or "?",
-            "subject": git("log", "-1", "--format=%s"), "dirty": bool(git("status", "--porcelain", "--", "cli"))}
+            "subject": git("log", "-1", "--format=%s"), "dirty": bool(git("status", "--porcelain", "--", "cli", "menubar"))}
 
 
 def version_line(info: dict) -> str:
@@ -4578,6 +4643,77 @@ def helper_matches(src_text: str) -> bool:
         return HELPER_CTL_PATH.read_text() == helper_source(src_text)
     except (OSError, ValueError):
         return False
+
+
+def menubar_source_hash(repo: Path) -> str | None:
+    """SHA-256 of the menu bar app's source files in `repo`, or None if `repo` has no menu bar source."""
+    swift_src = repo / "menubar" / "SplitNetApp.swift"
+    if not swift_src.is_file():
+        return None
+    h = hashlib.sha256()
+    for name in ("SplitNetApp.swift", "Info.plist", "AppIcon.icns"):
+        p = repo / "menubar" / name
+        if p.is_file():
+            h.update(name.encode() + b"\0" + p.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
+def build_menubar_app(repo: Path, app_dest: Path = USER_APP) -> str | None:
+    """Compiles menubar/SplitNetApp.swift into `app_dest` and signs it ad-hoc (no root needed).
+    Returns an error message, or None on success."""
+    swift_src = repo / "menubar" / "SplitNetApp.swift"
+    if not swift_src.is_file():
+        return f"missing {swift_src}"
+    xcode_dev = Path("/Applications/Xcode.app/Contents/Developer")
+    env = dict(os.environ)
+    if xcode_dev.is_dir():
+        env.setdefault("DEVELOPER_DIR", str(xcode_dev))
+        compiler = ["/usr/bin/xcrun", "swiftc"]
+    else:
+        compiler = [shutil.which("swiftc") or "/usr/bin/swiftc"]
+    macos_dir = app_dest / "Contents" / "MacOS"
+    res_dir = app_dest / "Contents" / "Resources"
+    macos_dir.mkdir(parents=True, exist_ok=True)
+    res_dir.mkdir(parents=True, exist_ok=True)
+    for src_name, dst in (("Info.plist", app_dest / "Contents" / "Info.plist"),
+                          ("AppIcon.icns", res_dir / "AppIcon.icns")):
+        p = repo / "menubar" / src_name
+        if p.is_file():
+            shutil.copy2(p, dst)
+    out_new = macos_dir / "SplitNet.new"
+    out_bin = macos_dir / "SplitNet"
+    cmd = compiler + [
+        "-O", "-framework", "Cocoa", "-framework", "SwiftUI", "-framework", "UniformTypeIdentifiers",
+        str(swift_src), "-o", str(out_new),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env)
+    if res.returncode != 0:
+        out_new.unlink(missing_ok=True)
+        return (res.stderr or res.stdout or f"swiftc exit {res.returncode}").strip()[-300:]
+    out_new.chmod(0o755)
+    os.replace(out_new, out_bin)
+    sign = run(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", "--identifier", MENUBAR_LABEL, str(app_dest)], timeout=30)
+    if sign.returncode != 0:
+        return (sign.stderr or sign.stdout or f"codesign exit {sign.returncode}").strip()[-300:]
+    return None
+
+
+def relaunch_menubar_app(app_dest: Path = USER_APP) -> bool:
+    """If SplitNet.app is running, restarts it cleanly from `app_dest`; returns True if relaunched."""
+    pg = run(["/usr/bin/pgrep", "-x", "SplitNet"], timeout=3)
+    pids = [int(x) for x in pg.stdout.split() if x.isdigit()]
+    if not pids:
+        return False
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and any(pid_alive(p) for p in pids):
+        time.sleep(0.1)
+    run(["/usr/bin/open", str(app_dest)], timeout=10)
+    return True
 
 
 def admin_command(argv: list[str], tty: bool) -> list[str]:
@@ -4639,8 +4775,32 @@ def cmd_update(args: argparse.Namespace) -> int:
             print(c("  The root helper still isn't this version; nothing was restarted.", RED))
             return 1
 
+    try:
+        prev_installed = json.loads(INSTALLED_PATH.read_text()) if INSTALLED_PATH.exists() else {}
+    except (OSError, ValueError):
+        prev_installed = {}
+    mb_sha = menubar_source_hash(repo)
+    installed_mb_sha = prev_installed.get("menubar_sha")
+    if mb_sha and USER_APP.exists():
+        app_bin = USER_APP / "Contents" / "MacOS" / "SplitNet"
+        if installed_mb_sha == mb_sha and app_bin.is_file():
+            print("  menu bar app: already this version")
+        else:
+            print("  menu bar app: building…")
+            sys.stdout.flush()
+            err = build_menubar_app(repo, USER_APP)
+            if err:
+                print(c(f"  menu bar app build failed: {err}", RED))
+                return 1
+            installed_mb_sha = mb_sha
+            relaunched = relaunch_menubar_app(USER_APP)
+            print(f"  {USER_APP}: updated" + (" and relaunched" if relaunched else ""))
+
     SOURCE_PATH.write_text(str(repo) + "\n")
-    _save_json(INSTALLED_PATH, dict(info, at=time.strftime("%Y-%m-%d %H:%M"), source=str(repo)), 0o600)
+    rec = dict(info, at=time.strftime("%Y-%m-%d %H:%M"), source=str(repo))
+    if installed_mb_sha:
+        rec["menubar_sha"] = installed_mb_sha
+    _save_json(INSTALLED_PATH, rec, 0o600)
     if args.no_restart:
         print("  Not restarted: the new version runs from the next start or restart.")
         return 0
@@ -4663,6 +4823,12 @@ def cmd_version(args: argparse.Namespace) -> int:
     print("Root helper:  " + (c("same as the CLI", GREEN) if helper_matches(text)
                               else c("differs from the CLI: run `splitnet update`", YELLOW)))
     repo = checkout_of(_SCRIPT_PATH) or (Path(info["source"]) if info and info.get("source") else None)
+    if repo and USER_APP.exists():
+        mb_sha = menubar_source_hash(repo)
+        if mb_sha:
+            mb_same = bool(info and info.get("menubar_sha") == mb_sha and (USER_APP / "Contents" / "MacOS" / "SplitNet").is_file())
+            print("Menu bar app: " + (c("up to date", GREEN) if mb_same
+                                      else c("differs from checkout: run `splitnet update`", YELLOW)))
     if repo and (repo / "cli" / "splitnet").is_file():
         same = (repo / "cli" / "splitnet").read_bytes() == text.encode()
         print(f"Checkout:     {version_line(git_info(repo))}"

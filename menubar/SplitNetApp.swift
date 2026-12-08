@@ -308,6 +308,8 @@ final class SplitNetStore: ObservableObject {
     @Published var steamRoute: String = ""
     @Published var blockedRoute: String = ""
     @Published var dnsRoute: String = "wifi"
+    @Published var phoneNoData: Bool = false
+    @Published var phoneNot5G: Bool = false
     @Published var learnedCount: Int = 0
     @Published var learnedRecent: [String] = []
 
@@ -347,7 +349,10 @@ final class SplitNetStore: ObservableObject {
     /// rank SplitNet's resolver first and give the phone its scoped default route, and a single check
     /// caught in that gap kept a false warning up until the next check, 30 s or more later.
     private var lastCheckIssueKeys: Set<String> = []
-    private var issueRecheckPending = false
+    private var scheduledHealthWork: DispatchWorkItem?
+    private var healthRecheckQueued = false
+    private var healthCheckGeneration: Int = 0
+    private var hasFastStatsBaseline = false
     private var prevBytes: [String: (rx: Int64, tx: Int64, ts: Date)] = [:]
     private var sessionBaselines: [String: (rx: Int64, tx: Int64)] = [:]
     private var prevConnBytes: [String: (dl: Int64, ul: Int64, ts: Date)] = [:]
@@ -614,6 +619,16 @@ final class SplitNetStore: ObservableObject {
                 let wRates = self.computeRatesAndSession(ifaces.wifi, netMap: netMap, now: now)
                 let cRates = self.computeRatesAndSession(ifaces.cell, netMap: netMap, now: now)
 
+                let wasRunning = self.running
+                let wasWifiActive = self.wifiActive
+                let wasCellActive = self.cellActive
+                let wasProton = self.protonConnected
+                let wasSteamRoute = self.steamRoute
+                let wasDnsRoute = self.dnsRoute
+                let wasPhoneNoData = self.phoneNoData
+                let hadBaseline = self.hasFastStatsBaseline
+                self.hasFastStatsBaseline = true
+
                 // Proton and the routes, every second: the health check took 15-30 s and ran every 30 s,
                 // so "Proton on" and "Blocked → Proton" stayed up to a minute after Proton disconnected,
                 // and for good while a full phone link made the check overrun its timeout.
@@ -625,11 +640,15 @@ final class SplitNetStore: ObservableObject {
                     if self.steamRoute != steam { self.steamRoute = steam }
                     if self.blockedRoute != blocked { self.blockedRoute = blocked }
                     if self.dnsRoute != dns { self.dnsRoute = dns }
+                    self.phoneNoData = (rt["phone_no_data"] as? Bool) ?? false
+                    self.phoneNot5G = (rt["phone_not_5g"] as? Bool) ?? false
                     self.routesFromModeAt = Date()
+                } else if !running {
+                    self.phoneNoData = false
+                    self.phoneNot5G = false
                 }
                 self.phoneOnWifi = (modeRoutes?["wifi_phone"] as? Bool) ?? false
 
-                let wasRunning = self.running
                 self.running = running
                 if wasRunning != running {
                     self.needsRestartNotice = false
@@ -651,6 +670,36 @@ final class SplitNetStore: ObservableObject {
                 self.cellTxBps = cRates.1
                 self.cellSessionDown = cRates.2
                 self.cellSessionUp = cRates.3
+
+                if !cellInfo.active {
+                    self.cellPublicIP = "Inactive"
+                    self.cellLatencyMs = nil
+                    self.cellPingMs = nil
+                    self.cellJitterMs = nil
+                    self.cellLossPct = nil
+                    self.steamCellOk = nil
+                    self.steamCellDetail = "Hotspot inactive"
+                    self.steamCellMs = nil
+                    self.cellNextdnsOk = nil
+                    self.cellNextdnsSummary = ""
+                }
+
+                if hadBaseline {
+                    let runningChanged = wasRunning != running
+                    let linkChanged = wasCellActive != cellInfo.active || wasWifiActive != wifiInfo.active || wasProton != self.protonConnected
+                    let routeChanged = wasSteamRoute != self.steamRoute || wasDnsRoute != self.dnsRoute || wasPhoneNoData != self.phoneNoData
+                    if runningChanged {
+                        // External `splitnet start/stop/restart/update`: drop stale warnings at once
+                        // and recheck after macOS settles DNS and scoped routes.
+                        self.healthCheckGeneration &+= 1
+                        self.issues = []
+                        self.lastCheckIssueKeys = []
+                        self.scheduleHealthCheck(after: running ? 2.0 : 0.5, force: true)
+                    } else if linkChanged || routeChanged {
+                        self.healthCheckGeneration &+= 1
+                        self.scheduleHealthCheck(after: 1.5, force: true)
+                    }
+                }
 
                 Self.appendSample(&self.wifiRxHistory, wRates.0)
                 Self.appendSample(&self.wifiTxHistory, wRates.1)
@@ -780,20 +829,55 @@ final class SplitNetStore: ObservableObject {
         return nil
     }
 
-    func runHealthCheckAsync() {
-        if isCheckingHealth { return }
+    func scheduleHealthCheck(after delay: TimeInterval, force: Bool = false) {
+        scheduledHealthWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.scheduledHealthWork = nil
+                self.runHealthCheckAsync(force: force)
+            }
+        }
+        scheduledHealthWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func runHealthCheckAsync(force: Bool = false) {
+        if isCheckingHealth {
+            if force { healthRecheckQueued = true }
+            return
+        }
+        scheduledHealthWork?.cancel()
+        scheduledHealthWork = nil
         isCheckingHealth = true
+        let gen = healthCheckGeneration
         let bin = splitnetBin
         checkQueue.async { [weak self] in
             let out = Self.runCmd(bin, ["json", "--checks"], timeout: 30)
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.isCheckingHealth = false
+                let queued = self.healthRecheckQueued
+                self.healthRecheckQueued = false
+                if gen != self.healthCheckGeneration {
+                    // Links or running state changed while this check was in flight; discard stale
+                    // results and re-run against the current state.
+                    self.runHealthCheckAsync()
+                    return
+                }
                 guard let data = out.data(using: .utf8),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    if queued {
+                        self.runHealthCheckAsync()
+                    } else if !self.issues.isEmpty {
+                        self.scheduleHealthCheck(after: 10)
+                    }
                     return
                 }
                 self.applyHealthJSON(obj)
+                if queued {
+                    self.runHealthCheckAsync()
+                }
             }
         }
     }
@@ -814,14 +898,12 @@ final class SplitNetStore: ObservableObject {
         let confirmed = zip(reported, keys).filter { lastCheckIssueKeys.contains($0.1) }.map { $0.0 }
         lastCheckIssueKeys = Set(keys)
         if self.issues != confirmed { self.issues = confirmed }
-        if confirmed.count < reported.count && !issueRecheckPending {
+        if confirmed.count < reported.count {
             // Something new: check again shortly instead of waiting for the 30 s timer.
-            issueRecheckPending = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self = self else { return }
-                self.issueRecheckPending = false
-                self.runHealthCheckAsync()
-            }
+            scheduleHealthCheck(after: 5)
+        } else if !self.issues.isEmpty {
+            // While an orange warning is showing, recheck sooner so recovery turns green promptly.
+            scheduleHealthCheck(after: 10)
         }
         // Proton comes from refreshFastStats; routes too, while the mode file can be read. This JSON
         // was gathered over the last 15-30 s and would put back what has changed since.
@@ -999,8 +1081,11 @@ final class SplitNetStore: ObservableObject {
                     self.needsRestartNotice = false
                     if subcommand == "start" { self.sessionBaselines.removeAll() }
                 }
+                self.healthCheckGeneration &+= 1
+                self.issues = []
+                self.lastCheckIssueKeys = []
                 self.refreshFastStats(forceIfaceRedetect: true)
-                self.runHealthCheckAsync()
+                self.scheduleHealthCheck(after: subcommand == "stop" ? 0.5 : 2.0, force: true)
             }
         }
     }
@@ -1031,8 +1116,11 @@ final class SplitNetStore: ObservableObject {
                         self.sessionBaselines.removeAll()
                     }
                 }
+                self.healthCheckGeneration &+= 1
+                self.issues = []
+                self.lastCheckIssueKeys = []
                 self.refreshFastStats(forceIfaceRedetect: true)
-                self.runHealthCheckAsync()
+                self.scheduleHealthCheck(after: subcommand == "stop" ? 0.5 : 2.0, force: true)
             }
         }
     }
@@ -1060,6 +1148,8 @@ final class SplitNetStore: ObservableObject {
         let out = Self.runCmd(splitnetBin, ["steam-5g-only", on ? "on" : "off"], timeout: 10)
         reloadCustomAppsLocal()
         statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        refreshFastStats()
+        scheduleHealthCheck(after: 2.0)
     }
 
     /// `splitnet set KEY VALUE` (general wifi|proton, proton auto|off). The watcher re-reads the
@@ -1068,6 +1158,8 @@ final class SplitNetStore: ObservableObject {
         let out = Self.runCmd(splitnetBin, ["set", key, value], timeout: 10)
         reloadCustomAppsLocal()
         statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+        refreshFastStats()
+        scheduleHealthCheck(after: 2.0)
     }
 
     func removeCustomApp(_ target: String) {
@@ -2377,7 +2469,7 @@ struct SplitNetPopoverView: View {
     private var testAndLatencyRow: some View {
         HStack(alignment: .center, spacing: 8) {
             Button {
-                store.runHealthCheckAsync()
+                store.runHealthCheckAsync(force: true)
             } label: {
                 HStack(spacing: 4) {
                     if store.isCheckingHealth {
@@ -2982,7 +3074,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             store.refreshFastStats(forceIfaceRedetect: true)
             store.refreshLivePingAsync()
             if let last = store.lastCheckTime {
-                if Date().timeIntervalSince(last) > 15 { store.runHealthCheckAsync() }
+                if !store.issues.isEmpty || Date().timeIntervalSince(last) > 10 { store.runHealthCheckAsync() }
             } else {
                 store.runHealthCheckAsync()
             }
@@ -3101,7 +3193,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
     }
 
-    @objc private func menuTestNow() { store.runHealthCheckAsync() }
+    @objc private func menuTestNow() { store.runHealthCheckAsync(force: true) }
     @objc private func menuWatch() { store.openWatchInTerminal() }
 
     @objc private func quitApp() {
@@ -3288,9 +3380,19 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         }
         img.isTemplate = isTemplate
         let phoneText = badge.map { "phone on \($0), signal \(store.phoneNetSignal)/4" }
+        let issueText = store.issues.first
         img.accessibilityDescription = ([isOff ? "SplitNet, off" : "SplitNet"] + [phoneText].compactMap { $0 })
             .joined(separator: ", ")
-        button.toolTip = phoneText.map { "SplitNet: \($0)" + (badgeWarn ? " (Steam waits for 5G)" : "") }
+        var tipParts: [String] = []
+        if let pt = phoneText {
+            tipParts.append("SplitNet: \(pt)" + (badgeWarn ? " (Steam waits for 5G)" : ""))
+        } else {
+            tipParts.append(isOff ? "SplitNet: Off" : "SplitNet: Active")
+        }
+        if let issue = issueText {
+            tipParts.append("Warning: \(issue)")
+        }
+        button.toolTip = tipParts.joined(separator: "\n")
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         button.image = img
