@@ -1,0 +1,5 @@
+# GTK, the Ayatana AppIndicator and a virtual display, for tests/linux/tray-test.sh.
+FROM debian:stable-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-gi gir1.2-gtk-3.0 \
+      gir1.2-ayatanaappindicator3-0.1 librsvg2-common xvfb xauth dbus dbus-x11 sudo iproute2 passwd \
+    && rm -rf /var/lib/apt/lists/*

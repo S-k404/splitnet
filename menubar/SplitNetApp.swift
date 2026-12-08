@@ -125,6 +125,10 @@ final class SplitNetStore: ObservableObject {
     // Verification & DNS health
     @Published var nextdnsID: String = ""
     @Published var steam5GOnly: Bool = false
+    /// Quick picks (right-click menu): everyday traffic "wifi" or "proton" (proton_scope blocked/all),
+    /// and blocked sites "auto" (Proton first) or "off" (phone only).
+    @Published var everydayVia: String = "wifi"
+    @Published var protonMode: String = "auto"
     @Published var nextdnsAppState: String = "Checking…"
     @Published var nextdnsOk: Bool? = nil
     @Published var nextdnsSummary: String = "Checking…"
@@ -737,6 +741,8 @@ final class SplitNetStore: ObservableObject {
         var updated = rules
         if let nd = obj["nextdns_id"] as? String { nextdnsID = nd }
         steam5GOnly = obj["steam_5g_only"] as? Bool ?? false
+        everydayVia = (obj["proton_scope"] as? String) == "all" ? "proton" : "wifi"
+        protonMode = (obj["proton"] as? String) == "off" ? "off" : "auto"
         updated.extraProcessNames = obj["extra_process_names"] as? [String] ?? []
         updated.extraPathRegex = obj["extra_process_path_regex"] as? [String] ?? []
         updated.extraDomainSuffixes = obj["extra_domain_suffixes"] as? [String] ?? []
@@ -866,6 +872,14 @@ final class SplitNetStore: ObservableObject {
     /// The watcher re-reads the setting every few seconds, so no restart is needed.
     func setSteam5GOnly(_ on: Bool) {
         let out = Self.runCmd(splitnetBin, ["steam-5g-only", on ? "on" : "off"], timeout: 10)
+        reloadCustomAppsLocal()
+        statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// `splitnet set KEY VALUE` (general wifi|proton, proton auto|off). The watcher re-reads the
+    /// settings every few seconds, so no restart is needed.
+    func setQuickSetting(_ key: String, _ value: String) {
+        let out = Self.runCmd(splitnetBin, ["set", key, value], timeout: 10)
         reloadCustomAppsLocal()
         statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -2831,6 +2845,21 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             keyEquivalent: ""
         )
         menu.addItem(toggle)
+        if store.running {
+            menu.addItem(NSMenuItem(title: "Restart SplitNet", action: #selector(menuRestart), keyEquivalent: ""))
+        }
+        menu.addItem(.separator())
+        store.reloadCustomAppsLocal()
+        menu.addItem(quickPickMenu("Everyday Traffic", key: "general", current: store.everydayVia, choices: [
+            ("wifi", "Wi-Fi"), ("proton", "Proton VPN, while it's connected"),
+        ]))
+        menu.addItem(quickPickMenu("Blocked Sites & Engines", key: "proton", current: store.protonMode, choices: [
+            ("auto", "Proton VPN first, then the phone"), ("off", "Phone only (ignore Proton)"),
+        ]))
+        let fiveG = NSMenuItem(title: "Steam Only on 5G", action: #selector(menuToggle5G), keyEquivalent: "")
+        fiveG.state = store.steam5GOnly ? .on : .off
+        menu.addItem(fiveG)
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Test Connections Now", action: #selector(menuTestNow), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Open Live Terminal Monitor", action: #selector(menuWatch), keyEquivalent: ""))
         menu.addItem(.separator())
@@ -2851,6 +2880,27 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func menuToggleSplit() {
         if store.running { store.stopSplitNet() } else { store.startSplitNet() }
+    }
+
+    @objc private func menuRestart() { store.restartSplitNet() }
+    @objc private func menuToggle5G() { store.setSteam5GOnly(!store.steam5GOnly) }
+
+    private func quickPickMenu(_ title: String, key: String, current: String, choices: [(String, String)]) -> NSMenuItem {
+        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        for (value, label) in choices {
+            let item = NSMenuItem(title: label, action: #selector(menuQuickPick(_:)), keyEquivalent: "")
+            item.representedObject = [key, value]
+            item.state = current == value ? .on : .off
+            sub.addItem(item)
+        }
+        parent.submenu = sub
+        return parent
+    }
+
+    @objc private func menuQuickPick(_ sender: NSMenuItem) {
+        guard let kv = sender.representedObject as? [String], kv.count == 2, sender.state != .on else { return }
+        store.setQuickSetting(kv[0], kv[1])
     }
 
     @objc private func menuSetIconTheme(_ sender: NSMenuItem) {

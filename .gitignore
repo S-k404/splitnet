@@ -4,6 +4,9 @@ build/
 *.app/
 splitnet-dns
 __pycache__/
+# .NET build output (windows/tray, tests/windows/tray-model)
+bin/
+obj/
 *.py[cod]
 
 # Runtime secrets, logs, PIDs & machine-local state

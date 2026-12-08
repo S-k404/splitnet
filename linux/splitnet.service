@@ -1,0 +1,22 @@
+[Unit]
+Description=SplitNet: Wi-Fi for everyday traffic, the phone for Steam and games
+After=network-online.target NetworkManager.service systemd-resolved.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/splitnet run
+Restart=on-failure
+RestartSec=5
+# /run/splitnet holds state.json for the tray; kept after a stop so the tray can say "off".
+RuntimeDirectory=splitnet
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=splitnet
+StateDirectoryMode=0750
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+# Not enabled by the installer: like the Mac version, SplitNet stays off after a reboot until you
+# press Start. `sudo systemctl enable splitnet` starts it at boot instead.
+WantedBy=multi-user.target

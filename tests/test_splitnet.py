@@ -706,33 +706,7 @@ class SharedRules(unittest.TestCase):
     def test_shared_rules_file_is_current(self):
         self.assertEqual(json.loads((ROOT / "shared" / "rules.json").read_text()), sn.export_rules())
 
-    def test_windows_template_is_current(self):
-        self.assertEqual(json.loads((ROOT / "windows" / "config.template.json").read_text()), sn.export_windows_config())
-
-    @unittest.skipUnless(SING_BOX, "sing-box not installed")
-    def test_windows_template_passes_sing_box_check(self):
-        # The same token swap windows/splitnet.ps1 does, for each link combination.
-        text = (ROOT / "windows" / "config.template.json").read_text()
-        combos = [("Ethernet 3", "ProtonVPN", "cellular-out", "proton-out"),
-                  ("Wi-Fi", "Wi-Fi", "wifi-out", "wifi-out")]
-        with tempfile.TemporaryDirectory() as d:
-            for cell, vpn, steam, blocked in combos:
-                t = text
-                for k, v in {"__WIFI__": "Wi-Fi", "__CELL__": cell, "__PROTON__": vpn, "__STEAM_VIA__": steam,
-                             "__BLOCKED_VIA__": blocked, "__DOH_HOST__": "dns.nextdns.io",
-                             "__DOH_PATH__": "/abc123", "__SECRET__": "x"}.items():
-                    t = t.replace(k, v)
-                self.assertNotIn("__", t.replace("__pycache__", ""))
-                path = Path(d) / "win.json"
-                path.write_text(t)
-                res = subprocess.run([SING_BOX, "check", "-c", str(path)], capture_output=True, text=True)
-                self.assertEqual(res.returncode, 0, res.stderr)
-
-    def test_powershell_script_uses_every_token(self):
-        ps = (ROOT / "windows" / "splitnet.ps1").read_text()
-        import re
-        for tok in set(re.findall(r"__[A-Z_]+__", (ROOT / "windows" / "config.template.json").read_text())):
-            self.assertIn(tok, ps)
+    # The Windows and Linux template is tested in tests/test_portable.py.
 
 
 class SlowCommands(unittest.TestCase):
@@ -1286,6 +1260,18 @@ class PinnedCidrSettings(unittest.TestCase):
         saved = json.loads(sn.CUSTOM_APPS_PATH.read_text())
         self.assertEqual(saved, dict(original, extra_domain_suffixes=["example.com"]))
         self.assertEqual(stat_mode(sn.CUSTOM_APPS_PATH), 0o600)
+
+    def test_quick_picks(self):
+        # The menu bar's right-click picks: names shared with the Windows and Linux versions.
+        self.write({"nextdns_id": "abc123", "a_future_key": 1})
+        with mock.patch.object(sn, "singbox_pid", return_value=None), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(sn.cmd_set(mock.Mock(key="general", value="proton")), 0)
+            self.assertEqual(sn.cmd_set(mock.Mock(key="proton", value="off")), 0)
+            self.assertEqual(sn.cmd_set(mock.Mock(key="proton", value="sometimes")), 2)
+            self.assertEqual(sn.cmd_set(mock.Mock(key="everyday", value=None)), 0)
+        saved = json.loads(sn.CUSTOM_APPS_PATH.read_text())
+        self.assertEqual(saved, {"nextdns_id": "abc123", "a_future_key": 1, "proton_scope": "all", "proton": "off"})
+        self.assertTrue(out.getvalue().rstrip().endswith("proton"))
 
     def test_status_reports_ignored_entries(self):
         snap, _ = PeriodicChecks.snapshot(self, settings_over={"wifi_pinned_cidrs_ignored": ["8.0.0.0/8 (too broad)"]})
