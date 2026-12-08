@@ -69,6 +69,116 @@ struct CustomRulesConfig {
     var extraDomainSuffixes: [String] = []
 }
 
+// MARK: - The phone's mobile network
+
+/// What the iPhone says about its mobile network (5G, LTE, ...). Over USB the Mac learns nothing of
+/// it, but the phone's Instant Hotspot Bluetooth advertisement carries its network type and signal,
+/// and sharingd logs each one (several a minute while the phone is busy). `log stream` hands them over
+/// as they come; `log show` fills in the last hour once at start. Same source as `splitnet status`.
+final class PhoneNetworkFeed: @unchecked Sendable {
+    private static let predicate = #"process == "sharingd" AND eventMessage CONTAINS "network type:""#
+    private static let reportRE = try! NSRegularExpression(
+        pattern: #"network type: ([^,]+), signal strength: (\d+), group: \d+, model iPhone"#)
+    private static let timeRE = try! NSRegularExpression(pattern: #"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)"#)
+
+    private let queue = DispatchQueue(label: "splitnet.phone-network")
+    private let onReport: @Sendable (_ type: String, _ signal: Int, _ at: Date) -> Void
+    private var proc: Process?
+    private var buffer = Data()
+    private var stopped = false
+
+    init(onReport: @escaping @Sendable (_ type: String, _ signal: Int, _ at: Date) -> Void) {
+        self.onReport = onReport
+    }
+
+    func start() {
+        queue.async { [self] in
+            stopped = false
+            startStream()
+            let seed = SplitNetStore.runCmd(
+                "/usr/bin/log", ["show", "--style", "compact", "--last", "1h", "--predicate", Self.predicate],
+                timeout: 20)
+            if let last = Self.lastReport(in: seed) {
+                onReport(last.type, last.signal, last.at)
+            }
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            stopped = true
+            proc?.terminate()
+            proc = nil
+        }
+    }
+
+    /// The last report in `log` output: (type, signal 0-4, when sharingd logged it).
+    static func lastReport(in text: String) -> (type: String, signal: Int, at: Date)? {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        var at: Date?
+        var last: (type: String, signal: Int, at: Date)?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            let s = String(line)
+            let ns = s as NSString
+            let all = NSRange(location: 0, length: ns.length)
+            if let t = timeRE.firstMatch(in: s, range: all) {
+                at = df.date(from: ns.substring(with: t.range(at: 1)))
+            }
+            for m in reportRE.matches(in: s, range: all) {
+                let type = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                last = (type, Int(ns.substring(with: m.range(at: 2))) ?? 0, at ?? Date())
+            }
+        }
+        return last
+    }
+
+    private func startStream() {
+        guard !stopped, proc == nil else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+        p.arguments = ["stream", "--style", "compact", "--predicate", Self.predicate]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
+            let chunk = fh.availableData
+            guard let self else { return }
+            self.queue.async { self.consume(chunk) }
+        }
+        p.terminationHandler = { [weak self] _ in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            // `log stream` ended (it shouldn't): start another in a while.
+            self?.queue.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self else { return }
+                self.proc = nil
+                self.startStream()
+            }
+        }
+        do {
+            try p.run()
+            proc = p
+        } catch {
+            queue.asyncAfter(deadline: .now() + 60) { [weak self] in self?.startStream() }
+        }
+    }
+
+    private func consume(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        buffer.append(chunk)
+        guard let nl = buffer.lastIndex(of: UInt8(ascii: "\n")) else {
+            if buffer.count > 1 << 20 { buffer.removeAll() }
+            return
+        }
+        let text = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+        buffer = Data(buffer[(nl + 1)...])
+        if let r = Self.lastReport(in: text) {
+            onReport(r.type, r.signal, Date())
+        }
+    }
+}
+
 // MARK: - Central Reactive Store
 
 @MainActor
@@ -125,6 +235,56 @@ final class SplitNetStore: ObservableObject {
     // Verification & DNS health
     @Published var nextdnsID: String = ""
     @Published var steam5GOnly: Bool = false
+
+    /// The phone's mobile network as it last reported it ("5G", "LTE", "None", ...), its signal (0-4)
+    /// and when. phoneOnWifi: the Mac's Wi-Fi is the phone's hotspot (from the watcher's mode file).
+    @Published var phoneNetType: String?
+    @Published var phoneNetSignal: Int = 0
+    @Published var phoneNetAt: Date?
+    var phoneOnWifi = false
+    private var phoneFeed: PhoneNetworkFeed?
+
+    /// A report older than this doesn't count (Bluetooth off, phone gone), as in `splitnet` (PHONE_NET_FRESH).
+    static let phoneNetFresh: TimeInterval = 15 * 60
+
+    /// "5G" or "LTE" for the menu bar while the phone is connected and has said recently which network
+    /// it is on; nil otherwise (including when it has no mobile network at all).
+    var phoneNetBadge: String? {
+        guard cellActive || phoneOnWifi, let t = phoneNetType, let at = phoneNetAt,
+              Date().timeIntervalSince(at) < Self.phoneNetFresh else { return nil }
+        return Self.phoneNetLabel(t)
+    }
+
+    nonisolated static func phoneNetLabel(_ type: String) -> String? {
+        let t = type.trimmingCharacters(in: .whitespaces).uppercased()
+        if t.isEmpty || t == "NONE" { return nil }
+        if t.hasPrefix("5G") { return "5G" }
+        if t == "LTE" || t.hasPrefix("4G") { return "LTE" }
+        return String(t.prefix(3))
+    }
+
+    func startPhoneNetworkFeed() {
+        guard phoneFeed == nil else { return }
+        let feed = PhoneNetworkFeed { [weak self] type, signal, at in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let prev = self.phoneNetAt, at < prev { return }  // the seed arrived after a live report
+                let changed = self.phoneNetType != type || self.phoneNetSignal != signal
+                self.phoneNetType = type
+                self.phoneNetSignal = signal
+                self.phoneNetAt = at
+                if changed { self.onMenuBarNeedsRedraw?() }
+            }
+        }
+        phoneFeed = feed
+        feed.start()
+    }
+
+    func stopPhoneNetworkFeed() {
+        phoneFeed?.stop()
+        phoneFeed = nil
+    }
+
     /// Quick picks (right-click menu): everyday traffic "wifi" or "proton" (proton_scope blocked/all),
     /// and blocked sites "auto" (Proton first) or "off" (phone only).
     @Published var everydayVia: String = "wifi"
@@ -467,6 +627,7 @@ final class SplitNetStore: ObservableObject {
                     if self.dnsRoute != dns { self.dnsRoute = dns }
                     self.routesFromModeAt = Date()
                 }
+                self.phoneOnWifi = (modeRoutes?["wifi_phone"] as? Bool) ?? false
 
                 let wasRunning = self.running
                 self.running = running
@@ -2750,6 +2911,10 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private var healthTimer: Timer?
     private var outsideClickMonitor: Any?
 
+    func applicationWillTerminate(_ notification: Notification) {
+        store.stopPhoneNetworkFeed()  // or its `log stream` outlives the app
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "local.splitnet.status"
@@ -2784,6 +2949,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         store.refreshFastStats(forceIfaceRedetect: true)
         store.refreshLivePingAsync()
         store.runHealthCheckAsync()
+        store.startPhoneNetworkFeed()
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -2975,6 +3141,11 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         static let prefixToValue: CGFloat = 2.5
         static let topLineY: CGFloat = 11.0
         static let bottomLineY: CGFloat = 0.5
+        // The phone's network ("5G" / "LTE"): a small solid pill with the letters cut out of it.
+        static let glyphToBadge: CGFloat = 3
+        static let badgeHeight: CGFloat = 11
+        static let badgePad: CGFloat = 2.5
+        static let badgeRadius: CGFloat = 3
     }
 
     private func redrawStatusItem() {
@@ -3017,11 +3188,24 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             NSString(string: botPrefix).size(withAttributes: [.font: prefixFont]).width
         ))
 
+        // The phone's network. The pill is as wide as "LTE" either way, so the item doesn't shift as
+        // the phone goes between 5G and LTE (several times an hour).
+        let badge = store.phoneNetBadge
+        let badgeFont = NSFont.systemFont(ofSize: 8.5, weight: .bold)
+        let badgeWidth: CGFloat = badge.map { b in
+            ceil(max(NSString(string: "LTE").size(withAttributes: [.font: badgeFont]).width,
+                     NSString(string: b).size(withAttributes: [.font: badgeFont]).width)) + MB.badgePad * 2
+        } ?? 0
+        let badgeBlock = badge == nil ? 0 : MB.glyphToBadge + badgeWidth
+        // Steam is held back while the phone isn't on 5G (Steam Only on 5G): the pill says so in orange.
+        let badgeWarn = badge != nil && badge != "5G" && store.steam5GOnly
+
         let width: CGFloat
         if style == .iconOnly {
-            width = MB.glyph + MB.inset * 2
+            width = MB.glyph + MB.inset * 2 + badgeBlock
         } else {
-            width = MB.inset + MB.glyph + MB.glyphToText + prefixColumn + MB.prefixToValue + valueColumn + MB.inset
+            width = MB.inset + MB.glyph + badgeBlock + MB.glyphToText + prefixColumn + MB.prefixToValue
+                + valueColumn + MB.inset
         }
         let height = MB.height
 
@@ -3061,9 +3245,29 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
                     ctx.restoreGState()
                 }
 
+                if let badge, let ctx = NSGraphicsContext.current?.cgContext {
+                    let pill = NSRect(x: MB.inset + MB.glyph + MB.glyphToBadge,
+                                      y: ((height - MB.badgeHeight) / 2).rounded(),
+                                      width: badgeWidth, height: MB.badgeHeight)
+                    ctx.saveGState()
+                    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                    (isColour && badgeWarn ? NSColor.systemOrange : ink).set()
+                    NSBezierPath(roundedRect: pill, xRadius: MB.badgeRadius, yRadius: MB.badgeRadius).fill()
+                    // Cut the letters out of the pill, so they show the menu bar through them.
+                    ctx.setBlendMode(.destinationOut)
+                    let attrs: [NSAttributedString.Key: Any] = [.font: badgeFont, .foregroundColor: NSColor.black]
+                    let text = NSString(string: badge)
+                    let textW = text.size(withAttributes: attrs).width
+                    let baseline = pill.midY - badgeFont.capHeight / 2
+                    text.draw(at: NSPoint(x: pill.midX - textW / 2, y: baseline + badgeFont.descender),
+                              withAttributes: attrs)
+                    ctx.endTransparencyLayer()
+                    ctx.restoreGState()
+                }
+
                 guard style != .iconOnly else { return }
 
-                let prefixX = MB.inset + MB.glyph + MB.glyphToText
+                let prefixX = MB.inset + MB.glyph + badgeBlock + MB.glyphToText
                 let valueRight = prefixX + prefixColumn + MB.prefixToValue + valueColumn
 
                 func drawLine(prefix: String, value: String, y: CGFloat) {
@@ -3083,7 +3287,10 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
             return true
         }
         img.isTemplate = isTemplate
-        img.accessibilityDescription = isOff ? "SplitNet, off" : "SplitNet"
+        let phoneText = badge.map { "phone on \($0), signal \(store.phoneNetSignal)/4" }
+        img.accessibilityDescription = ([isOff ? "SplitNet, off" : "SplitNet"] + [phoneText].compactMap { $0 })
+            .joined(separator: ", ")
+        button.toolTip = phoneText.map { "SplitNet: \($0)" + (badgeWarn ? " (Steam waits for 5G)" : "") }
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         button.image = img
