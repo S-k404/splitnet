@@ -585,6 +585,23 @@ class BuildConfig(Sandbox):
         cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="cellular")
         self.assertEqual(self.dns_link(cfg, "steam"), "cellular-out")
 
+    def test_dns_optimistic_cache_private_reverse_and_warm_steam_pool(self):
+        cfg, _ = self.build(True, True)
+        self.assertTrue(cfg["dns"]["optimistic"])
+        self.assertGreaterEqual(cfg["dns"]["cache_capacity"], 8192)
+        rev = next(r for r in cfg["dns"]["rules"] if "10.in-addr.arpa" in r.get("domain_suffix", []))
+        self.assertEqual((rev["action"], rev["rcode"]), ("predefined", "NXDOMAIN"))
+        self.assertIn("168.192.in-addr.arpa", rev["domain_suffix"])
+        self.assertIn("19.172.in-addr.arpa", rev["domain_suffix"])
+        self.assertIn("0.0.192.in-addr.arpa", rev["domain_suffix"])
+        # Normal mode shares the warm "nextdns" HTTP/2 client instead of an idle second pool.
+        steam_rule = next(r for r in cfg["dns"]["rules"] if "steampowered.com" in r.get("domain_suffix", []))
+        self.assertEqual(steam_rule["server"], "nextdns")
+        # Only when Wi-Fi NextDNS is down ("alt"/"dhcp") does Steam use its separate pool.
+        cfg_dhcp, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, dns_path="dhcp")
+        steam_dhcp = next(r for r in cfg_dhcp["dns"]["rules"] if "steampowered.com" in r.get("domain_suffix", []))
+        self.assertEqual(steam_dhcp["server"], "nextdns-steam")
+
     def test_proton_scope_all_moves_everyday_lookups_too(self):
         cfg, _ = self.build(True, True, proton_scope="all")
         self.assertEqual(self.selected(cfg, "dns-via"), "proton-out")
@@ -1608,6 +1625,11 @@ class MenuBarIdle(unittest.TestCase):
         self.assertIn("healthRecheckQueued", check)
         apply_fn = swift_func(APP_SRC, "private func applyHealthJSON(")
         self.assertIn("scheduleHealthCheck(after: 10)", apply_fn)
+        # Failed or busy HTTP/DNS checks must clear their latency instead of showing timeout ms.
+        self.assertIn("self.cellLatencyMs = nil", apply_fn)
+        self.assertIn("self.wifiLatencyMs = nil", apply_fn)
+        self.assertIn("ok ? (sn[\"latency_ms\"] as? Int) : nil", apply_fn)
+        self.assertIn('store.cellPublicIP == "Busy" ? "C busy"', APP_SRC)
 
     @unittest.skipUnless(shutil.which("xcrun"), "needs the Swift compiler")
     def test_command_runner(self):
@@ -1811,6 +1833,52 @@ class PeriodicChecks(unittest.TestCase):
         self.assertEqual(len(snap["issues"]), 1, snap["issues"])
         self.assertIn("mobile data isn't getting through", snap["issues"][0])
         self.assertNotIn("Steam blocked", snap["issues"][0])
+
+    def test_active_cellular_transfers_below_1mb_skip_retries(self):
+        # 2026-12-09: a congested 5G download dipping to 500 KB/s (< 1 MB/s) caused gather_snapshot
+        # to retry every cellular curl twice (~18 s), piling 8 doomed handshakes onto the phone.
+        err_msg = "curl: (28) Connection timed out after 5000 milliseconds"
+        calls = iter([{"en7": (0, 0)}, {"en7": (500_000, 10_000)}, {"en7": (500_000, 10_000)}, {"en7": (900_000, 20_000)}])
+        seen_cell_probes = []
+        conns = {"connections": [{"chains": ["cellular-out"], "download": 5_000_000, "upload": 4000,
+                                  "metadata": {"process": "steam_osx", "host": "cache1-sgp1.steamcontent.com"}}]}
+
+        def curl_probe(url, iface=None, head_only=False, timeout=4.0, **_):
+            if iface == "en7":
+                seen_cell_probes.append((url, timeout))
+                return False, err_msg, 5000
+            return True, "203.0.113.7", 5
+
+        snap, _ = self.snapshot(extra_fakes={
+            "singbox_pid": lambda: 1234,
+            "default_dns_server": lambda _: "172.19.0.1",
+            "read_mode": lambda: {"dns": "wifi"},
+            "dns_capturing_proxies": lambda: [],
+            "net_bytes": lambda: next(calls, {"en7": (900_000, 20_000)}),
+            "clash_get": lambda path, **_: conns if path == "/connections" else None,
+            "curl_probe": curl_probe,
+            "tcp_connects": lambda *a, **k: True,
+            "test_nextdns_live": lambda *a, **k: {"ok": False, "error": err_msg} if (len(a) > 1 and a[1] == "en7") else {"ok": True, "data": {}},
+        })
+        self.assertEqual(snap["issues"], [])
+        self.assertTrue(snap["checks"]["cell_ip"]["busy"])
+        self.assertEqual(len(seen_cell_probes), 3, seen_cell_probes)
+        self.assertIn(("https://store.steampowered.com", 5.0), seen_cell_probes)
+
+    def test_nextdns_live_queries_direct_subdomain_and_reports_dns_ms(self):
+        captured = []
+
+        def fake_run(cmd, timeout=5.0):
+            captured.append(cmd)
+            body = json.dumps({"status": "ok", "protocol": "DOH", "server": "vultr-blr-1"})
+            return mock.Mock(returncode=0, stdout=body + "\n__SPLITNET_DNS_S__0.0294", stderr="")
+
+        with mock.patch.object(sn, "run", side_effect=fake_run):
+            res = sn.test_nextdns_live(timeout=4.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["latency_ms"], 29)
+        self.assertEqual(res["data"]["server"], "vultr-blr-1")
+        self.assertRegex(captured[0][-1], r"^https://[0-9a-f]{10}\.test\.nextdns\.io/$")
 
     def test_cli_flag(self):
         with mock.patch.object(sn, "gather_snapshot", return_value={}) as g, \

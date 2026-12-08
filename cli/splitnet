@@ -131,6 +131,16 @@ LOCAL_DOMAINS = [
     "internal",
 ]
 
+# Private IPv4 reverse-DNS zones (RFC 1918 + RFC 6890/7335 CLAT46 192.0.0.x): macOS mDNSResponder
+# queries these constantly for LAN, TUN, and iPhone addresses; answering NXDOMAIN locally in 0 ms
+# avoids 300-2500 ms round trips to NextDNS / prisoner.iana.org.
+PRIVATE_REVERSE_DOMAINS = [
+    "10.in-addr.arpa",
+    "168.192.in-addr.arpa",
+    "0.0.192.in-addr.arpa",
+    *[f"{i}.172.in-addr.arpa" for i in range(16, 32)],
+]
+
 CAPTIVE_DOMAINS = [
     "captive.apple.com",
     "connectivitycheck.gstatic.com",
@@ -1231,6 +1241,7 @@ def build_config(
 
     dns_rules: list[dict] = [
         {"domain_regex": [r"(^|\.)pc-printer-discovery\."], "action": "predefined", "rcode": "NXDOMAIN"},
+        {"domain_suffix": PRIVATE_REVERSE_DOMAINS, "action": "predefined", "rcode": "NXDOMAIN"},
         {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
         {"domain": CAPTIVE_DOMAINS, "server": local_dns},
         {"domain_suffix": local_suffixes, "server": local_dns},
@@ -1253,9 +1264,13 @@ def build_config(
         route_rules.append({"domain_suffix": wifi_forced, "outbound": "wifi-out"})
 
     final_out = "general-via" if "general-via" in selectors else "wifi-out"
+    # Steam/game lookups only diverge from everyday DNS when Wi-Fi NextDNS is down ("alt"/"dhcp",
+    # which reloads sing-box anyway). Sharing "nextdns" otherwise reuses its already-warm HTTP/2
+    # connection instead of paying cold TLS handshakes on an idle second pool.
+    steam_dns = "nextdns-steam" if dns_path in ("alt", "dhcp") else "nextdns"
     # Ahead of the Steam and launcher rules, which match Bridgeplay by its app path (see UPDATE_DOMAINS).
     route_rules.append({"domain_suffix": UPDATE_DOMAINS, "outbound": final_out})
-    dns_rules.append({"domain_suffix": steam_domains, "server": "nextdns-steam"})
+    dns_rules.append({"domain_suffix": steam_domains, "server": steam_dns})
     route_rules += [
         {"process_name": steam_procs, "outbound": "steam-via"},
         {"process_path_regex": steam_paths, "outbound": "steam-via"},
@@ -1273,7 +1288,7 @@ def build_config(
     if game_sets:
         dns_rules.append({"domain": NOT_GAME_HOSTS, "server": general_dns})
         route_rules.append({"domain": NOT_GAME_HOSTS, "outbound": final_out})
-        dns_rules.append({"rule_set": game_sets, "server": "nextdns-steam"})
+        dns_rules.append({"rule_set": game_sets, "server": steam_dns})
     if game_paths:
         route_rules.append({"process_path_regex": game_paths, "outbound": "steam-via"})
     if game_sets:
@@ -1291,6 +1306,8 @@ def build_config(
             "rules": dns_rules,
             "final": general_dns,
             "strategy": "ipv4_only",
+            "optimistic": True,
+            "cache_capacity": 8192,
         },
         "inbounds": [
             {
@@ -1989,21 +2006,36 @@ def test_nextdns_live(
     iface: str | None = None,
     doh_profile: str | None = None,
 ) -> dict:
-    cmd = ["curl", "-4", "-sSL", "--max-time", str(timeout)]
+    # Query a fresh random subdomain directly to skip test.nextdns.io's 302 redirect (which
+    # otherwise does two cold DNS+TCP+TLS handshakes and inflates latency_ms to ~250-360 ms).
+    # Report curl's time_namelookup (actual uncached DNS resolution time) when available.
+    marker = "\n__SPLITNET_DNS_S__"
+    url = f"https://{secrets.token_hex(5)}.test.nextdns.io/"
+    cmd = ["curl", "-4", "-sSL", "--max-time", str(timeout), "-w", f"{marker}%{{time_namelookup}}"]
     if iface:
         cmd += ["--interface", iface]
     if doh_profile:
         clean_id = doh_profile.lstrip("/")
         cmd += ["--resolve", "dns.nextdns.io:443:45.90.28.0", "--doh-url", f"https://dns.nextdns.io/{clean_id}"]
-    cmd.append("https://test.nextdns.io/")
+    cmd.append(url)
     t0 = time.monotonic()
     res = run(cmd, timeout=timeout + 2.0)
-    ms = int(round((time.monotonic() - t0) * 1000))
+    wall_ms = int(round((time.monotonic() - t0) * 1000))
     if res.returncode != 0:
         err = (res.stderr or f"curl exit {res.returncode}").strip().splitlines()[-1]
-        return {"ok": False, "error": err, "latency_ms": ms}
+        return {"ok": False, "error": err, "latency_ms": wall_ms}
+    body, sep, timing = res.stdout.rpartition(marker)
+    if not sep:
+        body, timing = res.stdout, ""
+    ms = wall_ms
     try:
-        data = json.loads(res.stdout)
+        dns_s = float(timing.strip())
+        if dns_s > 0:
+            ms = max(1, int(round(dns_s * 1000)))
+    except ValueError:
+        pass
+    try:
+        data = json.loads(body)
         return {
             "ok": data.get("status") == "ok",
             "data": data,
@@ -3731,8 +3763,12 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             issues[:0] = [proxy_dns_warning(p) for p in dns_capturing_proxies()]
         dhcp_dns = get_dhcp_dns(wifi_dev)
         before, started = net_bytes(), time.monotonic()
+        cell_has_conns = any(a["outbound"] == "cellular-out" for a in app_list)
         cell_pre_rate = cell_stats["rx_bps"] + cell_stats["tx_bps"]
-        cell_pre_busy = cell_pre_rate >= BUSY_LINK_BYTES_PER_SEC
+        cell_pre_busy = (
+            cell_pre_rate >= BUSY_LINK_BYTES_PER_SEC
+            or (cell_has_conns and cell_pre_rate >= PHONE_FLOWING_BYTES_PER_SEC)
+        )
         cell_timeout = 4.0 if cell_pre_busy else 6.0
         steam_timeout = 5.0 if cell_pre_busy else 8.0
 

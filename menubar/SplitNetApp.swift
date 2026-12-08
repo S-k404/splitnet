@@ -920,26 +920,28 @@ final class SplitNetStore: ObservableObject {
         if let wi = checks["wifi_ip"] as? [String: Any] {
             if (wi["ok"] as? Bool) == true, let ip = wi["detail"] as? String {
                 self.wifiPublicIP = ip
+                self.wifiLatencyMs = wi["latency_ms"] as? Int
             } else {
                 self.wifiPublicIP = "Unreachable"
+                self.wifiLatencyMs = nil
             }
-            self.wifiLatencyMs = wi["latency_ms"] as? Int
         }
 
         if let ci = checks["cell_ip"] as? [String: Any] {
             if (ci["ok"] as? Bool) == true, let ip = ci["detail"] as? String {
                 self.cellPublicIP = ip
+                self.cellLatencyMs = ci["latency_ms"] as? Int
             } else {
                 let busy = (ci["busy"] as? Bool) == true
                 self.cellPublicIP = busy ? "Busy" : (ci["detail"] as? String) == "inactive" ? "Inactive" : "Unreachable"
+                self.cellLatencyMs = nil
             }
-            self.cellLatencyMs = ci["latency_ms"] as? Int
         }
 
         if let sn = checks["system_nextdns"] as? [String: Any] {
             let ok = (sn["ok"] as? Bool) == true
             self.nextdnsOk = ok
-            self.nextdnsLatencyMs = sn["latency_ms"] as? Int
+            self.nextdnsLatencyMs = ok ? (sn["latency_ms"] as? Int) : nil
             if ok, let d = sn["data"] as? [String: Any] {
                 let proto = d["protocol"] as? String ?? "DOH"
                 let srv = d["server"] as? String ?? ""
@@ -978,7 +980,7 @@ final class SplitNetStore: ObservableObject {
             let ok = (sc["ok"] as? Bool) == true
             self.steamCellOk = (sc["busy"] as? Bool) == true ? nil : ok
             self.steamCellDetail = sc["detail"] as? String ?? (ok ? "HTTP 200" : "Fail")
-            self.steamCellMs = sc["latency_ms"] as? Int
+            self.steamCellMs = ok ? (sc["latency_ms"] as? Int) : nil
         } else if !self.cellActive {
             self.steamCellOk = nil
             self.steamCellDetail = "Hotspot inactive"
@@ -2517,7 +2519,7 @@ struct SplitNetPopoverView: View {
 
     private var latencySummaryText: String {
         let w = store.wifiLatencyMs.map { "W \($0)ms" } ?? "W —"
-        let c = store.cellLatencyMs.map { "C \($0)ms" } ?? "C —"
+        let c = store.cellLatencyMs.map { "C \($0)ms" } ?? (store.cellPublicIP == "Busy" ? "C busy" : "C —")
         return "HTTP Probe: \(w) · \(c)"
     }
 
