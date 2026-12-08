@@ -1501,6 +1501,92 @@ def apply_selectors(selectors: dict, port: int = 9090, tries: int = 2) -> bool:
     return False
 
 
+ULA_NET = ipaddress.IPv6Network("fc00::/7")
+
+
+def phone_prefixes(dev: str) -> frozenset[str]:
+    """The phone link's global IPv6 /64 prefixes (its carrier's), e.g. {"2001:db8:1:2"}."""
+    out = set()
+    for a in iface_info(dev)["ipv6"]:
+        try:
+            ip = ipaddress.IPv6Address(a.split("%")[0])
+        except ValueError:
+            continue
+        if not (ip.is_link_local or ip.is_loopback or ip in ULA_NET):  # the carrier's, not the USB link's
+            out.add(str(ipaddress.IPv6Network(f"{ip}/64", strict=False).network_address).rstrip(":"))
+    return frozenset(out)
+
+
+def clash_close(conn_id: str, port: int = 9090, timeout: float = 2.0) -> bool:
+    """Closes one sing-box connection, so the app that owns it sees it end and opens a new one."""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/connections/{urllib.parse.quote(conn_id)}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {get_secret()}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status in (200, 204)
+    except Exception:
+        return False
+
+
+def phone_connections(port: int = 9090) -> list[dict] | None:
+    """sing-box's connections that go out over the phone (cellular-out), or None if the API didn't answer."""
+    data = clash_get("/connections", port=port)
+    if data is None:
+        return None
+    return [c for c in data.get("connections") or [] if "cellular-out" in (c.get("chains") or [])]
+
+
+def close_phone_connections(port: int = 9090, ids: list[str] | None = None) -> int:
+    """Closes the connections that go over the phone (all of them, or just `ids`); returns how many."""
+    if ids is None:
+        ids = [c["id"] for c in phone_connections(port) or [] if c.get("id")]
+    return sum(clash_close(i, port=port) for i in ids)
+
+
+# Steam keeps its download connections open when the phone's data drops, or when the phone comes back
+# with a new address (its carrier prefix changes after a drop). Steam's selector stays on the phone the
+# whole time (Steam waits for it), so sing-box never cuts them, and the download sat at 0 until SplitNet
+# and Steam were restarted (2026-12-08). The watcher now closes them: when the phone's data is back,
+# when its address changes, and when a download over it has been stuck for STALL_SECS.
+STALL_SECS = 30           # a download connection with no new bytes for this long is stuck...
+STALL_MIN_BYTES = 1 << 20  # ...if it had been carrying a download (1 MB or more)
+STALL_GAP = 60            # closed at most this often, so a phone that stays dead isn't hammered
+
+
+class StallWatch:
+    """Watches the download connections over the phone and picks out the stuck ones. When some of them
+    still move, only the stuck ones go; when none of them move, all of them go."""
+
+    def __init__(self) -> None:
+        self.seen: dict[str, tuple[int, float]] = {}  # id -> (bytes downloaded, when that last grew)
+        self.last_close: float | None = None
+
+    def step(self, conns: list[dict], now: float) -> list[str]:
+        """Takes this pass's phone connections; returns the ids to close (empty most of the time)."""
+        seen: dict[str, tuple[int, float]] = {}
+        for c in conns:
+            cid, down = c.get("id"), int(c.get("download") or 0)
+            if not cid:
+                continue
+            old = self.seen.get(cid)
+            seen[cid] = (down, now) if old is None or down > old[0] else old
+        self.seen = seen
+        stuck = [cid for cid, (down, at) in seen.items()
+                 if down >= STALL_MIN_BYTES and now - at >= STALL_SECS]
+        moving = any(now - at < 5 for down, at in seen.values() if down >= STALL_MIN_BYTES)
+        if not stuck or (self.last_close is not None and now - self.last_close < STALL_GAP):
+            return []
+        if not moving:  # the whole download stopped: start it afresh
+            stuck = [cid for cid, (down, at) in seen.items() if down >= STALL_MIN_BYTES and now - at >= 5]
+        self.last_close = now
+        for cid in stuck:
+            self.seen.pop(cid, None)
+        return stuck
+
+
 def wifi_gateway(dev: str) -> str | None:
     res = run(["/sbin/route", "-n", "get", "-ifscope", dev, "default"], timeout=2.0)
     m = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", res.stdout or "")
@@ -2624,6 +2710,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     net_seen = 0.0  # when the phone last reported its network (monotonic)
     not_5g = False
     no_data_since = last_bounce = 0.0
+    stall = StallWatch()
+    phone_pfx: frozenset[str] | None = None
     tick = 0
     port = 9090
     dns_log = LogTail()
@@ -2690,7 +2778,36 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             elif no_data and phone_good >= 2:
                 no_data = False
                 append_splitnet_log(f"The phone's ({cell_dev}) mobile data is getting through again")
+                n = close_phone_connections(port)
+                if n:
+                    append_splitnet_log(f"Closed {n} connections left over from before the drop, so Steam "
+                                        "reconnects on its own")
+                stall = StallWatch()
+
+        # The phone back with a new carrier prefix: every connection on the old one is dead, though
+        # the link never went down. Temporary addresses come and go inside one prefix, so prefixes count.
+        prefixes = phone_prefixes(cell_dev) if cell_up and cell_dev else None
+        if prefixes and phone_pfx and prefixes != phone_pfx and not no_data:
+            n = close_phone_connections(port)
+            append_splitnet_log(f"The phone's address changed ({', '.join(sorted(prefixes))}); closed {n} "
+                                "connections on the old one, so Steam reconnects")
+            stall = StallWatch()
+        if prefixes:
+            phone_pfx = prefixes
         cell_up = cell_up and not no_data
+
+        # A download over the phone that stopped moving: close its connections so Steam opens new
+        # ones (it used to wait on them until Steam and SplitNet were restarted).
+        if cell_up and f"cell={cell_dev}" in applied:
+            conns = phone_connections(port)
+            if conns is not None:
+                stuck = stall.step(conns, time.monotonic())
+                n = close_phone_connections(port, stuck) if stuck else 0
+                if n:
+                    append_splitnet_log(f"A download over the phone stopped moving for {STALL_SECS} s; closed "
+                                        f"{n} of its connections so it reconnects")
+        else:
+            stall = StallWatch()
 
         # Stuck on 5G: the phone says 5G (recently) but its data hasn't got through for a while, so
         # the radio is fine and the USB link is what's stuck. Turn its service off and on.

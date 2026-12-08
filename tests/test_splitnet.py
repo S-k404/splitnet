@@ -2141,5 +2141,48 @@ class PhoneHistory(Sandbox):
             self.assertIn("5G", out.getvalue())
             self.assertNotIn("Voice & Data", out.getvalue())
 
+
+class SteamStallWatch(unittest.TestCase):
+    """Steam's download connections over the phone that stop moving are closed, so it reconnects."""
+
+    MB = 1 << 20
+
+    def conn(self, cid, down):
+        return {"id": cid, "download": down, "chains": ["cellular-out", "steam-via"]}
+
+    def test_a_moving_download_is_left_alone(self):
+        w = sn.StallWatch()
+        for t in range(0, 300, 3):
+            self.assertEqual(w.step([self.conn("a", (t + 1) * self.MB), self.conn("b", (t + 2) * self.MB)], t), [])
+
+    def test_a_whole_stalled_download_is_closed_once(self):
+        w = sn.StallWatch()
+        w.step([self.conn("a", 5 * self.MB), self.conn("b", 9 * self.MB), self.conn("cm", 4000)], 0)
+        self.assertEqual(w.step([self.conn("a", 5 * self.MB), self.conn("b", 9 * self.MB), self.conn("cm", 4000)], 29), [])
+        closed = w.step([self.conn("a", 5 * self.MB), self.conn("b", 9 * self.MB), self.conn("cm", 4000)], 31)
+        self.assertEqual(sorted(closed), ["a", "b"])  # never Steam's small login connection
+        # New connections that stall right away aren't closed again before STALL_GAP
+        w.step([self.conn("c", 2 * self.MB)], 32)
+        self.assertEqual(w.step([self.conn("c", 2 * self.MB)], 70), [])
+        self.assertEqual(w.step([self.conn("c", 2 * self.MB)], 92), ["c"])
+
+    def test_only_the_stuck_one_goes_while_others_move(self):
+        w = sn.StallWatch()
+        got = []
+        for t in range(0, 60, 3):
+            got += w.step([self.conn("stuck", 3 * self.MB), self.conn("ok", (t + 2) * self.MB)], t)
+        self.assertEqual(got, ["stuck"])
+
+    def test_small_connections_never_count(self):
+        w = sn.StallWatch()
+        for t in range(0, 200, 3):
+            self.assertEqual(w.step([self.conn("cm", 50_000)], t), [])
+
+    def test_phone_prefixes(self):
+        info = {"exists": True, "active": True, "ipv4": "192.0.0.2",
+                "ipv6": ["2001:db8:1a:2b::5", "2001:db8:1a:2b:abcd::9", "fd00::1"]}
+        with mock.patch.object(sn, "iface_info", return_value=info):
+            self.assertEqual(sn.phone_prefixes("en7"), frozenset({"2001:db8:1a:2b"}))
+
 if __name__ == "__main__":
     unittest.main()
