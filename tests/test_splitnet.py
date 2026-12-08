@@ -143,24 +143,26 @@ class RoutePlan(unittest.TestCase):
         r = sn.plan_routes(True, None, wifi_phone=True)
         self.assertEqual((r["steam"], r["engines"]), ("cellular", "cellular"))
         self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", True)["steam-via"], "wifi-out")
-        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", False)["steam-via"], "cellular-out")
+        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi", False)["steam-via"], "hold-out")
 
     def test_steam_never_uses_the_wifi_or_proton(self):
         # 2026-12-07: Steam over the Wi-Fi, or over Proton (which runs over the Wi-Fi), gets the Mac
-        # thrown off the campus network. Without the phone it waits, whatever else is connected.
+        # thrown off the campus network. Without the phone it waits on hold-out (cuts dead sockets
+        # on disconnect and interrupts again on reconnect), whatever else is connected.
         for proton in ("utun5", None):
             self.assertEqual(sn.plan_routes(False, proton)["steam"], "none")
-            self.assertEqual(sn.plan_selectors(settings(), False, proton, "wifi")["steam-via"], "cellular-out")
+            self.assertEqual(sn.plan_selectors(settings(), False, proton, "wifi")["steam-via"], "hold-out")
         self.assertEqual(sn.plan_selectors(settings(), True, "utun5", "wifi")["steam-via"], "cellular-out")
 
-    def test_steam_is_held_back_off_5g_but_only_then(self):
+    def test_steam_is_held_back_whenever_the_phone_is_unavailable(self):
         held = lambda *a, **k: sn.plan_selectors(settings(), *a, **k)["steam-via"]
         for dns in ("wifi", "alt", "dhcp"):
-            sel = sn.plan_selectors(settings(), False, None, dns, phone_not_5g=True)
-            self.assertEqual(sel["steam-via"], "hold-out")
-            self.assertNotEqual(sel["steam-dns-via"], "hold-out")  # not one of that selector's outbounds
+            for not_5g in (False, True):
+                sel = sn.plan_selectors(settings(), False, None, dns, phone_not_5g=not_5g)
+                self.assertEqual(sel["steam-via"], "hold-out")
+                self.assertNotEqual(sel["steam-dns-via"], "hold-out")  # not one of that selector's outbounds
         self.assertEqual(held(False, "utun5", "wifi", phone_not_5g=True), "hold-out")  # never Proton either
-        self.assertEqual(held(False, None, "wifi"), "cellular-out")  # no phone or no data: waits on it
+        self.assertEqual(held(False, None, "wifi"), "hold-out")  # unplugged or no data: cuts stuck sockets
         self.assertEqual(held(True, None, "wifi", phone_not_5g=True), "cellular-out")  # on 5G after all
         self.assertEqual(held(False, None, "wifi", True, phone_not_5g=True), "wifi-out")  # the phone's hotspot
 
@@ -290,9 +292,9 @@ class BuildConfig(Sandbox):
                         self.assertIn(o["default"], o["outbounds"])
                         for t in o["outbounds"]:
                             self.assertIn(t, outs)
-                # The phone or nothing; the Wi-Fi only when it is the phone's hotspot (not here).
+                # The phone or hold-out; the Wi-Fi only when it is the phone's hotspot (not here).
                 self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out", "wifi-out", "hold-out"])
-                self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
+                self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out" if cell else "hold-out")
                 self.assertEqual(self.selected(cfg, "blocked-via"), sn.OUT_FOR[meta["routes"]["blocked"]])
                 dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
                 for r in cfg["route"]["rules"]:
@@ -363,13 +365,13 @@ class BuildConfig(Sandbox):
         cfg, _ = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=True)
         self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")  # a plugged-in phone first
 
-    def test_a_phone_without_data_keeps_steam_waiting_on_it(self):
+    def test_a_phone_without_data_holds_steam_back(self):
         cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, wifi_phone=False, phone_no_data=True)
-        self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out")
+        self.assertEqual(self.selected(cfg, "steam-via"), "hold-out")
         self.assertEqual(self.selected(cfg, "blocked-via"), "wifi-out")
         self.assertEqual(sn.steam_route_label(meta), "nothing (waiting for the phone's mobile data)")
         self.assertTrue(sn.state_record(meta, "sig")["phone_no_data"])
-        # Same shape as with the phone working, so the watcher switches it live.
+        # Same shape as with the phone working, so the watcher switches it live (interrupting stuck sockets).
         _, with_phone = sn.build_config(settings(), cell_up=True, proton_dev=None, wifi_phone=False)
         self.assertEqual(meta["shape"], with_phone["shape"])
         # A phone with data wins, whatever the caller said.
@@ -421,7 +423,8 @@ class BuildConfig(Sandbox):
                 self.assertEqual(self.game_rule(cfg, "rule_set")["outbound"], "steam-via")
                 self.assertEqual(self.game_rule(cfg, "process_path_regex")["outbound"], "steam-via")
                 sel = next(o for o in cfg["outbounds"] if o["tag"] == "steam-via")
-                self.assertEqual((sel["outbounds"], sel["default"]), (["cellular-out", "wifi-out", "hold-out"], "cellular-out"))
+                self.assertEqual((sel["outbounds"], sel["default"]),
+                                 (["cellular-out", "wifi-out", "hold-out"], "cellular-out" if cell else "hold-out"))
                 # Gambling, streaming and torrents (and learned sites) still go the blocked-sites way.
                 rs = next(r for r in cfg["route"]["rules"] if "curated" in r.get("rule_set", []))
                 self.assertEqual(rs["outbound"], "blocked-via")
@@ -1188,6 +1191,48 @@ class WifiOutage(unittest.TestCase):
         self.run_passes(passes, configs=configs, config_changed=False, selected=[],
                         start_sig="cell=- proton=- dns=wifi phone=nodata")
         self.assertEqual([(c["cell_up"], c["phone_no_data"]) for c in configs], [(False, False)])
+
+    def test_phone_disconnect_and_reconnect_flushes_connections_before_switching_back(self):
+        configs, events, logs = [], [], []
+        phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": True}
+        passes = [phone] * 2 + [dict(phone, phone=False)] * 3 + [phone] * 4
+
+        def fake_close(port=9090, ids=None):
+            events.append("close")
+            return 2
+
+        with mock.patch.object(sn, "close_phone_connections", side_effect=fake_close), \
+                mock.patch.object(sn, "phone_connections", return_value=[]):
+            selected = []
+            self.run_passes(passes, configs=configs, config_changed=False, selected=selected,
+                            start_sig="cell=en7 proton=- dns=wifi", logs=logs)
+        self.assertEqual([c["cell_up"] for c in configs], [False, True])
+        self.assertEqual(events, ["close"])
+        self.assertTrue(any("Closed 2 leftover connections" in m for m in logs), logs)
+
+    def test_phone_unplugged_on_lte_does_not_claim_steam_may_use_it_again(self):
+        # 2026-12-08 23:04:22: unplugging the phone on LTE falsely logged "the phone is on LTE; Steam may use it again".
+        logs = []
+        lte = {"type": "LTE", "signal": 2, "at": "23:02:59"}
+        on = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "net": lte}
+        passes = [dict(on, feed=lte)] + [on] * 2 + [dict(on, phone=False)] * 4
+        self.run_passes(passes, config_changed=False, selected=[],
+                        start_sig="cell=en7 proton=- dns=wifi", logs=logs, five_g_only=True)
+        self.assertIn("Steam only on 5G: the phone is on LTE; Steam waits for 5G", logs)
+        self.assertFalse(any("Steam may use it again" in m for m in logs), logs)
+
+    def test_phone_address_change_mid_session_closes_stale_connections(self):
+        logs, closed = [], []
+        addrs = iter([frozenset({"172.20.10.2"}), frozenset({"172.20.10.2"}), frozenset({"172.20.10.3"}),
+                      frozenset({"172.20.10.3"})])
+        phone = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True, "data": True}
+        with mock.patch.object(sn, "phone_addresses", side_effect=lambda dev: next(addrs, frozenset({"172.20.10.3"}))), \
+                mock.patch.object(sn, "close_phone_connections", side_effect=lambda *a, **k: closed.append(a) or 3), \
+                mock.patch.object(sn, "phone_connections", return_value=[]):
+            self.run_passes([phone] * 4, config_changed=False, selected=[],
+                            start_sig="cell=en7 proton=- dns=wifi", logs=logs)
+        self.assertEqual(len(closed), 1)
+        self.assertTrue(any("address changed (172.20.10.3); closed 3 connections" in m for m in logs), logs)
 
     def test_a_new_interface_restarts_instead_of_reloading(self):
         # sing-box's own reload (SIGHUP) died every time on 2026-12-07; the watcher restarted after.
@@ -2209,28 +2254,88 @@ class PhoneHistory(Sandbox):
 
 
 class SteamStallWatch(unittest.TestCase):
-    """Steam's download connections over the phone that stop moving are closed, so it reconnects."""
+    """Stuck downloads, uploads, handshakes and half-dead CM connections over the phone are closed."""
 
     MB = 1 << 20
+    KB = 1 << 10
 
-    def conn(self, cid, down):
-        return {"id": cid, "download": down, "chains": ["cellular-out", "steam-via"]}
+    def conn(self, cid, down, up=0, host="", network="tcp"):
+        meta = {"network": network}
+        if host:
+            meta["host"] = host
+        return {"id": cid, "download": down, "upload": up, "chains": ["cellular-out", "steam-via"], "metadata": meta}
 
     def test_a_moving_download_is_left_alone(self):
         w = sn.StallWatch()
         for t in range(0, 300, 3):
             self.assertEqual(w.step([self.conn("a", (t + 1) * self.MB), self.conn("b", (t + 2) * self.MB)], t), [])
 
+    def test_a_moving_upload_is_left_alone(self):
+        w = sn.StallWatch()
+        for t in range(0, 120, 3):
+            # Active Steam Cloud upload: upload grows every pass while download stays small (TLS only)
+            self.assertEqual(
+                w.step([self.conn("up", 4000, up=(t + 1) * 50 * self.KB, host="steamcloudmumbai2.blob.core.windows.net")], t),
+                [],
+            )
+
     def test_a_whole_stalled_download_is_closed_once(self):
         w = sn.StallWatch()
         w.step([self.conn("a", 5 * self.MB), self.conn("b", 9 * self.MB), self.conn("cm", 4000)], 0)
         self.assertEqual(w.step([self.conn("a", 5 * self.MB), self.conn("b", 9 * self.MB), self.conn("cm", 4000)], 29), [])
         closed = w.step([self.conn("a", 5 * self.MB), self.conn("b", 9 * self.MB), self.conn("cm", 4000)], 31)
-        self.assertEqual(sorted(closed), ["a", "b"])  # never Steam's small login connection
+        self.assertEqual(sorted(closed), ["a", "b"])  # never Steam's small idle login connection
         # New connections that stall right away aren't closed again before STALL_GAP
         w.step([self.conn("c", 2 * self.MB)], 32)
         self.assertEqual(w.step([self.conn("c", 2 * self.MB)], 70), [])
         self.assertEqual(w.step([self.conn("c", 2 * self.MB)], 92), ["c"])
+
+    def test_a_stalled_upload_is_closed(self):
+        # 2026-12-08: world.b64 (1.44 MB upload to steamcloudmumbai2, down=7964) hung for 3 minutes.
+        w = sn.StallWatch()
+        c = self.conn("cloud", 7964, up=1_447_256, host="steamcloudmumbai2.blob.core.windows.net")
+        w.step([c], 0)
+        self.assertEqual(w.step([c], 29), [])
+        self.assertEqual(w.step([c], 31), ["cloud"])
+        # Smaller Steam Cloud save uploads (< 1 MB) on steamcloud hosts are caught too.
+        w2 = sn.StallWatch()
+        small_cloud = self.conn("save", 3800, up=94 * self.KB, host="steamcloud-mumbai.storage.googleapis.com")
+        w2.step([small_cloud], 0)
+        self.assertEqual(w2.step([small_cloud], 30), ["save"])
+
+    def test_stuck_handshake_and_small_cdn_transfers_are_closed(self):
+        # 2026-12-08: 10 steamcontent connections hung at down=0, up=517 (TLS ClientHello) and 6 hung
+        # at down=3825, up=892 for 60 s because they were under 1 MB.
+        w = sn.StallWatch()
+        hs = self.conn("hs", 0, up=517, host="fastly.cdn.steampipe.steamcontent.com")
+        cdn = self.conn("cdn", 3825, up=892, host="cache4-sgp1.steamcontent.com")
+        w.step([hs, cdn], 0)
+        self.assertEqual(w.step([hs, cdn], 14), [])
+        self.assertEqual(sorted(w.step([hs, cdn], 15)), ["cdn", "hs"])  # full stall: closes both
+
+        # While another download moves, only the stuck handshake closes at 15 s.
+        w2 = sn.StallWatch()
+        w2.step([hs, self.conn("ok", 5 * self.MB)], 0)
+        self.assertEqual(w2.step([hs, self.conn("ok", 10 * self.MB)], 15), ["hs"])
+
+    def test_half_dead_cm_websocket_is_closed_while_healthy_cm_is_spared(self):
+        # 2026-12-08: ext1-maa2.steamserver.net kept sending RPCs/heartbeats (up grew 17866 -> 19032)
+        # while down stayed frozen at 25516 for 3.5 minutes, breaking downloads and cloud uploads.
+        w = sn.StallWatch()
+        w.step([self.conn("cm", 25_516, up=17_866, host="ext1-maa2.steamserver.net")], 0)
+        w.step([self.conn("cm", 25_516, up=18_400, host="ext1-maa2.steamserver.net")], 3)
+        self.assertEqual(w.step([self.conn("cm", 25_516, up=19_032, host="ext1-maa2.steamserver.net")], 32), [])
+        self.assertEqual(w.step([self.conn("cm", 25_516, up=19_032, host="ext1-maa2.steamserver.net")], 33), ["cm"])
+
+        # A healthy CM WebSocket (idle OR receiving replies, even after > 1 MB lifetime bytes) is never killed.
+        w2 = sn.StallWatch()
+        for t in range(0, 200, 15):
+            # Heartbeat gets a reply on the next pass, or sits completely idle
+            w2.step([self.conn("cm", 2 * self.MB + t * 10, up=2 * self.MB + t * 10, host="ext1-maa2.steamserver.net")], t)
+        self.assertEqual(
+            w2.step([self.conn("cm", 2 * self.MB + 2000, up=2 * self.MB + 2000, host="ext1-maa2.steamserver.net")], 300),
+            [],
+        )
 
     def test_only_the_stuck_one_goes_while_others_move(self):
         w = sn.StallWatch()
@@ -2239,19 +2344,36 @@ class SteamStallWatch(unittest.TestCase):
             got += w.step([self.conn("stuck", 3 * self.MB), self.conn("ok", (t + 2) * self.MB)], t)
         self.assertEqual(got, ["stuck"])
 
-    def test_small_connections_never_count(self):
+    def test_partial_close_does_not_block_a_full_stall_close(self):
+        w = sn.StallWatch()
+        w.step([self.conn("a", 2 * self.MB), self.conn("b", 5 * self.MB)], 0)
+        # At t=30, "a" is stuck while "b" is still moving -> partial close of "a" only.
+        self.assertEqual(w.step([self.conn("a", 2 * self.MB), self.conn("b", 10 * self.MB)], 30), ["a"])
+        # Immediately after, "b" also stalls -> full stall must close at t=60 (not wait for partial cooldown).
+        self.assertEqual(w.step([self.conn("b", 10 * self.MB)], 59), [])
+        self.assertEqual(w.step([self.conn("b", 10 * self.MB)], 60), ["b"])
+
+    def test_small_idle_and_udp_connections_never_count(self):
         w = sn.StallWatch()
         for t in range(0, 200, 3):
-            self.assertEqual(w.step([self.conn("cm", 50_000)], t), [])
+            self.assertEqual(
+                w.step([
+                    self.conn("cm", 50_000, up=10_000, host="ext1-maa2.steamserver.net"),
+                    self.conn("store", 26_000, up=3_600, host="store.steampowered.com"),
+                    self.conn("udp", 0, up=512, network="udp"),
+                ], t),
+                [],
+            )
 
-    def test_phone_prefixes(self):
+    def test_phone_prefixes_and_addresses(self):
         info = {"exists": True, "active": True, "ipv4": "192.0.0.2",
                 "ipv6": ["2001:db8:1a:2b::5", "2001:db8:1a:2b:abcd::9", "fd00::1"]}
         with mock.patch.object(sn, "iface_info", return_value=info):
             self.assertEqual(sn.phone_prefixes("en7"), frozenset({"2001:db8:1a:2b"}))
-
-if __name__ == "__main__":
-    unittest.main()
+            self.assertEqual(sn.phone_addresses("en7"), frozenset({"192.0.0.2", "2001:db8:1a:2b"}))
+        ipv4_only = {"exists": True, "active": True, "ipv4": "172.20.10.2", "ipv6": ["fe80::1%en7"]}
+        with mock.patch.object(sn, "iface_info", return_value=ipv4_only):
+            self.assertEqual(sn.phone_addresses("en7"), frozenset({"172.20.10.2"}))
 
 
 class Update(unittest.TestCase):
@@ -2372,3 +2494,7 @@ class Update(unittest.TestCase):
             self.assertEqual(sn.main(), 0)
         self.assertEqual(m.call_count, 1)
         self.assertTrue(m.call_args[0][0].no_restart)
+
+
+if __name__ == "__main__":
+    unittest.main()

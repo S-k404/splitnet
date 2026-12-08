@@ -1036,10 +1036,12 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
     sel = {
         # The phone or nothing (see plan_routes); "wifi-out" only when the Wi-Fi is the phone's hotspot.
-        # Held back off 5G (steam_5g_only), the phone still works, so "cellular-out" would carry Steam
-        # on LTE: until 2026-12-08 it did, while the log said Steam was waiting. "hold-out" goes nowhere.
+        # Whenever the phone can't carry Steam (unplugged, mobile data down, or held back off 5G),
+        # switch to "hold-out" (loopback): sing-box interrupts existing Steam connections at once and
+        # new ones fail immediately instead of hanging, then cuts again when switching back to the phone.
         "steam-via": ("wifi-out" if routes["steam"] == "wifi"
-                      else "hold-out" if phone_not_5g and routes["steam"] == "none" else "cellular-out"),
+                      else "cellular-out" if routes["steam"] == "cellular"
+                      else "hold-out"),
         "engines-via": OUT_FOR[routes["engines"]],
         # Proton, else the phone (even while it's gone: they wait); "wifi-out" only as the phone's hotspot.
         "game-via": OUT_FOR.get(routes["games_online"], "cellular-out"),
@@ -1082,9 +1084,9 @@ def build_config(
     general DNS goes: "wifi" (NextDNS over Wi-Fi), or a fallback the watcher chose when that broke.
     proton_iface is how proton-out was bound last time (see proton_binding). wifi_phone says the
     Wi-Fi is the phone's hotspot (None: check now). phone_no_data says the phone is connected but its
-    data isn't getting through (with cell_up False); it changes only what status says, as Steam waits
-    for the phone either way. phone_not_5g, likewise only for status, says the phone is held back
-    because it isn't on 5G and steam_5g_only is on. use_phone_local is accepted for old callers and ignored."""
+    data isn't getting through (with cell_up False); phone_not_5g says the phone is held back because
+    it isn't on 5G and steam_5g_only is on (steam-via uses hold-out whenever Steam has no phone link).
+    use_phone_local is accepted for old callers and ignored."""
     if settings is None:
         settings = load_settings()
     wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
@@ -1198,7 +1200,7 @@ def build_config(
         {"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev},
         {"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev},
         {"type": "direct", "tag": "proton-out", **proton_out},
-        # Nowhere: bound to loopback, a connection to the internet fails at once (Steam held back off 5G).
+        # Nowhere: bound to loopback, a connection to the internet fails at once (phone gone, dead, or off 5G).
         {"type": "direct", "tag": "hold-out", "bind_interface": "lo0"},
         # The phone only, even when it's gone; the Wi-Fi only when it is the phone's hotspot.
         selector("steam-via", ["cellular-out", "wifi-out", "hold-out"]),
@@ -1534,16 +1536,26 @@ def apply_selectors(selectors: dict, port: int = 9090, tries: int = 2) -> bool:
 ULA_NET = ipaddress.IPv6Network("fc00::/7")
 
 
-def phone_prefixes(dev: str) -> frozenset[str]:
+def phone_prefixes(dev: str, info: dict | None = None) -> frozenset[str]:
     """The phone link's global IPv6 /64 prefixes (its carrier's), e.g. {"2001:db8:1:2"}."""
     out = set()
-    for a in iface_info(dev)["ipv6"]:
+    for a in (info if info is not None else iface_info(dev))["ipv6"]:
         try:
             ip = ipaddress.IPv6Address(a.split("%")[0])
         except ValueError:
             continue
         if not (ip.is_link_local or ip.is_loopback or ip in ULA_NET):  # the carrier's, not the USB link's
             out.add(str(ipaddress.IPv6Network(f"{ip}/64", strict=False).network_address).rstrip(":"))
+    return frozenset(out)
+
+
+def phone_addresses(dev: str) -> frozenset[str]:
+    """The phone link's IPv4 address and global IPv6 /64 prefixes, so IPv4-only and IPv6 carrier
+    address changes both trigger a reconnect."""
+    info = iface_info(dev)
+    out = set(phone_prefixes(dev, info=info))
+    if info.get("ipv4"):
+        out.add(info["ipv4"])
     return frozenset(out)
 
 
@@ -1576,42 +1588,120 @@ def close_phone_connections(port: int = 9090, ids: list[str] | None = None) -> i
     return sum(clash_close(i, port=port) for i in ids)
 
 
-# Steam keeps its download connections open when the phone's data drops, or when the phone comes back
-# with a new address (its carrier prefix changes after a drop). Steam's selector stays on the phone the
-# whole time (Steam waits for it), so sing-box never cuts them, and the download sat at 0 until SplitNet
-# and Steam were restarted (2026-12-08). The watcher now closes them: when the phone's data is back,
-# when its address changes, and when a download over it has been stuck for STALL_SECS.
-STALL_SECS = 30           # a download connection with no new bytes for this long is stuck...
-STALL_MIN_BYTES = 1 << 20  # ...if it had been carrying a download (1 MB or more)
-STALL_GAP = 60            # closed at most this often, so a phone that stays dead isn't hammered
+# Steam keeps its download, upload and control connections open across silent carrier hiccups or when
+# the phone's address changes. Closing dead/stalled ones lets Steam open fresh sockets and resume
+# downloading or uploading instead of sitting at 0 until Steam's 60-180 s timeouts or a restart.
+STALL_SECS = 30                  # a transfer or unreplied connection with no progress for this long is stuck
+STALL_HANDSHAKE_SECS = 15        # a connection that sent bytes and got 0 bytes back is stuck sooner
+STALL_MIN_BYTES = 1 << 20        # 1 MB: any download or upload this big counts as a transfer
+STALL_UNREPLIED_MAX_UP = 16 << 10  # 16 KB: small unreplied RPCs/heartbeats (never an active bulk upload)
+STALL_GAP = 60                   # full-stall closes at most this often, so a dead phone isn't hammered
+STALL_PARTIAL_GAP = 30           # partial closes (while other transfers still move) at most this often
+
+STEAM_TRANSFER_HOSTS = (
+    "steamcontent.com",
+    "steampipe.akamaized.net",
+    "steamusercontent.com",
+    "ugc.steampowered.com",
+)
+STEAM_CONTROL_HOSTS = ("steamserver.net",)
+
+
+def _host_matches(host: str, suffixes: tuple[str, ...]) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    return bool(h) and any(h == d or h.endswith("." + d) for d in suffixes)
+
+
+def is_transfer_host(host: str) -> bool:
+    """True for Steam CDN download and Steam Cloud upload/download hosts (even under 1 MB)."""
+    h = (host or "").strip().lower().rstrip(".")
+    return bool(h) and (h.startswith("steamcloud") or _host_matches(h, STEAM_TRANSFER_HOSTS))
 
 
 class StallWatch:
-    """Watches the download connections over the phone and picks out the stuck ones. When some of them
-    still move, only the stuck ones go; when none of them move, all of them go."""
+    """Watches TCP connections over the phone and picks out stuck downloads, uploads, zero-reply
+    handshakes and half-dead control connections. When some transfers still move, only the stuck
+    ones go; when none of them move, all stuck and idle transfer connections go so Steam starts afresh."""
 
     def __init__(self) -> None:
-        self.seen: dict[str, tuple[int, float]] = {}  # id -> (bytes downloaded, when that last grew)
-        self.last_close: float | None = None
+        # id -> (down, up, moved_at, up_at_last_down, unreplied_since, host_transfer, host_control)
+        self.seen: dict[str, tuple[int, int, float, int, float | None, bool, bool]] = {}
+        self.last_full_close: float | None = None
+        self.last_partial_close: float | None = None
 
     def step(self, conns: list[dict], now: float) -> list[str]:
         """Takes this pass's phone connections; returns the ids to close (empty most of the time)."""
-        seen: dict[str, tuple[int, float]] = {}
+        seen: dict[str, tuple[int, int, float, int, float | None, bool, bool]] = {}
         for c in conns:
-            cid, down = c.get("id"), int(c.get("download") or 0)
+            cid = c.get("id")
             if not cid:
                 continue
+            meta = c.get("metadata") or {}
+            if (meta.get("network") or "").lower() == "udp":
+                continue  # one-way UDP beacons/game sockets shouldn't be treated as stalled TCP streams
+            down = int(c.get("download") or 0)
+            up = int(c.get("upload") or 0)
+            host = meta.get("host") or ""
+            host_xfer = is_transfer_host(host)
+            host_ctrl = _host_matches(host, STEAM_CONTROL_HOSTS)
             old = self.seen.get(cid)
-            seen[cid] = (down, now) if old is None or down > old[0] else old
+            if old is None:
+                up_at_down = 0 if down == 0 else up
+                unreplied = now if down == 0 and up > 0 else None
+                seen[cid] = (down, up, now, up_at_down, unreplied, host_xfer, host_ctrl)
+            else:
+                o_down, o_up, moved_at, up_at_down, unreplied, o_xfer, o_ctrl = old
+                host_xfer = host_xfer or o_xfer
+                host_ctrl = host_ctrl or o_ctrl
+                if down > o_down or up > o_up:
+                    moved_at = now
+                if down > o_down:
+                    up_at_down = up
+                    unreplied = None
+                elif up > up_at_down and unreplied is None:
+                    unreplied = now
+                seen[cid] = (down, up, moved_at, up_at_down, unreplied, host_xfer, host_ctrl)
         self.seen = seen
-        stuck = [cid for cid, (down, at) in seen.items()
-                 if down >= STALL_MIN_BYTES and now - at >= STALL_SECS]
-        moving = any(now - at < 5 for down, at in seen.values() if down >= STALL_MIN_BYTES)
-        if not stuck or (self.last_close is not None and now - self.last_close < STALL_GAP):
+
+        def is_transfer(rec: tuple) -> bool:
+            down, up, _, _, _, host_xfer, host_ctrl = rec
+            if host_xfer:
+                return True
+            if host_ctrl:
+                return False  # long-lived CM WebSocket: never killed for being idle, only if unreplied
+            return down >= STALL_MIN_BYTES or up >= STALL_MIN_BYTES
+
+        def is_stuck(rec: tuple) -> bool:
+            down, up, moved_at, up_at_down, unreplied, _, _ = rec
+            # 1. Sent TLS ClientHello / HTTP request and received zero bytes back.
+            if down == 0 and up > 0 and unreplied is not None and now - unreplied >= STALL_HANDSHAKE_SECS:
+                return True
+            # 2. Active download, upload, or Steam CDN/Cloud transfer stopped moving in both directions.
+            if is_transfer(rec) and now - moved_at >= STALL_SECS:
+                return True
+            # 3. Half-dead control/RPC connection: small requests/heartbeats go out, zero bytes come back.
+            if (down > 0 and unreplied is not None
+                    and 0 < up - up_at_down < STALL_UNREPLIED_MAX_UP
+                    and now - unreplied >= STALL_SECS):
+                return True
+            return False
+
+        stuck = [cid for cid, rec in seen.items() if is_stuck(rec)]
+        if not stuck:
             return []
-        if not moving:  # the whole download stopped: start it afresh
-            stuck = [cid for cid, (down, at) in seen.items() if down >= STALL_MIN_BYTES and now - at >= 5]
-        self.last_close = now
+        moving = any(now - rec[2] < 5 for rec in seen.values() if is_transfer(rec))
+        if moving:
+            if self.last_partial_close is not None and now - self.last_partial_close < STALL_PARTIAL_GAP:
+                return []
+            self.last_partial_close = now
+        else:
+            if self.last_full_close is not None and now - self.last_full_close < STALL_GAP:
+                return []
+            # The whole transfer stopped: close all stuck connections plus any other idle transfer
+            # connections so downloads and uploads start afresh together.
+            stuck = [cid for cid, rec in seen.items()
+                     if is_stuck(rec) or (is_transfer(rec) and now - rec[2] >= 5)]
+            self.last_full_close = now
         for cid in stuck:
             self.seen.pop(cid, None)
         return stuck
@@ -2784,7 +2874,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     not_5g = False
     no_data_since = last_bounce = 0.0
     stall = StallWatch()
-    phone_pfx: frozenset[str] | None = None
+    phone_addr: frozenset[str] | None = None
     tick = 0
     port = 9090
     dns_log = LogTail()
@@ -2871,36 +2961,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             elif no_data and phone_good >= 2:
                 no_data = False
                 append_splitnet_log(f"The phone's ({cell_dev}) mobile data is getting through again")
-                n = close_phone_connections(port)
-                if n:
-                    append_splitnet_log(f"Closed {n} connections left over from before the drop, so Steam "
-                                        "reconnects on its own")
-                stall = StallWatch()
 
-        # The phone back with a new carrier prefix: every connection on the old one is dead, though
-        # the link never went down. Temporary addresses come and go inside one prefix, so prefixes count.
-        prefixes = phone_prefixes(cell_dev) if cell_up and cell_dev else None
-        if prefixes and phone_pfx and prefixes != phone_pfx and not no_data:
-            n = close_phone_connections(port)
-            append_splitnet_log(f"The phone's address changed ({', '.join(sorted(prefixes))}); closed {n} "
-                                "connections on the old one, so Steam reconnects")
-            stall = StallWatch()
-        if prefixes:
-            phone_pfx = prefixes
         cell_up = cell_up and not no_data
-
-        # A download over the phone that stopped moving: close its connections so Steam opens new
-        # ones (it used to wait on them until Steam and SplitNet were restarted).
-        if cell_up and f"cell={cell_dev}" in applied:
-            conns = phone_connections(port)
-            if conns is not None:
-                stuck = stall.step(conns, time.monotonic())
-                n = close_phone_connections(port, stuck) if stuck else 0
-                if n:
-                    append_splitnet_log(f"A download over the phone stopped moving for {STALL_SECS} s; closed "
-                                        f"{n} of its connections so it reconnects")
-        else:
-            stall = StallWatch()
 
         # Stuck on 5G: the phone says 5G (recently) but its data hasn't got through for a while, so
         # the radio is fine and the USB link is what's stuck. Turn its service off and on.
@@ -2926,11 +2988,40 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         not_5g = bool(five_g_only and (cell_up or wifi_phone) and phone_net and not phone_net.startswith("5G")
                       and time.monotonic() - net_seen < PHONE_NET_FRESH)
         if not_5g != was_not_5g:
-            append_splitnet_log(f"Steam only on 5G: the phone is on {phone_net}; Steam waits for 5G" if not_5g
-                                else f"Steam only on 5G: the phone is on {phone_net or 'an unknown network'}; "
-                                     "Steam may use it again")
+            if not_5g:
+                append_splitnet_log(f"Steam only on 5G: the phone is on {phone_net}; Steam waits for 5G")
+            elif cell_up or wifi_phone:
+                append_splitnet_log(f"Steam only on 5G: the phone is on {phone_net or 'an unknown network'}; "
+                                    "Steam may use it again")
         if not_5g:
             cell_up = wifi_phone = False
+
+        # While the phone is live:
+        # 1. If its IPv4 address or carrier IPv6 prefix changed, every connection on the old one is
+        #    dead even though the link never went down: close them so Steam reconnects at once.
+        # 2. If any download, upload, handshake or control connection over it stopped moving, close
+        #    the stuck ones so Steam opens fresh sockets instead of sitting at 0.
+        if cell_up and f"cell={cell_dev}" in applied:
+            addrs = phone_addresses(cell_dev) if cell_dev else frozenset()
+            if addrs and phone_addr and addrs != phone_addr:
+                n = close_phone_connections(port)
+                if n:
+                    append_splitnet_log(f"The phone's address changed ({', '.join(sorted(addrs))}); closed {n} "
+                                        "connections on the old one, so Steam reconnects")
+                stall = StallWatch()
+            if addrs:
+                phone_addr = addrs
+            conns = phone_connections(port)
+            if conns is not None:
+                stuck = stall.step(conns, time.monotonic())
+                n = close_phone_connections(port, stuck) if stuck else 0
+                if n:
+                    append_splitnet_log(f"A transfer over the phone stopped moving; closed {n} stuck "
+                                        "connections so Steam reconnects")
+        else:
+            stall = StallWatch()
+            if not cell_up:
+                phone_addr = None
 
         # Wi-Fi losing its address (it dropped, or the Mac slept) makes every lookup fail until it
         # is back. When it comes back or changes (roaming, another network), sing-box's connections
@@ -3081,6 +3172,13 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             # address fail by themselves; DNS sessions are rebuilt below.
             force_reload = False
             how = "same config, not reloaded"
+        cell_came_up = bool(cell_up and cell_dev and f"cell={cell_dev}" not in applied)
+        if cell_came_up and not force_reload and meta["shape"] == shape:
+            # Flush any leftover cellular-out connections right before opening steam-via back onto
+            # the phone, so no stale socket survives and no brand-new Steam socket is raced.
+            n = close_phone_connections(port)
+            if n:
+                append_splitnet_log(f"Closed {n} leftover connections on the phone, so Steam reconnects on its own")
         if force_reload or meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
             why = ("Wi-Fi's address changed and the config with it" if force_reload
                    else f"links changed [{want}] onto new interfaces ({shape} -> {meta['shape']})"
@@ -3089,6 +3187,11 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         shape = meta["shape"]
         proton_bind = meta.get("proton_bind", proton_bind)
         dns_flush_due = True  # lookups in flight on the old link were cut
+        if cell_came_up:
+            stall = StallWatch()
+            phone_addr = phone_addresses(cell_dev) or None
+        elif not cell_up:
+            phone_addr = None
         write_mode(state_record(meta, want))
         what = "Wi-Fi address changed" if want == applied else "links changed"
         append_splitnet_log(
