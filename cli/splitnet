@@ -12,6 +12,7 @@ import plistlib
 import pwd
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -4438,8 +4439,136 @@ def install_root_file(dest: Path, data: bytes, check: list[str] | None = None) -
     return None
 
 
+# ---------------------------------------------------------------------------------------------
+# Installing a new version in one step (`splitnet update`), and seeing which one runs (`version`).
+# SPLITNET_BUILD is only bumped by hand, so the helper counted as "up to date" whatever it held: on
+# 2026-12-08 `restart` ran another branch's build after the CLI had been updated, and nothing said.
+# ---------------------------------------------------------------------------------------------
+USER_BIN = USER_HOME / ".local" / "bin" / "splitnet"
+SOURCE_PATH = CONFIG_DIR / "source"            # the checkout `update` installs from
+INSTALLED_PATH = CONFIG_DIR / "installed.json"  # what it installed last
+
+
+def checkout_of(script: Path) -> Path | None:
+    """The SplitNet checkout a script is in (<repo>/cli/splitnet), if it is in one."""
+    repo = script.parent.parent
+    return repo if script.parent.name == "cli" and (repo / ".git").exists() else None
+
+
+def git_info(repo: Path) -> dict:
+    """Branch, commit and subject of a checkout, and whether it has uncommitted changes."""
+    def git(*a: str) -> str:
+        res = run(["/usr/bin/git", "-C", str(repo), *a], timeout=5.0)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    return {"branch": git("rev-parse", "--abbrev-ref", "HEAD") or "?", "commit": git("rev-parse", "--short", "HEAD") or "?",
+            "subject": git("log", "-1", "--format=%s"), "dirty": bool(git("status", "--porcelain", "--", "cli"))}
+
+
+def version_line(info: dict) -> str:
+    return (f"{info.get('branch', '?')} @ {info.get('commit', '?')}" + (" + uncommitted changes" if info.get("dirty") else "")
+            + (f"  {info['subject']}" if info.get("subject") else ""))
+
+
+def helper_matches(src_text: str) -> bool:
+    """Is the installed helper exactly this version of SplitNet?"""
+    try:
+        return HELPER_CTL_PATH.read_text() == helper_source(src_text)
+    except (OSError, ValueError):
+        return False
+
+
+def admin_command(argv: list[str], tty: bool) -> list[str]:
+    """`argv` as root: through sudo in a terminal, else through macOS's own password dialog (the
+    `!` prompt in Claude Code, or the menu bar, has no terminal for sudo to ask in). SUDO_USER tells
+    the user's copy whose it is, as sudo would."""
+    if tty:
+        return ["/usr/bin/sudo"] + argv
+    line = " ".join(shlex.quote(a) for a in ["/usr/bin/env", f"SUDO_USER={OWNER_USER}"] + argv)
+    quoted = line.replace("\\", "\\\\").replace('"', '\\"')
+    return ["/usr/bin/osascript", "-e", f'do shell script "{quoted}" with administrator privileges']
+
+
+def run_as_admin(argv: list[str]) -> int:
+    cmd = admin_command(argv, sys.stdin.isatty())
+    if cmd[0] == "/usr/bin/sudo":
+        return subprocess.call(cmd)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.stdout.strip():
+        print(res.stdout.rstrip())
+    if res.returncode != 0:
+        why = res.stderr.strip()
+        print(c("Cancelled." if "-128" in why else f"Failed: {why}", RED))
+    return res.returncode
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    if AS_ROOT:
+        print(c("Run update as yourself, without sudo: it asks for your password when it needs it.", RED))
+        return 2
+    saved = SOURCE_PATH.read_text().strip() if SOURCE_PATH.exists() else ""
+    repo = Path(args.source).expanduser().resolve() if args.source else (checkout_of(_SCRIPT_PATH) or (Path(saved) if saved else None))
+    src = repo / "cli" / "splitnet" if repo else None
+    if src is None or not src.is_file():
+        print(c("Which SplitNet checkout? Run it from one once: ~/path/to/splitnet/cli/splitnet update", RED))
+        return 2
+    text, info = src.read_text(), git_info(repo)
+    print(f"Installing {version_line(info)}\n  from {repo}")
+
+    if not USER_BIN.exists() or USER_BIN.read_bytes() != src.read_bytes():
+        USER_BIN.parent.mkdir(parents=True, exist_ok=True)
+        tmp = USER_BIN.with_name(".splitnet.tmp")
+        tmp.write_bytes(src.read_bytes())
+        tmp.chmod(0o755)
+        os.replace(tmp, USER_BIN)
+        print(f"  {USER_BIN}: updated")
+    else:
+        print(f"  {USER_BIN}: already this version")
+
+    if helper_matches(text) and helper_is_current():
+        print("  root helper: already this version")
+    else:
+        print("  root helper: installing (macOS asks for your password)")
+        rc = run_as_admin([str(USER_BIN), "install-helper"])
+        if rc != 0:
+            return rc
+        if not helper_matches(text):
+            print(c("  The root helper still isn't this version; nothing was restarted.", RED))
+            return 1
+
+    SOURCE_PATH.write_text(str(repo) + "\n")
+    _save_json(INSTALLED_PATH, dict(info, at=time.strftime("%Y-%m-%d %H:%M"), source=str(repo)), 0o600)
+    if args.no_restart:
+        print("  Not restarted: the new version runs from the next start or restart.")
+        return 0
+    if singbox_pid() is None:
+        print("  SplitNet isn't running: start it with `splitnet start`.")
+        return 0
+    print("  Restarting SplitNet (open connections reconnect once)")
+    return subprocess.call([str(USER_BIN), "restart"])
+
+
+def cmd_version(args: argparse.Namespace) -> int:
+    try:
+        info = json.loads(INSTALLED_PATH.read_text())
+    except (OSError, ValueError):
+        info = None
+    text = USER_BIN.read_text() if USER_BIN.exists() else _SCRIPT_PATH.read_text()
+    print(f"Installed:    {version_line(info)} (on {info.get('at', '?')})" if info
+          else "Installed:    not recorded (installed before `splitnet update` existed)")
+    print("Root helper:  " + (c("same as the CLI", GREEN) if helper_matches(text)
+                              else c("differs from the CLI: run `splitnet update`", YELLOW)))
+    repo = checkout_of(_SCRIPT_PATH) or (Path(info["source"]) if info and info.get("source") else None)
+    if repo and (repo / "cli" / "splitnet").is_file():
+        same = (repo / "cli" / "splitnet").read_bytes() == text.encode()
+        print(f"Checkout:     {version_line(git_info(repo))}"
+              + ("" if same else c("  (not installed: run `splitnet update`)", YELLOW)))
+    return 0
+
+
 def cmd_install_helper(args: argparse.Namespace) -> int:
     if not AS_ROOT:
+        if not sys.stdin.isatty():  # no terminal for sudo's prompt: macOS's password dialog instead
+            return run_as_admin([str(_SCRIPT_PATH), "install-helper"])
         os.execv("/usr/bin/sudo", ["/usr/bin/sudo", str(_SCRIPT_PATH), "install-helper"])
 
     def fail(msg: str) -> int:
@@ -4542,6 +4671,10 @@ def main() -> int:
     sub.add_parser("install-helper", help="One-time install of root helper so Start/Stop needs no password")
     sub.add_parser("uninstall-helper", help="Remove root helper and restore password prompt")
     sub.add_parser("helper-status", help="Print helper installation status as JSON")
+    p_upd = sub.add_parser("update", help="Install the checkout's version (CLI and root helper, one password) and restart")
+    p_upd.add_argument("--source", help="The SplitNet checkout to install from (remembered for next time)")
+    p_upd.add_argument("--no-restart", action="store_true", help="Install only; the new version runs from the next start")
+    sub.add_parser("version", help="Which version is installed, and whether the root helper matches it")
     p_watch = sub.add_parser("cell-watch", help="Internal: started by 'start' to follow the phone link")
     p_watch.add_argument("pid", type=int)
 
@@ -4600,6 +4733,10 @@ def main() -> int:
         return cmd_install_helper(args)
     if cmd == "uninstall-helper":
         return cmd_uninstall_helper(args)
+    if cmd == "update":
+        return cmd_update(args)
+    if cmd == "version":
+        return cmd_version(args)
     if cmd == "helper-status":
         pw = helper_passwordless_ready()
         cur = helper_is_current()
@@ -4607,6 +4744,7 @@ def main() -> int:
             "installed": HELPER_CTL_PATH.exists(),
             "passwordless": pw,
             "up_to_date": cur,
+            "matches_cli": helper_matches(_SCRIPT_PATH.read_text()),
             "helper_ready": pw and cur,
         }))
         return 0

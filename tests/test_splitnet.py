@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import shlex
 import os
 import plistlib
 import re
@@ -2251,3 +2252,100 @@ class SteamStallWatch(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Update(unittest.TestCase):
+    """`splitnet update` and `version`: install the checkout's version in one step, and say which runs.
+    2026-12-08: the helper counted as up to date (SPLITNET_BUILD is bumped by hand) while it held
+    another branch's build, so `restart` ran that build after the CLI had been updated."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "cli").mkdir(parents=True)
+        (self.repo / ".git").mkdir()
+        self.src = self.repo / "cli" / "splitnet"
+        self.src.write_text("#!/usr/bin/env python3\nDEFAULT_OWNER = \"\"\nprint('new')\n")
+        self.helper = self.tmp / "splitnet-ctl"
+        self.helper.write_text(sn.helper_source("#!/usr/bin/env python3\nDEFAULT_OWNER = \"\"\nprint('old')\n"))
+        self.calls = []
+        for name, value in {"USER_BIN": self.tmp / "bin" / "splitnet", "SOURCE_PATH": self.tmp / "source",
+                            "INSTALLED_PATH": self.tmp / "installed.json", "HELPER_CTL_PATH": self.helper,
+                            "AS_ROOT": False, "helper_is_current": lambda: True,
+                            "git_info": lambda repo: {"branch": "main", "commit": "abc1234", "subject": "S", "dirty": False},
+                            "singbox_pid": lambda: 4242}.items():
+            p = mock.patch.object(sn, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def install_helper(self, argv):  # what the root half of `install-helper` does to the helper file
+        self.calls.append(("admin", argv))
+        self.helper.write_text(sn.helper_source(Path(argv[0]).read_text()))
+        return 0
+
+    def update(self, no_restart=False):
+        args = mock.Mock(source=str(self.repo), no_restart=no_restart)
+        with mock.patch.object(sn, "run_as_admin", side_effect=self.install_helper), \
+                mock.patch.object(sn.subprocess, "call", side_effect=lambda a: self.calls.append(("call", a)) or 0), \
+                mock.patch("builtins.print"):
+            return sn.cmd_update(args)
+
+    def test_installs_both_copies_then_restarts(self):
+        self.assertEqual(self.update(), 0)
+        self.assertEqual(sn.USER_BIN.read_bytes(), self.src.read_bytes())
+        self.assertTrue(sn.helper_matches(self.src.read_text()))
+        self.assertEqual(self.calls, [("admin", [str(sn.USER_BIN), "install-helper"]),
+                                      ("call", [str(sn.USER_BIN), "restart"])])
+        self.assertEqual(json.loads(sn.INSTALLED_PATH.read_text())["commit"], "abc1234")
+        self.assertEqual(sn.SOURCE_PATH.read_text().strip(), str(self.repo))
+
+    def test_a_helper_with_the_same_build_tag_but_other_code_is_replaced(self):
+        # helper_is_current() says yes (the tags match), but the code differs: it must be installed.
+        self.update()
+        self.assertIn(("admin", [str(sn.USER_BIN), "install-helper"]), self.calls)
+
+    def test_no_password_when_the_helper_already_matches(self):
+        self.update()
+        self.calls.clear()
+        self.assertEqual(self.update(), 0)
+        self.assertEqual(self.calls, [("call", [str(sn.USER_BIN), "restart"])])
+
+    def test_a_cancelled_password_restarts_nothing(self):
+        with mock.patch.object(sn, "run_as_admin", return_value=1), mock.patch("builtins.print"), \
+                mock.patch.object(sn.subprocess, "call") as call:
+            self.assertEqual(sn.cmd_update(mock.Mock(source=str(self.repo), no_restart=False)), 1)
+        call.assert_not_called()
+        self.assertFalse(sn.INSTALLED_PATH.exists())
+
+    def test_not_running_is_not_started(self):
+        with mock.patch.object(sn, "singbox_pid", return_value=None):
+            self.update()
+        self.assertNotIn(("call", [str(sn.USER_BIN), "restart"]), self.calls)
+
+    def test_no_restart_flag(self):
+        self.assertEqual(self.update(no_restart=True), 0)
+        self.assertEqual([k for k, _ in self.calls], ["admin"])
+
+    def test_refuses_to_run_as_root(self):
+        with mock.patch.object(sn, "AS_ROOT", True), mock.patch("builtins.print"):
+            self.assertEqual(sn.cmd_update(mock.Mock(source=str(self.repo), no_restart=False)), 2)
+        self.assertFalse(sn.USER_BIN.exists())
+
+    def test_password_through_macos_dialog_without_a_terminal(self):
+        cmd = sn.admin_command(["/Users/a b/.local/bin/splitnet", "install-helper"], tty=False)
+        self.assertEqual(cmd[:2], ["/usr/bin/osascript", "-e"])
+        self.assertTrue(cmd[2].startswith('do shell script "/usr/bin/env SUDO_USER='), cmd[2])
+        self.assertIn("'/Users/a b/.local/bin/splitnet' install-helper", cmd[2])
+        self.assertTrue(cmd[2].endswith('" with administrator privileges'))
+        self.assertEqual(sn.admin_command(["/x", "install-helper"], tty=True), ["/usr/bin/sudo", "/x", "install-helper"])
+
+    def test_dialog_command_survives_quotes_in_a_path(self):
+        cmd = sn.admin_command(['/tmp/we"ird\\/splitnet', "install-helper"], tty=False)[2]
+        body = cmd[len('do shell script "'):-len('" with administrator privileges')]
+        unescaped = body.replace('\\"', '"').replace("\\\\", "\\")
+        self.assertEqual(shlex.split(unescaped)[2:], ['/tmp/we"ird\\/splitnet', "install-helper"])
+
+    def test_finds_its_checkout(self):
+        self.assertEqual(sn.checkout_of(self.src), self.repo)
+        self.assertIsNone(sn.checkout_of(self.tmp / "bin" / "splitnet"))
