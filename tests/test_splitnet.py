@@ -121,6 +121,19 @@ class RoutePlan(unittest.TestCase):
             self.assertEqual(sn.plan_routes(cell, "utun5" if proton else None)["engines"], engines, (cell, proton))
 
 
+    def test_games_online_use_proton_then_the_phone_and_never_the_campus_wifi(self):
+        # 2026-12-08: the campus Wi-Fi resets Xbox Live, so Forza (Bridgeplay) showed "SIGN-IN NEEDED".
+        # Online play is light, so Proton comes first; without Proton or the phone the game waits.
+        expect = {(True, True): "proton", (True, False): "cellular", (False, True): "proton", (False, False): "none"}
+        for (cell, proton), want in expect.items():
+            p = "utun5" if proton else None
+            self.assertEqual(sn.plan_routes(cell, p)["games_online"], want, (cell, proton))
+            self.assertNotEqual(sn.plan_selectors(settings(), cell, p, "wifi")["game-via"], "wifi-out", (cell, proton))
+        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi")["game-via"], "cellular-out")
+        # The Wi-Fi only when it is the phone's hotspot, and Proton still first.
+        self.assertEqual(sn.plan_routes(False, None, wifi_phone=True)["games_online"], "wifi")
+        self.assertEqual(sn.plan_routes(False, "utun5", wifi_phone=True)["games_online"], "proton")
+
     def test_wifi_on_the_phones_hotspot_is_the_phone(self):
         r = sn.plan_routes(False, None, wifi_phone=True)
         self.assertEqual((r["steam"], r["engines"], r["blocked"]), ("wifi", "wifi", "wifi"))
@@ -382,9 +395,11 @@ class BuildConfig(Sandbox):
         for cell in (True, False):
             for proton in (True, False):
                 cfg, _ = self.build(cell, proton)
-                for key in ("process_name", "process_path_regex"):
-                    out = self.outbound_for_rule(cfg, key)
-                    self.assertEqual(out, "steam-via", key)
+                self.assertEqual(self.outbound_for_rule(cfg, "process_name"), "steam-via")
+                # Steam's own app path (Bridgeplay's runners come first, to games-online: see below).
+                steam_app = next(r for r in cfg["route"]["rules"]
+                                 if r"^/Applications/Steam\.app/.*" in r.get("process_path_regex", []))
+                self.assertEqual(steam_app["outbound"], "steam-via")
                 steam_sites = next(r for r in cfg["route"]["rules"] if "steamcommunity.com" in r.get("domain_suffix", []))
                 self.assertEqual(steam_sites["outbound"], "steam-via")
                 self.assertEqual(self.game_rule(cfg, "rule_set")["outbound"], "steam-via")
@@ -427,7 +442,24 @@ class BuildConfig(Sandbox):
         self.assertNotIn("curated-games", [r["tag"] for r in cfg["route"]["rule_set"]])
         self.assertFalse([r for r in cfg["route"]["rules"] if "Epic" in str(r.get("process_path_regex"))])
         self.assertFalse([r for r in cfg["route"]["rules"] if r.get("outbound") == "engines-via"])
+        self.assertFalse([r for r in cfg["route"]["rules"] if r.get("outbound") == "game-via"])
         self.assertFalse([r for r in cfg["route"]["rules"] if "domain" in r])
+
+    def test_bridgeplay_games_go_online_ahead_of_wifi_exceptions_and_steam(self):
+        # Bridgeplay's runners also match Steam's paths, and a domain kept on the Wi-Fi (login.live.com)
+        # must not pull a game onto the campus Wi-Fi.
+        cfg, _ = self.build(False, True, wifi_domain_suffixes=["login.live.com"])
+        rules = cfg["route"]["rules"]
+        runner = "/Users/x/Library/Application Support/bridgeplay/runners/crossover-winecx-11.17/CrossOver/bin/wineserver"
+        game = next(i for i, r in enumerate(rules) if r.get("outbound") == "game-via" and "process_path_regex" in r)
+        self.assertTrue(any(re.match(x, runner) for x in rules[game]["process_path_regex"]))
+        xbox = next(i for i, r in enumerate(rules) if "xboxlive.com" in r.get("domain_suffix", []))
+        self.assertEqual(rules[xbox]["outbound"], "game-via")
+        wifi = next(i for i, r in enumerate(rules) if "login.live.com" in r.get("domain_suffix", []))
+        steam = next(i for i, r in enumerate(rules) if r.get("outbound") == "steam-via")
+        self.assertLess(max(game, xbox), min(wifi, steam))
+        self.assertEqual(self.selected(cfg, "game-via"), "proton-out")
+        self.assertEqual(self.selected(self.build(False, False)[0], "game-via"), "cellular-out")
 
     def engine_rules(self, cfg):
         rules = cfg["route"]["rules"]

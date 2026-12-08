@@ -792,6 +792,14 @@ ENGINE_APP_PATHS = [
 # Edge, Office, Defender and Windows updates, which must not go offline without the phone: they
 # follow everyday traffic instead.
 NOT_GAME_HOSTS = ["dl.delivery.mp.microsoft.com", "tlu.dl.delivery.mp.microsoft.com"]
+# Games playing online through Bridgeplay (Forza Horizon 5): everything their Wine runners send, and
+# Xbox Live sign-in from anything else. The campus Wi-Fi resets Xbox Live, and as Steam traffic
+# (Bridgeplay matches Steam's paths) they waited for the phone, so Forza showed "SIGN-IN NEEDED"
+# whenever the phone's data was down (2026-12-08). Online play is light, so it may use Proton: Proton
+# while it's connected, then the phone, never the campus Wi-Fi (see plan_routes). Downloads come from
+# the Mac's Steam app, which stays on the phone only.
+GAME_ONLINE_APP_PATHS = [r"^.*/Library/Application Support/bridgeplay/runners/.*"]
+XBOX_LIVE_DOMAINS = ["xboxlive.com"]
 # App updates: launchers such as Bridgeplay check their Sparkle appcast on github.com and download
 # releases from githubusercontent.com. The Wi-Fi doesn't block GitHub, and an update sent over the
 # phone fails while a Steam download fills it (Bridgeplay, 2026-12-07 17:43: "request timed out"),
@@ -942,7 +950,10 @@ def plan_routes(cell_up: bool, proton_dev: str | None, wifi_phone: bool = False)
     steam = phone or "none"
     blocked = "proton" if proton_dev else (phone or "wifi")
     engines = "proton" if proton_dev else (phone or "wifi")
-    return {"steam": steam, "blocked": blocked, "engines": engines}
+    # Games online (GAME_ONLINE_APP_PATHS): like the engines, but never the campus Wi-Fi, which
+    # blocks them. Without Proton or the phone they wait, offline.
+    games_online = "proton" if proton_dev else (phone or "none")
+    return {"steam": steam, "blocked": blocked, "engines": engines, "games_online": games_online}
 
 
 OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out"}
@@ -1026,6 +1037,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
         # The phone or nothing (see plan_routes); "wifi-out" only when the Wi-Fi is the phone's hotspot.
         "steam-via": "wifi-out" if routes["steam"] == "wifi" else "cellular-out",
         "engines-via": OUT_FOR[routes["engines"]],
+        # Proton, else the phone (even while it's gone: they wait); "wifi-out" only as the phone's hotspot.
+        "game-via": OUT_FOR.get(routes["games_online"], "cellular-out"),
         "blocked-via": OUT_FOR[routes["blocked"]],
         "dns-via": OUT_FOR[dns_link],
     }
@@ -1182,6 +1195,7 @@ def build_config(
         # The phone only, even when it's gone; the Wi-Fi only when it is the phone's hotspot.
         selector("steam-via", ["cellular-out", "wifi-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "wifi-out"]),
+        selector("game-via", ["proton-out", "cellular-out", "wifi-out"]),
         selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),
         selector("dns-via", ["wifi-out", "cellular-out", "proton-out"]),
         selector("steam-dns-via", ["wifi-out", "cellular-out", "proton-out"]),
@@ -1201,6 +1215,14 @@ def build_config(
         {"protocol": "dns", "action": "hijack-dns"},
         {"ip_is_private": True, "outbound": "wifi-out"},
     ]
+    # Games online first, ahead of the Wi-Fi exceptions and Steam's rules (Bridgeplay matches Steam's
+    # paths): a domain kept on the Wi-Fi must not pull a game onto it. Their lookups use the everyday DNS.
+    if game_cats:
+        dns_rules.append({"domain_suffix": XBOX_LIVE_DOMAINS, "server": general_dns})
+        route_rules += [
+            {"process_path_regex": GAME_ONLINE_APP_PATHS, "outbound": "game-via"},
+            {"domain_suffix": XBOX_LIVE_DOMAINS, "outbound": "game-via"},
+        ]
     if wifi_forced:
         dns_rules.append({"domain_suffix": wifi_forced, "server": general_dns})
         route_rules.append({"domain_suffix": wifi_forced, "outbound": "wifi-out"})
@@ -3029,6 +3051,7 @@ def state_record(meta: dict, sig: str) -> dict:
         "dns": meta.get("dns_path", "wifi"),
         "steam": meta["routes"]["steam"],
         "engines": meta["routes"].get("engines"),
+        "games_online": meta["routes"].get("games_online"),
         "blocked": meta["routes"]["blocked"],
         "categories": meta.get("categories", []),
         "shape": meta.get("shape", ""),
@@ -3638,6 +3661,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "proton": {"connected": bool(proton_dev), "iface": proton_dev},
         "routes": (
             {"steam": mode.get("steam"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
+             "games_online": mode.get("games_online"),
              "dns": mode.get("dns", "wifi"), "wifi_phone": bool(mode.get("wifi_phone")),
              "phone_no_data": bool(mode.get("phone_no_data")),
              "phone_not_5g": bool(mode.get("phone_not_5g"))}
@@ -3692,6 +3716,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"  Steam & games go via:  {phone_names.get(r.get('steam'), r.get('steam'))}")
         if r.get("engines") and "games" in snap["categories"]:
             print(f"  Unity & Godot go via:  {phone_names.get(r['engines'], r['engines'])}")
+        if r.get("games_online") and "games" in snap["categories"]:
+            online = dict(phone_names, none=c("nothing: no Proton or phone data (never the campus Wi-Fi)", YELLOW))
+            print(f"  Games online via:      {online.get(r['games_online'], r['games_online'])}")
         print(
             f"  Blocked sites go via:  {names.get(r.get('blocked'), r.get('blocked'))}   "
             f"({', '.join(CATEGORY_LABELS[x] for x in snap['categories'])}, + {snap['learned']['count']} learned)"
