@@ -130,7 +130,7 @@ class RoutePlan(unittest.TestCase):
             p = "utun5" if proton else None
             self.assertEqual(sn.plan_routes(cell, p)["games_online"], want, (cell, proton))
             self.assertNotEqual(sn.plan_selectors(settings(), cell, p, "wifi")["game-via"], "wifi-out", (cell, proton))
-        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi")["game-via"], "cellular-out")
+        self.assertEqual(sn.plan_selectors(settings(), False, None, "wifi")["game-via"], "hold-out")
         # The Wi-Fi only when it is the phone's hotspot, and Proton still first.
         self.assertEqual(sn.plan_routes(False, None, wifi_phone=True)["games_online"], "wifi")
         self.assertEqual(sn.plan_routes(False, "utun5", wifi_phone=True)["games_online"], "proton")
@@ -393,9 +393,13 @@ class BuildConfig(Sandbox):
         self.assertFalse(meta["phone_not_5g"])
         self.assertEqual(sn.link_sig(None, None, "wifi", phone_not_5g=True), "cell=- proton=- dns=wifi phone=not5g")
 
-    def test_anthropic_stays_out_of_the_tunnel(self):
+    def test_anthropic_and_local_continuity_stay_out_of_the_tunnel(self):
         cfg, _ = self.build(True, False)
-        self.assertIn("160.79.104.0/23", cfg["inbounds"][0]["route_exclude_address"])
+        excl = cfg["inbounds"][0]["route_exclude_address"]
+        self.assertIn("160.79.104.0/23", excl)
+        self.assertIn("169.254.0.0/16", excl)
+        self.assertIn("224.0.0.0/4", excl)
+        self.assertIn("255.255.255.255/32", excl)
 
     def test_steam_stays_on_cellular_with_proton(self):
         cfg, _ = self.build(True, True)
@@ -409,28 +413,44 @@ class BuildConfig(Sandbox):
                     if key in r and (r[key] == ["curated-games"] or "curated-games" in r[key] or "Epic" in str(r[key])))
 
     def test_steam_and_games_never_leave_the_phone(self):
-        # Asked for: Steam and game stores/launchers over the phone only; everything else as before.
+        # Bulk Steam downloads and game stores/launchers stay strictly on the phone (steam-via);
+        # low-bandwidth Steam web/Community/Store/CM/Cloud use game-via (Proton first, then phone,
+        # never campus Wi-Fi) so they stay online and responsive even under 5G download saturation.
         for cell in (True, False):
             for proton in (True, False):
                 cfg, _ = self.build(cell, proton)
+                rules = cfg["route"]["rules"]
                 self.assertEqual(self.outbound_for_rule(cfg, "process_name"), "steam-via")
                 # Steam's own app path (Bridgeplay's runners come first, to games-online: see below).
-                steam_app = next(r for r in cfg["route"]["rules"]
+                steam_app = next(r for r in rules
                                  if r"^/Applications/Steam\.app/.*" in r.get("process_path_regex", []))
                 self.assertEqual(steam_app["outbound"], "steam-via")
-                steam_sites = next(r for r in cfg["route"]["rules"] if "steamcommunity.com" in r.get("domain_suffix", []))
-                self.assertEqual(steam_sites["outbound"], "steam-via")
+                dl_idx = next(i for i, r in enumerate(rules) if "steamcontent.com" in r.get("domain_suffix", []))
+                web_idx = next(i for i, r in enumerate(rules) if "steamcommunity.com" in r.get("domain_suffix", []))
+                cloud_idx = next(i for i, r in enumerate(rules) if sn.STEAM_CLOUD_REGEX == r.get("domain_regex"))
+                proc_idx = next(i for i, r in enumerate(rules) if "process_name" in r)
+                self.assertEqual(rules[dl_idx]["outbound"], "steam-via")
+                self.assertEqual(rules[web_idx]["outbound"], "game-via")
+                self.assertEqual(rules[cloud_idx]["outbound"], "game-via")
+                self.assertLess(dl_idx, web_idx)
+                self.assertLess(web_idx, proc_idx)
+                self.assertLess(cloud_idx, proc_idx)
                 self.assertEqual(self.game_rule(cfg, "rule_set")["outbound"], "steam-via")
                 self.assertEqual(self.game_rule(cfg, "process_path_regex")["outbound"], "steam-via")
                 sel = next(o for o in cfg["outbounds"] if o["tag"] == "steam-via")
                 self.assertEqual((sel["outbounds"], sel["default"]),
                                  (["cellular-out", "wifi-out", "hold-out"], "cellular-out" if cell else "hold-out"))
+                game_sel = next(o for o in cfg["outbounds"] if o["tag"] == "game-via")
+                self.assertEqual(
+                    game_sel["default"],
+                    "proton-out" if proton else ("cellular-out" if cell else "hold-out"),
+                )
                 # Gambling, streaming and torrents (and learned sites) still go the blocked-sites way.
-                rs = next(r for r in cfg["route"]["rules"] if "curated" in r.get("rule_set", []))
+                rs = next(r for r in rules if "curated" in r.get("rule_set", []))
                 self.assertEqual(rs["outbound"], "blocked-via")
                 self.assertIn("learned", rs["rule_set"])
                 self.assertNotIn("curated-games", rs["rule_set"])
-                apps = next(r for r in cfg["route"]["rules"] if "Stremio" in str(r.get("process_path_regex")))
+                apps = next(r for r in rules if "Stremio" in str(r.get("process_path_regex")))
                 self.assertEqual(apps["outbound"], "blocked-via")
                 self.assertNotIn("Epic", str(apps["process_path_regex"]))
                 self.assertEqual(self.selected(cfg, "blocked-via"), "proton-out" if proton else
@@ -461,7 +481,8 @@ class BuildConfig(Sandbox):
         self.assertNotIn("curated-games", [r["tag"] for r in cfg["route"]["rule_set"]])
         self.assertFalse([r for r in cfg["route"]["rules"] if "Epic" in str(r.get("process_path_regex"))])
         self.assertFalse([r for r in cfg["route"]["rules"] if r.get("outbound") == "engines-via"])
-        self.assertFalse([r for r in cfg["route"]["rules"] if r.get("outbound") == "game-via"])
+        self.assertFalse([r for r in cfg["route"]["rules"] if "xboxlive.com" in r.get("domain_suffix", [])])
+        self.assertFalse([r for r in cfg["route"]["rules"] if "bridgeplay" in str(r.get("process_path_regex")) and r.get("outbound") == "game-via"])
         self.assertFalse([r for r in cfg["route"]["rules"] if "domain" in r])
 
     def test_bridgeplay_games_go_online_ahead_of_wifi_exceptions_and_steam(self):
@@ -478,7 +499,7 @@ class BuildConfig(Sandbox):
         steam = next(i for i, r in enumerate(rules) if r.get("outbound") == "steam-via")
         self.assertLess(max(game, xbox), min(wifi, steam))
         self.assertEqual(self.selected(cfg, "game-via"), "proton-out")
-        self.assertEqual(self.selected(self.build(False, False)[0], "game-via"), "cellular-out")
+        self.assertEqual(self.selected(self.build(False, False)[0], "game-via"), "hold-out")
 
     def engine_rules(self, cfg):
         rules = cfg["route"]["rules"]

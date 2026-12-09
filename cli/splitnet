@@ -100,6 +100,40 @@ DEFAULT_STEAM_PATH_REGEX = [
     r"^/Volumes/.*/SteamLibrary/.*",
 ]
 
+# High-bandwidth Steam CDN/video domains: stay strictly on the phone (steam-via) so game downloads
+# never saturate Proton VPN or touch campus Wi-Fi.
+STEAM_DOWNLOAD_DOMAINS = [
+    "steamcontent.com",
+    "steampipe.akamaized.net",
+    "steamcdn-a.akamaihd.net",
+    "steamvideo-a.akamaihd.net",
+    "steambroadcast.akamaized.net",
+    "steambroadcastchat.akamaized.net",
+]
+
+# Low-bandwidth Steam web, community, store, API, login/CM WebSockets, and Cloud saves: routed via
+# game-via (Proton first, fallback to the phone, never campus Wi-Fi) so Steam Community, Store,
+# login, friends, and Cloud saves stay fast even while bulk downloads saturate 5G or the phone drops to LTE.
+STEAM_INTERACTIVE_DOMAINS = [
+    "steampowered.com",
+    "steamcommunity.com",
+    "steamstatic.com",
+    "steamserver.net",
+    "steamusercontent.com",
+    "steamgames.com",
+    "valvesoftware.com",
+    "steambeta.net",
+    "steam.tv",
+    "steam-api.com",
+    "steam-chat.com",
+    "s.team",
+    "steamconnecttest.com",
+    "steamcommunity-a.akamaihd.net",
+    "steamstore-a.akamaihd.net",
+    "steamuserimages-a.akamaihd.net",
+]
+STEAM_CLOUD_REGEX = [r"^steamcloud[^.]*\."]
+
 DEFAULT_STEAM_DOMAINS = [
     "steampowered.com",
     "steamcommunity.com",
@@ -122,6 +156,15 @@ DEFAULT_STEAM_DOMAINS = [
     "steambroadcast.akamaized.net",
     "steambroadcastchat.akamaized.net",
     "steampipe.akamaized.net",
+]
+
+# Keep link-local (169.254/16 — iPhone USB Companion / Continuity en10), multicast (224/4 —
+# Bonjour/mDNS), and broadcast out of utun19 so iPhone Mirroring, AirDrop, and Continuity never
+# route through sing-box.
+LOCAL_TUN_EXCLUDES = [
+    "169.254.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
 ]
 
 LOCAL_DOMAINS = [
@@ -1068,8 +1111,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                       else "cellular-out" if routes["steam"] == "cellular"
                       else "hold-out"),
         "engines-via": OUT_FOR[routes["engines"]],
-        # Proton, else the phone (even while it's gone: they wait); "wifi-out" only as the phone's hotspot.
-        "game-via": OUT_FOR.get(routes["games_online"], "cellular-out"),
+        # Proton, else the phone, else hold-out (never campus Wi-Fi); "wifi-out" only as phone's hotspot.
+        "game-via": OUT_FOR.get(routes["games_online"], "hold-out"),
         "blocked-via": OUT_FOR[routes["blocked"]],
         "dns-via": OUT_FOR[dns_link],
     }
@@ -1230,7 +1273,7 @@ def build_config(
         # The phone only, even when it's gone; the Wi-Fi only when it is the phone's hotspot.
         selector("steam-via", ["cellular-out", "wifi-out", "hold-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "wifi-out"]),
-        selector("game-via", ["proton-out", "cellular-out", "wifi-out"]),
+        selector("game-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
         selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),
         selector("dns-via", ["wifi-out", "cellular-out", "proton-out"]),
         selector("steam-dns-via", ["wifi-out", "cellular-out", "proton-out"]),
@@ -1270,8 +1313,14 @@ def build_config(
     steam_dns = "nextdns-steam" if dns_path in ("alt", "dhcp") else "nextdns"
     # Ahead of the Steam and launcher rules, which match Bridgeplay by its app path (see UPDATE_DOMAINS).
     route_rules.append({"domain_suffix": UPDATE_DOMAINS, "outbound": final_out})
-    dns_rules.append({"domain_suffix": steam_domains, "server": steam_dns})
+    dns_rules.append({"domain_suffix": list(dict.fromkeys(steam_domains + STEAM_INTERACTIVE_DOMAINS)), "server": steam_dns})
     route_rules += [
+        # High-bandwidth Steam downloads stay strictly on the phone (never Proton).
+        {"domain_suffix": STEAM_DOWNLOAD_DOMAINS, "outbound": "steam-via"},
+        # Low-bandwidth Steam Community, Store, API, login CM, and Cloud saves go via Proton first
+        # (falling back to the phone, never campus Wi-Fi) so they never choke behind 5G downloads.
+        {"domain_suffix": STEAM_INTERACTIVE_DOMAINS, "outbound": "game-via"},
+        {"domain_regex": STEAM_CLOUD_REGEX, "outbound": "game-via"},
         {"process_name": steam_procs, "outbound": "steam-via"},
         {"process_path_regex": steam_paths, "outbound": "steam-via"},
         {"domain_suffix": steam_domains, "outbound": "steam-via"},
@@ -1318,7 +1367,7 @@ def build_config(
                 "mtu": 1500,
                 "auto_route": True,
                 "strict_route": False,
-                "route_exclude_address": pinned_cidrs(settings),
+                "route_exclude_address": list(dict.fromkeys(pinned_cidrs(settings) + LOCAL_TUN_EXCLUDES)),
                 "stack": "gvisor",
             }
         ],
@@ -3986,12 +4035,12 @@ def cmd_status(args: argparse.Namespace) -> int:
                        if r.get("phone_no_data") else
                        dict(names, none=c("nothing: the phone isn't on 5G (Steam only on 5G is on)", YELLOW))
                        if r.get("phone_not_5g") else names)
-        print(f"  Steam & games go via:  {phone_names.get(r.get('steam'), r.get('steam'))}")
+        print(f"  Steam downloads via:   {phone_names.get(r.get('steam'), r.get('steam'))}")
         if r.get("engines") and "games" in snap["categories"]:
             print(f"  Unity & Godot go via:  {phone_names.get(r['engines'], r['engines'])}")
-        if r.get("games_online") and "games" in snap["categories"]:
+        if r.get("games_online"):
             online = dict(phone_names, none=c("nothing: no Proton or phone data (never the campus Wi-Fi)", YELLOW))
-            print(f"  Games online via:      {online.get(r['games_online'], r['games_online'])}")
+            print(f"  Steam web & games via: {online.get(r['games_online'], r['games_online'])}")
         print(
             f"  Blocked sites go via:  {names.get(r.get('blocked'), r.get('blocked'))}   "
             f"({', '.join(CATEGORY_LABELS[x] for x in snap['categories'])}, + {snap['learned']['count']} learned)"
