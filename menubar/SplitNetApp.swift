@@ -285,10 +285,11 @@ final class SplitNetStore: ObservableObject {
         phoneFeed = nil
     }
 
-    /// Quick picks (right-click menu): everyday traffic "wifi" or "proton" (proton_scope blocked/all),
-    /// and blocked sites "auto" (Proton first) or "off" (phone only).
-    @Published var everydayVia: String = "wifi"
+    /// Quick picks (right-click menu): everyday traffic "proton" or "wifi" (proton_scope all/blocked),
+    /// blocked sites "auto" (Proton first) or "off" (phone only), and Proton kill-switch "auto"/"on"/"off".
+    @Published var everydayVia: String = "proton"
     @Published var protonMode: String = "auto"
+    @Published var protonKillswitch: String = "auto"
     @Published var nextdnsAppState: String = "Checking…"
     @Published var nextdnsOk: Bool? = nil
     @Published var nextdnsSummary: String = "Checking…"
@@ -305,8 +306,11 @@ final class SplitNetStore: ObservableObject {
     @Published var needsRestartNotice: Bool = false
     @Published var protonConnected: Bool = false
     @Published var protonIface: String = ""
+    @Published var protonNoData: Bool = false
+    @Published var protonHold: Bool = false
     @Published var steamRoute: String = ""
     @Published var blockedRoute: String = ""
+    @Published var generalRoute: String = "wifi"
     @Published var dnsRoute: String = "wifi"
     @Published var phoneNoData: Bool = false
     @Published var phoneNot5G: Bool = false
@@ -624,8 +628,11 @@ final class SplitNetStore: ObservableObject {
                 let wasCellActive = self.cellActive
                 let wasProton = self.protonConnected
                 let wasSteamRoute = self.steamRoute
+                let wasGeneralRoute = self.generalRoute
                 let wasDnsRoute = self.dnsRoute
                 let wasPhoneNoData = self.phoneNoData
+                let wasProtonNoData = self.protonNoData
+                let wasProtonHold = self.protonHold
                 let hadBaseline = self.hasFastStatsBaseline
                 self.hasFastStatsBaseline = true
 
@@ -636,16 +643,23 @@ final class SplitNetStore: ObservableObject {
                 if self.protonIface != (protonDev ?? "") { self.protonIface = protonDev ?? "" }
                 if let rt = modeRoutes {
                     let steam = rt["steam"] as? String ?? "", blocked = rt["blocked"] as? String ?? ""
+                    let general = rt["general"] as? String ?? "wifi"
                     let dns = rt["dns"] as? String ?? "wifi"
                     if self.steamRoute != steam { self.steamRoute = steam }
                     if self.blockedRoute != blocked { self.blockedRoute = blocked }
+                    if self.generalRoute != general { self.generalRoute = general }
                     if self.dnsRoute != dns { self.dnsRoute = dns }
                     self.phoneNoData = (rt["phone_no_data"] as? Bool) ?? false
                     self.phoneNot5G = (rt["phone_not_5g"] as? Bool) ?? false
+                    self.protonNoData = (rt["proton_no_data"] as? Bool) ?? false
+                    self.protonHold = (rt["proton_hold"] as? Bool) ?? false
                     self.routesFromModeAt = Date()
                 } else if !running {
                     self.phoneNoData = false
                     self.phoneNot5G = false
+                    self.protonNoData = false
+                    self.protonHold = false
+                    self.generalRoute = "wifi"
                 }
                 self.phoneOnWifi = (modeRoutes?["wifi_phone"] as? Bool) ?? false
 
@@ -687,7 +701,9 @@ final class SplitNetStore: ObservableObject {
                 if hadBaseline {
                     let runningChanged = wasRunning != running
                     let linkChanged = wasCellActive != cellInfo.active || wasWifiActive != wifiInfo.active || wasProton != self.protonConnected
-                    let routeChanged = wasSteamRoute != self.steamRoute || wasDnsRoute != self.dnsRoute || wasPhoneNoData != self.phoneNoData
+                    let routeChanged = (wasSteamRoute != self.steamRoute || wasGeneralRoute != self.generalRoute
+                                        || wasDnsRoute != self.dnsRoute || wasPhoneNoData != self.phoneNoData
+                                        || wasProtonNoData != self.protonNoData || wasProtonHold != self.protonHold)
                     if runningChanged {
                         // External `splitnet start/stop/restart/update`: drop stale warnings at once
                         // and recheck after macOS settles DNS and scoped routes.
@@ -910,7 +926,10 @@ final class SplitNetStore: ObservableObject {
         if Date().timeIntervalSince(routesFromModeAt) > 5, let rt = obj["routes"] as? [String: Any] {
             self.steamRoute = rt["steam"] as? String ?? ""
             self.blockedRoute = rt["blocked"] as? String ?? ""
+            self.generalRoute = rt["general"] as? String ?? "wifi"
             self.dnsRoute = rt["dns"] as? String ?? "wifi"
+            self.protonNoData = (rt["proton_no_data"] as? Bool) ?? false
+            self.protonHold = (rt["proton_hold"] as? Bool) ?? false
         }
         if let ln = obj["learned"] as? [String: Any] {
             self.learnedCount = ln["count"] as? Int ?? 0
@@ -1011,8 +1030,10 @@ final class SplitNetStore: ObservableObject {
         var updated = rules
         if let nd = obj["nextdns_id"] as? String { nextdnsID = nd }
         steam5GOnly = obj["steam_5g_only"] as? Bool ?? false
-        everydayVia = (obj["proton_scope"] as? String) == "all" ? "proton" : "wifi"
+        everydayVia = (obj["proton_scope"] as? String) == "blocked" ? "wifi" : "proton"
         protonMode = (obj["proton"] as? String) == "off" ? "off" : "auto"
+        let ks = obj["proton_killswitch"] as? String ?? "auto"
+        protonKillswitch = (ks == "on" || ks == "off") ? ks : "auto"
         updated.extraProcessNames = obj["extra_process_names"] as? [String] ?? []
         updated.extraPathRegex = obj["extra_process_path_regex"] as? [String] ?? []
         updated.extraDomainSuffixes = obj["extra_domain_suffixes"] as? [String] ?? []
@@ -2155,8 +2176,9 @@ struct SplitNetPopoverView: View {
     private func appRow(_ app: AppTrafficItem) -> some View {
         let isProton = app.outbound == "proton-out"
         let isCell = app.outbound == "cellular-out"
-        let tag = isProton ? "VPN" : (isCell ? "CELL" : "WI-FI")
-        let tagColor = isProton ? Color(red: 0.62, green: 0.48, blue: 1.0) : (isCell ? cellCyan : downloadColor)
+        let isHold = app.outbound == "hold-out"
+        let tag = isProton ? "VPN" : (isCell ? "CELL" : (isHold ? "HOLD" : "WI-FI"))
+        let tagColor = isProton ? Color(red: 0.62, green: 0.48, blue: 1.0) : (isCell ? cellCyan : (isHold ? Color.orange : downloadColor))
         let liveRate = app.rxBps + app.txBps
         return HStack(spacing: 6) {
             Text(tag)
@@ -2370,34 +2392,45 @@ struct SplitNetPopoverView: View {
         .animation(.easeInOut(duration: 0.22), value: route)
     }
 
-    /// Where Steam and Wi-Fi-blocked sites go right now, and whether Proton is connected.
+    /// Where Steam, everyday traffic, and Wi-Fi-blocked sites go right now, and whether Proton is connected.
     private var routesRow: some View {
         let protonColor = Color(red: 0.62, green: 0.48, blue: 1.0)
-        return HStack(spacing: 8) {
+        let protonStalled = store.protonConnected && store.protonNoData
+        return HStack(spacing: 6) {
             routeChip("Steam", store.running ? store.steamRoute : "")
-                .help("Steam, game stores and launchers, and your custom apps: over the phone only")
-            routeChip("Blocked", store.running ? store.blockedRoute : "")
-                .help(store.learnedRecent.isEmpty
-                      ? "Gambling, streaming & torrent sites and apps"
-                      : "Learned: " + store.learnedRecent.joined(separator: ", "))
-            if store.learnedCount > 0 {
-                Text("+\(store.learnedCount)")
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.45))
-                    .help("Sites learned as blocked on Wi-Fi")
+                .help("Steam game downloads (and custom cellular rules): over the phone only; all other game services use Proton first")
+            if store.running && store.generalRoute == "proton" {
+                routeChip("Other", "proton")
+                    .help("Everyday traffic: Proton VPN while connected (right-click icon to switch)")
+            } else if store.running && store.generalRoute == "none" {
+                routeChip("Other", "none")
+                    .help("Everyday traffic held (kill-switch) until Proton VPN reconnects")
+            } else {
+                routeChip("Blocked", store.running ? store.blockedRoute : "")
+                    .help(store.learnedRecent.isEmpty
+                          ? "Gambling, streaming & torrent sites and apps"
+                          : "Learned: " + store.learnedRecent.joined(separator: ", "))
+                if store.learnedCount > 0 {
+                    Text("+\(store.learnedCount)")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(.white.opacity(0.45))
+                        .help("Sites learned as blocked on Wi-Fi")
+                }
             }
             Spacer(minLength: 2)
             HStack(spacing: 3) {
                 Circle()
-                    .fill(store.protonConnected ? protonColor : Color.white.opacity(0.22))
+                    .fill(protonStalled ? Color.orange : (store.protonConnected ? protonColor : Color.white.opacity(0.22)))
                     .frame(width: 5.5, height: 5.5)
-                Text(store.protonConnected ? "Proton on" : "Proton off")
+                Text(protonStalled ? "Proton stalled" : (store.protonConnected ? "Proton on" : "Proton off"))
                     .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                    .foregroundColor(store.protonConnected ? protonColor : .white.opacity(0.45))
+                    .foregroundColor(protonStalled ? Color.orange : (store.protonConnected ? protonColor : .white.opacity(0.45)))
                     .contentTransition(.opacity)
             }
-            .help(store.protonConnected ? "Proton VPN connected on \(store.protonIface)" : "Proton VPN is not connected")
+            .help(protonStalled
+                  ? "Proton VPN (\(store.protonIface)) is connected but traffic isn't getting through"
+                  : (store.protonConnected ? "Proton VPN connected on \(store.protonIface)" : "Proton VPN is not connected"))
             .animation(.easeInOut(duration: 0.22), value: store.protonConnected)
         }
         .padding(.horizontal, 2)
@@ -3137,9 +3170,14 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         menu.addItem(.separator())
         store.reloadCustomAppsLocal()
         menu.addItem(quickPickMenu("Everyday Traffic", key: "general", current: store.everydayVia, choices: [
-            ("wifi", "Wi-Fi"), ("proton", "Proton VPN, while it's connected"),
+            ("proton", "Proton VPN, while it's connected"), ("wifi", "Wi-Fi"),
         ]))
-        menu.addItem(quickPickMenu("Blocked Sites & Engines", key: "proton", current: store.protonMode, choices: [
+        menu.addItem(quickPickMenu("Proton Kill-Switch", key: "killswitch", current: store.protonKillswitch, choices: [
+            ("auto", "Auto (hold on unexpected drop/stall)"),
+            ("on", "Always On (hold whenever Proton is off)"),
+            ("off", "Off (fall back to Wi-Fi)"),
+        ]))
+        menu.addItem(quickPickMenu("Blocked Sites & Games", key: "proton", current: store.protonMode, choices: [
             ("auto", "Proton VPN first, then the phone"), ("off", "Phone only (ignore Proton)"),
         ]))
         let fiveG = NSMenuItem(title: "Steam Only on 5G", action: #selector(menuToggle5G), keyEquivalent: "")

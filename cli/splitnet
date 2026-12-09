@@ -85,6 +85,7 @@ SING_BOX_BIN = str(HELPER_SINGBOX_PATH) if AS_ROOT else (shutil.which("sing-box"
 DEFAULT_STEAM_PROCESSES = [
     "steam",
     "steam_osx",
+    "Steam Helper",
     "steamwebhelper",
     "ipcserver",
     "wine64-preloader",
@@ -100,20 +101,16 @@ DEFAULT_STEAM_PATH_REGEX = [
     r"^/Volumes/.*/SteamLibrary/.*",
 ]
 
-# High-bandwidth Steam CDN/video domains: stay strictly on the phone (steam-via) so game downloads
-# never saturate Proton VPN or touch campus Wi-Fi.
+# High-bandwidth Steam game-download CDNs: stay strictly on the phone (steam-via) so multi-GB game
+# downloads never saturate Proton VPN or touch campus Wi-Fi.
 STEAM_DOWNLOAD_DOMAINS = [
     "steamcontent.com",
     "steampipe.akamaized.net",
     "steamcdn-a.akamaihd.net",
-    "steamvideo-a.akamaihd.net",
-    "steambroadcast.akamaized.net",
-    "steambroadcastchat.akamaized.net",
 ]
 
-# Low-bandwidth Steam web, community, store, API, login/CM WebSockets, and Cloud saves: routed via
-# game-via (Proton first, fallback to the phone, never campus Wi-Fi) so Steam Community, Store,
-# login, friends, and Cloud saves stay fast even while bulk downloads saturate 5G or the phone drops to LTE.
+# Steam interactive services (Store, Community, API, login/CM, Chat, Cloud saves, trailers, broadcasts):
+# routed via game-via (Proton priority #1, cellular fallback, never campus Wi-Fi).
 STEAM_INTERACTIVE_DOMAINS = [
     "steampowered.com",
     "steamcommunity.com",
@@ -131,6 +128,9 @@ STEAM_INTERACTIVE_DOMAINS = [
     "steamcommunity-a.akamaihd.net",
     "steamstore-a.akamaihd.net",
     "steamuserimages-a.akamaihd.net",
+    "steamvideo-a.akamaihd.net",
+    "steambroadcast.akamaized.net",
+    "steambroadcastchat.akamaized.net",
 ]
 STEAM_CLOUD_REGEX = [r"^steamcloud[^.]*\."]
 
@@ -158,13 +158,15 @@ DEFAULT_STEAM_DOMAINS = [
     "steampipe.akamaized.net",
 ]
 
-# Keep link-local (169.254/16 — iPhone USB Companion / Continuity en10), multicast (224/4 —
-# Bonjour/mDNS), and broadcast out of utun19 so iPhone Mirroring, AirDrop, and Continuity never
-# route through sing-box.
+# Keep link-local (169.254/16 — iPhone USB Companion / Continuity en10; fe80::/10 — LAN/Pi/iPhone
+# link-local), multicast (224/4, ff00::/8 — Bonjour/mDNS), and broadcast out of utun19 so iPhone
+# Mirroring, AirDrop, Continuity, and link-local SSH/VNC never route through sing-box.
 LOCAL_TUN_EXCLUDES = [
     "169.254.0.0/16",
     "224.0.0.0/4",
     "255.255.255.255/32",
+    "fe80::/10",
+    "ff00::/8",
 ]
 
 LOCAL_DOMAINS = [
@@ -220,10 +222,10 @@ def run_as_owner(cmd: list[str], timeout: float = 5.0) -> subprocess.CompletedPr
     return run(cmd, timeout=timeout)
 
 
-def read_owner_file(path: Path, limit: int = 1 << 20) -> str | None:
-    """A file from the user's folder, or None. Never follows a link at the end of the path, and as
-    root only reads a regular file the user owns, so root can't be pointed at a file the user
-    couldn't read themselves (a link in the path still ends at a file of theirs)."""
+def read_owner_bytes(path: Path, limit: int = 1 << 20) -> bytes | None:
+    """Raw bytes of a file from the user's folder, or None. Never follows a link at the end of the
+    path, and as root only reads a regular file the user owns, so root can't be pointed at a file
+    the user couldn't read themselves (a link in the path still ends at a file of theirs)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -232,11 +234,17 @@ def read_owner_file(path: Path, limit: int = 1 << 20) -> str | None:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > limit or (AS_ROOT and st.st_uid != OWNER_UID):
             return None
-        return os.read(fd, limit).decode("utf-8", errors="replace")
+        return os.read(fd, limit)
     except OSError:
         return None
     finally:
         os.close(fd)
+
+
+def read_owner_file(path: Path, limit: int = 1 << 20) -> str | None:
+    """A UTF-8 file from the user's folder, or None (see read_owner_bytes)."""
+    raw = read_owner_bytes(path, limit=limit)
+    return raw.decode("utf-8", errors="replace") if raw is not None else None
 
 
 def ensure_dirs() -> None:
@@ -367,7 +375,17 @@ def load_settings() -> dict:
         "learn_blocked": bool(raw.get("learn_blocked", True)),
         "steam_5g_only": bool(raw.get("steam_5g_only", False)),
         "proton": "off" if raw.get("proton") == "off" else "auto",
-        "proton_scope": "all" if raw.get("proton_scope") == "all" else "blocked",
+        # Default "all": when Proton VPN is connected, honor the user's VPN for everyday traffic
+        # instead of silently sending browsers over raw Wi-Fi. Opt out with `splitnet set general wifi`.
+        "proton_scope": "blocked" if raw.get("proton_scope") == "blocked" else "all",
+        # Hold everyday/blocked traffic (never leak to raw Wi-Fi) when Proton drops or stalls:
+        # "auto" holds on unexpected stalls/reconnects and allows Wi-Fi when Proton is intentionally off;
+        # "on" always holds while Proton is disconnected; "off" falls back to Wi-Fi.
+        "proton_killswitch": (
+            raw.get("proton_killswitch")
+            if raw.get("proton_killswitch") in ("auto", "on", "off")
+            else "auto"
+        ),
         "wifi_pinned_cidrs": pins,
         "wifi_pinned_cidrs_ignored": pins_ignored,  # reported by status, never saved
     }
@@ -685,6 +703,8 @@ def cell_link_up(dev: str | None) -> bool:
 # back), so restarting SplitNet can't help; turning Airplane mode on and off makes the phone connect again.
 PHONE_NO_DATA = ("The phone ({dev}) is connected, but its mobile data isn't getting through: toggle "
                  "Airplane mode on the phone (restarting SplitNet won't help); Steam and games wait for it")
+PROTON_NO_DATA = ("Proton VPN ({dev}) is connected, but traffic isn't getting through: its routes "
+                  "fell back until it recovers")
 
 IP_BOUND_IF = 25  # <netinet/in.h>: send this socket's packets out of one interface only
 
@@ -727,6 +747,7 @@ def tcp_connects(
 
 HOTSPOT_NET_RE = re.compile(r"network type: ([^,]+), signal strength: (\d+), group: \d+, model (iPhone[\w,]*)")
 LOG_TIME_RE = re.compile(r"^\d{4}-\d\d-\d\d (\d\d:\d\d:\d\d)")
+UNKNOWN_PHONE_NETS = frozenset({"", "none", "unknown", "(null)", "n/a"})
 
 
 def parse_phone_network(text: str) -> dict | None:
@@ -736,7 +757,10 @@ def parse_phone_network(text: str) -> dict | None:
         if m := LOG_TIME_RE.match(line):
             at = m.group(1)
         for d in HOTSPOT_NET_RE.finditer(line):
-            last = {"type": d.group(1).strip(), "signal": int(d.group(2)), "at": at}
+            net_type = d.group(1).strip()
+            if net_type.lower() in UNKNOWN_PHONE_NETS:
+                continue
+            last = {"type": net_type, "signal": int(d.group(2)), "at": at}
     return last
 
 
@@ -763,11 +787,36 @@ def curl_failure(detail: str) -> str:
 
 
 def phone_internet(dev: str, timeout: float = 6.0) -> tuple[bool, str]:
-    """(works, its public IP or what failed). A busy phone link that only manages to connect counts."""
+    """(works, its public IP or what failed). A busy phone link (>= 128 KB/s moving) that only
+    manages to connect counts; an idle phone whose HTTPS fetch fails is never called 'busy' on a
+    bare TCP SYN (2026-12-09 12:01: half-dead 5G answered SYN while HTTPS/Steam timed out for 12 s).
+    Idle failures must pass a plain-HTTP reply and (unless only DNS failed) an HTTPS retry."""
+    b1 = net_bytes().get(dev)
+    t0 = time.monotonic()
     ok, detail = curl_check(IP_URL, iface=dev, timeout=timeout)
-    if not ok and tcp_connects(dev):
-        return True, f"busy: a full fetch {curl_failure(detail)}, but it connects"
-    return ok, detail
+    if ok:
+        return True, detail
+    b2 = net_bytes().get(dev)
+    flowing = False
+    if b1 and b2:
+        dt = max(time.monotonic() - t0, 1.0)
+        moved = max(0, b2[0] - b1[0]) + max(0, b2[1] - b1[1])
+        flowing = (moved / dt) >= PHONE_FLOWING_BYTES_PER_SEC
+    if flowing:
+        if tcp_connects(dev, http_check=False):
+            return True, f"busy: a full fetch {curl_failure(detail)}, but it connects"
+        return False, detail
+    if not tcp_connects(dev, http_check=True):
+        return False, detail
+    if "could not resolve" in detail.lower():
+        # Wi-Fi DNS may be down while the phone is coming up to rescue DNS; IP HTTP already replied.
+        return True, f"ok (DNS pending: {curl_failure(detail)}, HTTP reachable)"
+    # Plain HTTP to 1.1.1.1 replied on an idle link, so retry HTTPS once to forgive a brief drop
+    # without mistaking a TLS/HTTPS-stalled idle link for a working or busy phone.
+    ok2, detail2 = curl_check(IP_URL, iface=dev, timeout=max(timeout, 6.0))
+    if ok2:
+        return True, detail2
+    return False, detail2
 
 
 # ---------------------------------------------------------------------------------------------
@@ -867,13 +916,39 @@ NOT_GAME_HOSTS = ["dl.delivery.mp.microsoft.com", "tlu.dl.delivery.mp.microsoft.
 # whenever the phone's data was down (2026-12-08). Online play is light, so it may use Proton: Proton
 # while it's connected, then the phone, never the campus Wi-Fi (see plan_routes). Downloads come from
 # the Mac's Steam app, which stays on the phone only.
-GAME_ONLINE_APP_PATHS = [r"^.*/Library/Application Support/bridgeplay/runners/.*"]
+GAME_ONLINE_APP_PATHS = [r"^.*/Library/Application Support/bridgeplay/(?:runners|launchers)/.*"]
 XBOX_LIVE_DOMAINS = ["xboxlive.com"]
 # App updates: launchers such as Bridgeplay check their Sparkle appcast on github.com and download
 # releases from githubusercontent.com. The Wi-Fi doesn't block GitHub, and an update sent over the
 # phone fails while a Steam download fills it (Bridgeplay, 2026-12-07 17:43: "request timed out"),
 # so GitHub follows everyday traffic for every app, games and launchers included.
 UPDATE_DOMAINS = ["github.com", "githubusercontent.com"]
+# Proton VPN's authentication & control plane (login, session/certificate refresh, server list,
+# status checks, and Alternative Routing DoH fallback). The campus Wi-Fi resets vpn-api.proton.me.
+# While Proton is connected and passing traffic, ProtonVPN.app uses Proton's own stable Wi-Fi
+# tunnel (never the flaky phone); when Proton is disconnected or stalled, it uses cellular (even on
+# LTE while steam_5g_only holds Steam back) so login and reconnects bypass the campus firewall.
+# Meanwhile Proton's WireGuard/Stealth/OpenVPN system extensions are explicitly pinned to Wi-Fi
+# (wifi-out) so their outer tunnel socket can never loop back into proton-out even when everyday
+# traffic is routed through Proton (proton_scope="all").
+PROTON_AUTH_APP_PATHS = [
+    _APPS + r"ProtonVPN\.app/.*",
+]
+PROTON_TUNNEL_APP_PATHS = [
+    r"^/Library/SystemExtensions/.*ch\.protonvpn\..*",
+]
+PROTON_LOCAL_AGENT_IP = "10.2.0.1"
+PROTON_AUTH_DOMAINS = [
+    "vpn-api.proton.me",
+    "account.proton.me",
+    "verify.proton.me",
+    "verify-api.proton.me",
+    "status.proton.me",
+    "protonvpn.com",
+    "protonvpn.ch",
+    "protonstatus.com",
+    "proton.ch",
+]
 
 TUN_NAME = "utun19"
 
@@ -1007,22 +1082,98 @@ def proxy_dns_warning(proxy: dict) -> str:
             "lookups where SplitNet can't answer and sites fail to load in those apps: turn it off if that happens")
 
 
-def plan_routes(cell_up: bool, proton_dev: str | None, wifi_phone: bool = False) -> dict:
-    """Which egress each class of traffic uses, given what is connected right now. Steam and games
-    only ever use the phone's mobile data: without it their route is "none" and they wait, offline.
-    Never the Wi-Fi, and never Proton, which runs over the Wi-Fi: a Steam download there gets the Mac
-    thrown off the campus network (2026-12-07). Everything else that would use the phone (blocked
-    sites, game engines) uses Proton while it's connected, leaving the phone's bandwidth to Steam,
-    and the phone again when Proton stops. When the Wi-Fi is joined to the phone's hotspot
-    (wifi_phone), the Wi-Fi is the phone: a phone plugged in as well is still preferred."""
+PROTON_PREFS_REL = Path("Library/Containers/ch.protonvpn.mac/Data/Library/Preferences/ch.protonvpn.mac.plist")
+
+
+def proton_app_expects_vpn() -> bool:
+    """True when ProtonVPN.app is running and its preferences say the user did NOT intentionally
+    disconnect (e.g. Proton dropped unexpectedly, is switching servers, or is reconnecting after
+    wake). Used by proton_killswitch="auto" to hold everyday traffic instead of leaking it onto
+    raw campus Wi-Fi during transient reconnect windows."""
+    if run(["pgrep", "-f", "ch.protonvpn.mac.WireGuard-Extension|ProtonVPN"]).returncode != 0:
+        return False
+    raw = read_owner_bytes(USER_HOME / PROTON_PREFS_REL)
+    if not raw:
+        return False
+    try:
+        pl = plistlib.loads(raw)
+    except (ValueError, plistlib.InvalidFileException):
+        return False
+    if not isinstance(pl, dict):
+        return False
+    if pl.get("IntentionallyDisconnected") is True:
+        return False
+    return bool(
+        pl.get("IntentionallyDisconnected") is False
+        and (pl.get("ConnectOnDemand") or pl.get("AutoConnect") or pl.get("LastWireguardConnection"))
+    )
+
+
+def proton_should_hold(
+    settings: dict,
+    proton_dev: str | None,
+    proton_no_data: bool = False,
+    proton_expected: bool = False,
+) -> bool:
+    """Should everyday (and blocked-without-phone) traffic be held on hold-out instead of falling
+    back to raw Wi-Fi while Proton isn't healthy? Never holds when Proton is healthy, when Proton
+    is ignored ("off"), or when everyday traffic is configured for Wi-Fi ("blocked")."""
+    if proton_dev or settings.get("proton", "auto") == "off" or settings.get("proton_scope", "all") != "all":
+        return False
+    ks = settings.get("proton_killswitch", "auto")
+    if ks == "on":
+        return True
+    if ks == "off":
+        return False
+    return bool(proton_no_data or proton_expected)
+
+
+def plan_routes(
+    cell_up: bool,
+    proton_dev: str | None,
+    wifi_phone: bool = False,
+    cell_alive: bool | None = None,
+    wifi_phone_alive: bool = False,
+    proton_scope: str = "all",
+    proton_hold: bool = False,
+) -> dict:
+    """Which egress each class of traffic uses, given what is connected right now.
+    - Steam downloads (and custom cellular rules): strictly the phone's mobile data; without it
+      their route is "none" (hold-out), never Proton or campus Wi-Fi.
+    - All other game-related services (Steam client/store/community/CM/cloud, Bridgeplay/Xbox Live,
+      game stores/launchers/sites): Proton priority #1, fallback to cellular, never campus Wi-Fi.
+    - Game engines (Unity, Godot): Proton -> cellular -> Wi-Fi.
+    - Blocked sites/apps (gambling, streaming, torrents, learned): Proton -> cellular -> Wi-Fi (or
+      hold-out when proton_hold is active so blocked traffic never leaks during a Proton drop).
+    - Everyday traffic ("general"): with proton_scope="all" (default), Proton while connected,
+      hold-out when proton_hold is active (unexpected drop/stall or strict kill-switch), else Wi-Fi.
+    - Proton VPN's own app/API: Proton while healthy, cellular (even on LTE) when Proton is down or
+      stalled, then Wi-Fi — never held, so Proton can always reconnect."""
     phone = "cellular" if cell_up else ("wifi" if wifi_phone else None)
+    auth_phone = "cellular" if (cell_up if cell_alive is None else (cell_up or cell_alive)) else (
+        "wifi" if (wifi_phone or wifi_phone_alive) else None
+    )
+    hold = bool(proton_hold) and not proton_dev and proton_scope == "all"
     steam = phone or "none"
-    blocked = "proton" if proton_dev else (phone or "wifi")
+    blocked = "proton" if proton_dev else (phone or ("none" if hold else "wifi"))
     engines = "proton" if proton_dev else (phone or "wifi")
-    # Games online (GAME_ONLINE_APP_PATHS): like the engines, but never the campus Wi-Fi, which
-    # blocks them. Without Proton or the phone they wait, offline.
+    # All non-download game services: Proton priority #1, then cellular, never campus Wi-Fi.
     games_online = "proton" if proton_dev else (phone or "none")
-    return {"steam": steam, "blocked": blocked, "engines": engines, "games_online": games_online}
+    # Everyday / other traffic: Proton when proton_scope == "all" and Proton is healthy; held on
+    # hold-out when kill-switch holds (stall/reconnect/"on"), else Wi-Fi.
+    general = ("proton" if proton_dev else ("none" if hold else "wifi")) if proton_scope == "all" else "wifi"
+    # Proton VPN app & API: use Proton's own tunnel while it's up and passing traffic so status/API
+    # checks never fail on a dropping/congested phone; when Proton is disconnected or stalled, use
+    # cellular (even on LTE) so login and reconnects bypass campus Wi-Fi resets.
+    proton_auth = "proton" if proton_dev else (auth_phone or "wifi")
+    return {
+        "steam": steam,
+        "blocked": blocked,
+        "engines": engines,
+        "games_online": games_online,
+        "general": general,
+        "proton_auth": proton_auth,
+    }
 
 
 OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out"}
@@ -1055,8 +1206,11 @@ def proton_binding(proton_dev: str | None, last_bind: str | None = None) -> tupl
 
 def pinned_cidrs(settings: dict) -> list[str]:
     # Validated again here: settings dicts can come from anywhere, and these end up as root's routes.
+    # When everyday traffic goes through Proton (proton_scope == "all"), don't secretly bypass
+    # Proton for DEFAULT_WIFI_PINNED_CIDRS (Anthropic): only honour explicit user wifi_pinned_cidrs.
     extra, _ = parse_pinned_cidrs(settings.get("wifi_pinned_cidrs", []))
-    return list(dict.fromkeys(DEFAULT_WIFI_PINNED_CIDRS + extra))
+    base = [] if settings.get("proton_scope", "all") == "all" else DEFAULT_WIFI_PINNED_CIDRS
+    return list(dict.fromkeys(base + extra))
 
 
 def default_dns_server(scutil_dns: str) -> str:
@@ -1097,29 +1251,32 @@ def default_dns_server(scutil_dns: str) -> str:
 
 
 def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_path: str,
-                   wifi_phone: bool = False, phone_not_5g: bool = False) -> dict:
+                   wifi_phone: bool = False, phone_not_5g: bool = False,
+                   cell_alive: bool | None = None, wifi_phone_alive: bool = False,
+                   proton_hold: bool = False) -> dict:
     """What each selector outbound should point at. Changing these needs no reload: the watcher
     switches them live through the Clash API, so connections on other routes are left alone."""
-    routes = plan_routes(cell_up, proton_dev, wifi_phone)
+    proton_scope = settings.get("proton_scope", "all")
+    routes = plan_routes(cell_up, proton_dev, wifi_phone, cell_alive=cell_alive,
+                         wifi_phone_alive=wifi_phone_alive, proton_scope=proton_scope,
+                         proton_hold=proton_hold)
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
     sel = {
-        # The phone or nothing (see plan_routes); "wifi-out" only when the Wi-Fi is the phone's hotspot.
-        # Whenever the phone can't carry Steam (unplugged, mobile data down, or held back off 5G),
-        # switch to "hold-out" (loopback): sing-box interrupts existing Steam connections at once and
-        # new ones fail immediately instead of hanging, then cuts again when switching back to the phone.
+        # Steam downloads (and custom cellular rules): phone only, never Proton or campus Wi-Fi.
         "steam-via": ("wifi-out" if routes["steam"] == "wifi"
                       else "cellular-out" if routes["steam"] == "cellular"
                       else "hold-out"),
         "engines-via": OUT_FOR[routes["engines"]],
-        # Proton, else the phone, else hold-out (never campus Wi-Fi); "wifi-out" only as phone's hotspot.
+        # All other game-related services: Proton first, else cellular, else hold-out (never campus Wi-Fi).
         "game-via": OUT_FOR.get(routes["games_online"], "hold-out"),
-        "blocked-via": OUT_FOR[routes["blocked"]],
+        "proton-auth-via": OUT_FOR[routes["proton_auth"]],
+        "blocked-via": OUT_FOR.get(routes["blocked"], "hold-out"),
+        # Always present so `splitnet set general proton|wifi` and kill-switch hold switch live.
+        "general-via": OUT_FOR.get(routes["general"], "hold-out"),
         "dns-via": OUT_FOR[dns_link],
     }
-    if settings.get("proton_scope", "blocked") == "all":
-        sel["general-via"] = "proton-out" if proton_dev else "wifi-out"
-        if proton_dev and dns_link == "wifi":
-            sel["dns-via"] = "proton-out"  # everyday traffic is in Proton, so its lookups are too
+    if proton_scope == "all" and proton_dev and dns_link == "wifi":
+        sel["dns-via"] = "proton-out"  # everyday traffic is in Proton, so its lookups are too
 
     # Lookups are encrypted (DoH to NextDNS), so the Wi-Fi's firewall can't read them, and they don't
     # need to share the phone link with a big Steam download. Steam's and blocked sites' lookups use
@@ -1134,6 +1291,11 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
 
     sel["steam-dns-via"] = lookups_for(sel["steam-via"])
     sel["blocked-dns-via"] = lookups_for(sel["blocked-via"])
+    # Proton auth DNS shares warm "nextdns" (dns-via) whenever Wi-Fi NextDNS is healthy so auth
+    # lookups never race a disconnecting Proton tunnel; on "alt"/"dhcp" it follows proton-auth-via.
+    sel["proton-auth-dns-via"] = (
+        sel["proton-auth-via"] if dns_path in ("alt", "dhcp") else sel["dns-via"]
+    )
     return sel
 
 
@@ -1147,13 +1309,22 @@ def build_config(
     wifi_phone: bool | None = None,
     phone_no_data: bool = False,
     phone_not_5g: bool = False,
+    cell_alive: bool | None = None,
+    wifi_phone_alive: bool = False,
+    proton_no_data: bool = False,
+    proton_hold: bool = False,
 ) -> tuple[dict, dict]:
     """proton_dev=True means detect it now; pass a name or None to force. dns_path picks where
-    general DNS goes: "wifi" (NextDNS over Wi-Fi), or a fallback the watcher chose when that broke.
-    proton_iface is how proton-out was bound last time (see proton_binding). wifi_phone says the
-    Wi-Fi is the phone's hotspot (None: check now). phone_no_data says the phone is connected but its
-    data isn't getting through (with cell_up False); phone_not_5g says the phone is held back because
-    it isn't on 5G and steam_5g_only is on (steam-via uses hold-out whenever Steam has no phone link).
+    general DNS goes: "wifi" (NextDNS over Wi-Fi, or Proton when proton_scope="all" and Proton is
+    up), or a fallback the watcher chose when that broke. proton_iface is how proton-out was bound
+    last time (see proton_binding). wifi_phone says the Wi-Fi is the phone's hotspot (None: check
+    now). phone_no_data says the phone is connected but its data isn't getting through (with cell_up
+    False); phone_not_5g says the phone is held back because it isn't on 5G and steam_5g_only is on.
+    cell_alive says the USB/BT phone link itself is up with data even when phone_not_5g holds Steam
+    back, so lightweight Proton VPN authentication can still use cellular. proton_no_data says
+    Proton's utun is up but traffic isn't getting through (with proton_dev None). proton_hold holds
+    everyday and unrouted blocked traffic on hold-out instead of leaking onto raw Wi-Fi while Proton
+    is stalled/reconnecting or strict kill-switch is on.
     use_phone_local is accepted for old callers and ignored."""
     if settings is None:
         settings = load_settings()
@@ -1165,6 +1336,9 @@ def build_config(
     if proton_dev is True:
         proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
     proton_dev = proton_dev or None
+    proton_no_data = bool(proton_no_data) and not proton_dev
+    proton_scope = settings.get("proton_scope", "all")
+    proton_hold = bool(proton_hold) and not proton_dev and proton_scope == "all"
     if wifi_phone is None:
         wifi_phone = wifi_is_phone(wifi_dev)
     dhcp_dns = get_dhcp_dns(wifi_dev)
@@ -1175,12 +1349,16 @@ def build_config(
     if dns_path == "dhcp" and not wifi_dns_ip:
         dns_path = "wifi"  # no Wi-Fi DNS server to fall back to; stay on NextDNS
     dhcp_domain = get_dhcp_domain(wifi_dev)
-    nextdns_ips = resolve_nextdns_ips(wifi_dev)
+    nextdns_ips = resolve_nextdns_ips(proton_dev if (proton_scope == "all" and proton_dev) else wifi_dev)
     phone_dns_list = get_scoped_dns(cell_dev) if cell_up else []
     phone_dns = phone_dns_list[0] if phone_dns_list else None
     phone_no_data = bool(phone_no_data) and not cell_up
     phone_not_5g = bool(phone_not_5g) and not cell_up and not wifi_phone
-    routes = plan_routes(cell_up, proton_dev, wifi_phone)
+    cell_alive = bool(cell_up or (cell_alive and not phone_no_data))
+    wifi_phone_alive = bool(wifi_phone or wifi_phone_alive)
+    routes = plan_routes(cell_up, proton_dev, wifi_phone, cell_alive=cell_alive,
+                         wifi_phone_alive=wifi_phone_alive, proton_scope=proton_scope,
+                         proton_hold=proton_hold)
 
     local_suffixes = list(LOCAL_DOMAINS)
     if dhcp_domain:
@@ -1189,9 +1367,9 @@ def build_config(
                 local_suffixes.insert(0, d)
 
     wifi_forced = settings.get("wifi_domain_suffixes", [])
-    steam_domains = list(dict.fromkeys(DEFAULT_STEAM_DOMAINS + settings.get("extra_domain_suffixes", [])))
-    steam_procs = list(dict.fromkeys(DEFAULT_STEAM_PROCESSES + settings.get("extra_process_names", [])))
-    steam_paths = list(dict.fromkeys(DEFAULT_STEAM_PATH_REGEX + settings.get("extra_process_path_regex", [])))
+    extra_domains = list(dict.fromkeys(settings.get("extra_domain_suffixes", [])))
+    extra_procs = list(dict.fromkeys(settings.get("extra_process_names", [])))
+    extra_paths = list(dict.fromkeys(settings.get("extra_process_path_regex", [])))
     nextdns_id = settings["nextdns_id"].lstrip("/")
     port = int(settings.get("clash_api_port", 9090))
 
@@ -1243,6 +1421,7 @@ def build_config(
         nextdns("nextdns", "dns-via"),
         nextdns("nextdns-steam", "steam-dns-via"),
         nextdns("nextdns-blocked", "blocked-dns-via"),
+        nextdns("nextdns-proton-auth", "proton-auth-dns-via"),
     ]
     # The Wi-Fi's own DNS server answers captive-portal checks and local names. With none known,
     # those go to NextDNS too (sing-box needs a real address for every server it is given).
@@ -1256,7 +1435,11 @@ def build_config(
                             "path": "/dns-query", "detour": "dns-via"})
     general_dns = {"alt": "fallback-doh", "dhcp": "wifi-dhcp"}.get(dns_path, "nextdns")
     proton_out, proton_bind = proton_binding(proton_dev, proton_iface)
-    selectors = plan_selectors(settings, cell_up, proton_dev, dns_path, wifi_phone, phone_not_5g)
+    selectors = plan_selectors(
+        settings, cell_up, proton_dev, dns_path, wifi_phone, phone_not_5g,
+        cell_alive=cell_alive, wifi_phone_alive=wifi_phone_alive,
+        proton_hold=proton_hold,
+    )
 
     def selector(tag: str, order: list[str]) -> dict:
         # Traffic selectors cut old connections so they reconnect on the new link. DNS selectors
@@ -1266,38 +1449,72 @@ def build_config(
 
     outbounds = [
         {"type": "direct", "tag": "wifi-out", "bind_interface": wifi_dev},
-        {"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev},
-        {"type": "direct", "tag": "proton-out", **proton_out},
-        # Nowhere: bound to loopback, a connection to the internet fails at once (phone gone, dead, or off 5G).
+        {"type": "direct", "tag": "cellular-out", "bind_interface": cell_dev, "udp_fragment": True},
+        # udp_fragment avoids MTU drops between SplitNet's 4064B TUN and Proton's 1420B WireGuard utun.
+        {"type": "direct", "tag": "proton-out", **proton_out, "udp_fragment": True},
+        # Nowhere: bound to loopback, a connection to the internet fails at once (phone gone/off 5G, or Proton kill-switch).
         {"type": "direct", "tag": "hold-out", "bind_interface": "lo0"},
-        # The phone only, even when it's gone; the Wi-Fi only when it is the phone's hotspot.
+        # Steam game downloads & custom cellular rules: phone only, never Proton or campus Wi-Fi.
         selector("steam-via", ["cellular-out", "wifi-out", "hold-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "wifi-out"]),
+        # All other game-related services: Proton first, then cellular, else hold-out (never campus Wi-Fi).
         selector("game-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
-        selector("blocked-via", ["proton-out", "cellular-out", "wifi-out"]),
+        selector("proton-auth-via", ["cellular-out", "proton-out", "wifi-out"]),
+        selector("blocked-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
+        selector("general-via", ["proton-out", "wifi-out", "hold-out"]),
         selector("dns-via", ["wifi-out", "cellular-out", "proton-out"]),
         selector("steam-dns-via", ["wifi-out", "cellular-out", "proton-out"]),
         selector("blocked-dns-via", ["proton-out", "wifi-out", "cellular-out"]),
+        selector("proton-auth-dns-via", ["wifi-out", "cellular-out", "proton-out"]),
     ]
-    if "general-via" in selectors:
-        outbounds.append(selector("general-via", ["proton-out", "wifi-out"]))
 
     dns_rules: list[dict] = [
         {"domain_regex": [r"(^|\.)pc-printer-discovery\."], "action": "predefined", "rcode": "NXDOMAIN"},
+        # Answer WPAD discovery immediately with NXDOMAIN: campus DHCP DNS stalls ~6 s on
+        # wpad.<domain> right after utun19 triggers a macOS network-changed event, causing
+        # mDNSResponder retry storms and resolver flaps on startup.
+        {"domain_regex": [r"(?i)^wpad(\.|$)"], "action": "predefined", "rcode": "NXDOMAIN"},
         {"domain_suffix": PRIVATE_REVERSE_DOMAINS, "action": "predefined", "rcode": "NXDOMAIN"},
         {"query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"},
         {"domain": CAPTIVE_DOMAINS, "server": local_dns},
         {"domain_suffix": local_suffixes, "server": local_dns},
     ]
     route_rules: list[dict] = [
-        {"action": "sniff"},
+        # Block public IPv6 leaks ahead of sniff so sing-box rejects TCP SYN in PreMatch
+        # (immediate RST / ICMP unreachable) rather than letting gVisor SYN-ACK for sniffing
+        # and then closing the established connection (Happy Eyeballs -> ERR_CONNECTION_CLOSED).
+        {"ip_version": 6, "ip_is_private": False, "action": "reject"},
+        {"action": "sniff", "sniffer": ["http", "tls", "dns", "quic"], "timeout": "100ms"},
         {"protocol": "dns", "action": "hijack-dns"},
+        # Proton's LocalAgent (10.2.0.1:65432 inside the VPN tunnel) collides with 10.2.0.0/15
+        # Wi-Fi gateways; keep it on proton-out ahead of ip_is_private -> wifi-out.
+        {"process_path_regex": PROTON_AUTH_APP_PATHS, "ip_cidr": [f"{PROTON_LOCAL_AGENT_IP}/32"], "outbound": "proton-out"},
+        # Proton's WireGuard/Stealth/OpenVPN system extension must always exit on Wi-Fi so its outer
+        # tunnel socket can never loop into proton-out when everyday traffic uses Proton.
+        {"process_path_regex": PROTON_TUNNEL_APP_PATHS, "outbound": "wifi-out"},
         {"ip_is_private": True, "outbound": "wifi-out"},
+        # Captive portals and campus/LAN domains stay on Wi-Fi even when everyday traffic uses Proton.
+        {"domain": CAPTIVE_DOMAINS, "outbound": "wifi-out"},
+        {"domain_suffix": local_suffixes, "outbound": "wifi-out"},
     ]
-    # Games online first, ahead of the Wi-Fi exceptions and Steam's rules (Bridgeplay matches Steam's
-    # paths): a domain kept on the Wi-Fi must not pull a game onto it. Their lookups use the everyday DNS.
+
+    final_out = "general-via"
+    # Ahead of Steam/Bridgeplay/game rules, so app updates from GitHub always follow everyday traffic.
+    route_rules.append({"domain_suffix": UPDATE_DOMAINS, "outbound": final_out})
+    # High-bandwidth Steam game-download CDNs stay strictly on cellular (even from Windows Steam inside
+    # Bridgeplay/Wine), never Proton or campus Wi-Fi.
+    route_rules.append({"domain_suffix": STEAM_DOWNLOAD_DOMAINS, "outbound": "steam-via"})
+    # Custom user cellular rules (`splitnet add-app` / `splitnet add-domain`): stay on cellular-only.
+    if extra_procs:
+        route_rules.append({"process_name": extra_procs, "outbound": "steam-via"})
+    if extra_paths:
+        route_rules.append({"process_path_regex": extra_paths, "outbound": "steam-via"})
+    if extra_domains:
+        route_rules.append({"domain_suffix": extra_domains, "outbound": "steam-via"})
+    # Games online (Bridgeplay runners/launchers & Xbox Live) ahead of wifi_forced so a domain kept
+    # on Wi-Fi (e.g. login.live.com) never pulls a game onto campus Wi-Fi.
     if game_cats:
-        dns_rules.append({"domain_suffix": XBOX_LIVE_DOMAINS, "server": general_dns})
+        dns_rules.append({"domain_suffix": XBOX_LIVE_DOMAINS, "server": "nextdns-blocked"})
         route_rules += [
             {"process_path_regex": GAME_ONLINE_APP_PATHS, "outbound": "game-via"},
             {"domain_suffix": XBOX_LIVE_DOMAINS, "outbound": "game-via"},
@@ -1306,29 +1523,34 @@ def build_config(
         dns_rules.append({"domain_suffix": wifi_forced, "server": general_dns})
         route_rules.append({"domain_suffix": wifi_forced, "outbound": "wifi-out"})
 
-    final_out = "general-via" if "general-via" in selectors else "wifi-out"
-    # Steam/game lookups only diverge from everyday DNS when Wi-Fi NextDNS is down ("alt"/"dhcp",
-    # which reloads sing-box anyway). Sharing "nextdns" otherwise reuses its already-warm HTTP/2
-    # connection instead of paying cold TLS handshakes on an idle second pool.
+    # Steam download lookups share warm "nextdns" normally and follow cellular on "alt"/"dhcp".
+    # Game-service lookups use "nextdns-blocked" so they route through Proton whenever Proton is up
+    # (even if everyday traffic is set to Wi-Fi) and fall back cleanly to Wi-Fi/cellular otherwise.
     steam_dns = "nextdns-steam" if dns_path in ("alt", "dhcp") else "nextdns"
-    # Ahead of the Steam and launcher rules, which match Bridgeplay by its app path (see UPDATE_DOMAINS).
-    route_rules.append({"domain_suffix": UPDATE_DOMAINS, "outbound": final_out})
-    dns_rules.append({"domain_suffix": list(dict.fromkeys(steam_domains + STEAM_INTERACTIVE_DOMAINS)), "server": steam_dns})
+    proton_auth_dns = (
+        "nextdns-proton-auth"
+        if dns_path in ("alt", "dhcp") and selectors["proton-auth-via"] != "wifi-out"
+        else general_dns
+    )
+    dns_rules.append({"domain_suffix": PROTON_AUTH_DOMAINS, "server": proton_auth_dns})
     route_rules += [
-        # High-bandwidth Steam downloads stay strictly on the phone (never Proton).
-        {"domain_suffix": STEAM_DOWNLOAD_DOMAINS, "outbound": "steam-via"},
-        # Low-bandwidth Steam Community, Store, API, login CM, and Cloud saves go via Proton first
-        # (falling back to the phone, never campus Wi-Fi) so they never choke behind 5G downloads.
+        {"process_path_regex": PROTON_AUTH_APP_PATHS, "outbound": "proton-auth-via"},
+        {"domain_suffix": PROTON_AUTH_DOMAINS, "outbound": "proton-auth-via"},
+    ]
+    dns_rules.append({"domain_suffix": list(dict.fromkeys(STEAM_DOWNLOAD_DOMAINS + extra_domains)), "server": steam_dns})
+    dns_rules.append({"domain_suffix": list(dict.fromkeys(STEAM_INTERACTIVE_DOMAINS)), "server": "nextdns-blocked"})
+    dns_rules.append({"domain_regex": STEAM_CLOUD_REGEX, "server": "nextdns-blocked"})
+    route_rules += [
+        # Steam client/interactive services (Store, Community, API, raw-IP CM login, Chat, Cloud saves,
+        # trailers, broadcasts): Proton priority #1, fallback to cellular, never campus Wi-Fi.
         {"domain_suffix": STEAM_INTERACTIVE_DOMAINS, "outbound": "game-via"},
         {"domain_regex": STEAM_CLOUD_REGEX, "outbound": "game-via"},
-        {"process_name": steam_procs, "outbound": "steam-via"},
-        {"process_path_regex": steam_paths, "outbound": "steam-via"},
-        {"domain_suffix": steam_domains, "outbound": "steam-via"},
+        {"process_name": DEFAULT_STEAM_PROCESSES, "outbound": "game-via"},
+        {"process_path_regex": DEFAULT_STEAM_PATH_REGEX, "outbound": "game-via"},
+        {"domain_suffix": DEFAULT_STEAM_DOMAINS, "outbound": "game-via"},
     ]
-    # Game engines, then Microsoft's download servers (taken back out of the game lists), then game
-    # stores and launchers with Steam, all ahead of the blocked-sites rules. Engine and Microsoft
-    # lookups use the everyday DNS (general_dns), not Steam's: when NextDNS over Wi-Fi has failed,
-    # Steam's lookups follow the phone, and without the phone they'd fail.
+    # Game engines, then Microsoft's download servers (taken back out of the game lists), then all
+    # other game stores/launchers/sites (Proton priority #1, cellular fallback, never campus Wi-Fi).
     if game_cats:
         route_rules += [
             {"process_path_regex": ENGINE_APP_PATHS, "outbound": "engines-via"},
@@ -1337,11 +1559,11 @@ def build_config(
     if game_sets:
         dns_rules.append({"domain": NOT_GAME_HOSTS, "server": general_dns})
         route_rules.append({"domain": NOT_GAME_HOSTS, "outbound": final_out})
-        dns_rules.append({"rule_set": game_sets, "server": steam_dns})
+        dns_rules.append({"rule_set": game_sets, "server": "nextdns-blocked"})
     if game_paths:
-        route_rules.append({"process_path_regex": game_paths, "outbound": "steam-via"})
+        route_rules.append({"process_path_regex": game_paths, "outbound": "game-via"})
     if game_sets:
-        route_rules.append({"rule_set": game_sets, "outbound": "steam-via"})
+        route_rules.append({"rule_set": game_sets, "outbound": "game-via"})
 
     dns_rules.append({"rule_set": blocked_sets, "server": "nextdns-blocked"})
     if blocked_paths:
@@ -1363,11 +1585,18 @@ def build_config(
                 "type": "tun",
                 "tag": "tun-in",
                 "interface_name": TUN_NAME,
-                "address": ["172.19.0.1/30"],
-                "mtu": 1500,
+                # IPv4 + ULA IPv6 so utun19 captures global IPv6 traffic too (preventing IPv6 leaks
+                # from browsers using built-in DoH over cellular en7 or IPv6 Wi-Fi).
+                "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
+                # 4064 = Apple's page-aligned utun headroom (4096 - 32): ~2.7x fewer TUN syscalls and
+                # packet copies per MB than 1500 while outbound kernel sockets keep each link's PMTU.
+                "mtu": 4064,
                 "auto_route": True,
                 "strict_route": False,
                 "route_exclude_address": list(dict.fromkeys(pinned_cidrs(settings) + LOCAL_TUN_EXCLUDES)),
+                # gvisor is required on macOS: system/mixed TCP NAT resets connections on Darwin
+                # utun with strict_route=False (2026-12-09: curl 35 Connection reset by peer).
+                # Raising MTU to 4064 above cuts gVisor packet/syscall overhead ~2.7x safely.
                 "stack": "gvisor",
             }
         ],
@@ -1397,13 +1626,22 @@ def build_config(
         "proton_bind": proton_bind,
         "selectors": selectors,
         # Anything here differs -> sing-box must reload; everything else is switched live.
-        "shape": f"wifi={wifi_dev} cell={cell_dev} proton={proton_bind} dns={general_dns}",
+        "shape": (
+            f"wifi={wifi_dev} cell={cell_dev} proton={proton_bind} dns={general_dns}"
+            + (f" authdns={proton_auth_dns}" if proton_auth_dns != general_dns else "")
+        ),
         "phone_dns": phone_dns,
         "cell_up": cell_up,
+        "cell_alive": cell_alive,
         "wifi_phone": wifi_phone,
+        "wifi_phone_alive": wifi_phone_alive,
         "phone_no_data": phone_no_data,
         "phone_not_5g": phone_not_5g,
         "proton_dev": proton_dev,
+        "proton_no_data": proton_no_data,
+        "proton_hold": proton_hold,
+        "proton_scope": proton_scope,
+        "proton_killswitch": settings.get("proton_killswitch", "auto"),
         "routes": routes,
         "dns_path": dns_path,
         "categories": cats,
@@ -1423,13 +1661,19 @@ def write_and_check_config(
     wifi_phone: bool | None = None,
     phone_no_data: bool = False,
     phone_not_5g: bool = False,
+    cell_alive: bool | None = None,
+    wifi_phone_alive: bool = False,
+    proton_no_data: bool = False,
+    proton_hold: bool = False,
 ) -> tuple[bool, str, dict]:
     """Writes the config only if sing-box accepts it, so a reload never picks up a broken file.
     meta["config_changed"] says whether the file differs from the one it replaced."""
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     cfg, meta = build_config(settings, use_phone_local=use_phone_local, cell_up=cell_up, proton_dev=proton_dev,
                              dns_path=dns_path, proton_iface=proton_iface, wifi_phone=wifi_phone,
-                             phone_no_data=phone_no_data, phone_not_5g=phone_not_5g)
+                             phone_no_data=phone_no_data, phone_not_5g=phone_not_5g, cell_alive=cell_alive,
+                             wifi_phone_alive=wifi_phone_alive, proton_no_data=proton_no_data,
+                             proton_hold=proton_hold)
     text = json.dumps(cfg, indent=2) + "\n"
     try:
         meta["config_changed"] = CONFIG_PATH.read_text() != text
@@ -1662,20 +1906,42 @@ def phone_connections(port: int = 9090) -> list[dict] | None:
     return [c for c in data.get("connections") or [] if "cellular-out" in (c.get("chains") or [])]
 
 
-def close_phone_connections(port: int = 9090, ids: list[str] | None = None) -> int:
+def close_phone_connections(port: int = 9090, ids: list[str] | None = None,
+                            exclude_chains: tuple[str, ...] = ()) -> int:
     """Closes the connections that go over the phone (all of them, or just `ids`); returns how many."""
     if ids is None:
-        ids = [c["id"] for c in phone_connections(port) or [] if c.get("id")]
+        ids = [
+            c["id"] for c in phone_connections(port) or []
+            if c.get("id") and not any(ch in (c.get("chains") or ()) for ch in exclude_chains)
+        ]
+    return sum(clash_close(i, port=port) for i in ids)
+
+
+def proton_connections(port: int = 9090) -> list[dict] | None:
+    """sing-box's connections that go out over Proton VPN (proton-out), or None if the API didn't answer."""
+    data = clash_get("/connections", port=port)
+    if data is None:
+        return None
+    return [c for c in data.get("connections") or [] if "proton-out" in (c.get("chains") or [])]
+
+
+def close_proton_connections(port: int = 9090, ids: list[str] | None = None) -> int:
+    """Closes the connections that go over Proton VPN (e.g. after a server/utun switch)."""
+    if ids is None:
+        ids = [c["id"] for c in proton_connections(port) or [] if c.get("id")]
     return sum(clash_close(i, port=port) for i in ids)
 
 
 # Steam keeps its download, upload and control connections open across silent carrier hiccups or when
 # the phone's address changes. Closing dead/stalled ones lets Steam open fresh sockets and resume
 # downloading or uploading instead of sitting at 0 until Steam's 60-180 s timeouts or a restart.
-STALL_SECS = 30                  # a transfer or unreplied connection with no progress for this long is stuck
-STALL_HANDSHAKE_SECS = 15        # when nothing is moving, a zero-reply handshake is stuck sooner
+STALL_SECS = 30                  # a fully stalled transfer or unreplied control/request socket is stuck after this
+STALL_PARTIAL_SECS = 45          # while other transfers move, give pooled >= 1 MB sockets longer (Steam keeps keep-alives 61 s)
+STALL_HANDSHAKE_SECS = 15        # when nothing moved for STALL_MOVING_GRACE, a zero-reply handshake is stuck sooner
 STALL_PARTIAL_HANDSHAKE_SECS = 30  # while other transfers saturate the phone, slow TLS handshakes get longer
+STALL_MOVING_GRACE = 15          # 5-14 s 5G radio jitter or Steam disk-staging pauses are not a full stall
 STALL_MIN_BYTES = 1 << 20        # 1 MB: any download or upload this big counts as a transfer
+STALL_UNREPLIED_MIN_UP = 128     # ignore tiny HTTP/2 WINDOW_UPDATE/SETTINGS ACK or TLS close_notify frames
 STALL_UNREPLIED_MAX_UP = 16 << 10  # 16 KB: small unreplied RPCs/heartbeats (never an active bulk upload)
 STALL_GAP = 60                   # full-stall closes at most this often, so a dead phone isn't hammered
 STALL_PARTIAL_GAP = 60           # partial closes (while other transfers still move) at most this often
@@ -1683,7 +1949,6 @@ STALL_PARTIAL_GAP = 60           # partial closes (while other transfers still m
 STEAM_TRANSFER_HOSTS = (
     "steamcontent.com",
     "steampipe.akamaized.net",
-    "steamusercontent.com",
     "ugc.steampowered.com",
 )
 STEAM_CONTROL_HOSTS = ("steamserver.net",)
@@ -1753,7 +2018,7 @@ class StallWatch:
                 return False  # long-lived CM WebSocket: never killed for being idle, only if unreplied
             return down >= STALL_MIN_BYTES or up >= STALL_MIN_BYTES
 
-        moving = any(now - rec[2] < 5 for rec in seen.values() if is_transfer(rec))
+        moving = any(now - rec[2] < STALL_MOVING_GRACE for rec in seen.values() if is_transfer(rec))
         handshake_secs = STALL_PARTIAL_HANDSHAKE_SECS if moving else STALL_HANDSHAKE_SECS
 
         def is_stuck(rec: tuple) -> bool:
@@ -1762,14 +2027,22 @@ class StallWatch:
             if down == 0 and up > 0 and unreplied is not None and now - unreplied >= handshake_secs:
                 return True
             # 2. Active download, upload, or Steam CDN/Cloud transfer stopped moving in both directions.
-            #    While other transfers still move, leave quiet < 1 MB keep-alive sockets alone (they
-            #    only go if they have an unreplied request or when the whole transfer stalls).
-            if is_transfer(rec) and now - moved_at >= STALL_SECS:
-                if not moving or down >= STALL_MIN_BYTES or up >= STALL_MIN_BYTES:
-                    return True
-            # 3. Half-dead control/RPC connection: small requests/heartbeats go out, zero bytes come back.
+            #    While other transfers still move, leave quiet < 1 MB keep-alives alone and give
+            #    pooled >= 1 MB sockets STALL_PARTIAL_SECS (45 s) unless they have an unreplied
+            #    request, so we don't kill Steam's 61 s keep-alive pool and trigger CDN demotions.
+            if is_transfer(rec):
+                idle_limit = (
+                    STALL_PARTIAL_SECS
+                    if moving and (unreplied is None or up - up_at_down < STALL_UNREPLIED_MIN_UP)
+                    else STALL_SECS
+                )
+                if now - moved_at >= idle_limit:
+                    if not moving or down >= STALL_MIN_BYTES or up >= STALL_MIN_BYTES:
+                        return True
+            # 3. Half-dead control/RPC connection: meaningful requests/heartbeats go out (>= 128 B,
+            #    ignoring tiny HTTP/2 control/TLS close_notify frames), zero bytes come back.
             if (down > 0 and unreplied is not None
-                    and 0 < up - up_at_down < STALL_UNREPLIED_MAX_UP
+                    and STALL_UNREPLIED_MIN_UP <= up - up_at_down < STALL_UNREPLIED_MAX_UP
                     and now - unreplied >= STALL_SECS):
                 return True
             return False
@@ -1784,10 +2057,10 @@ class StallWatch:
         else:
             if self.last_full_close is not None and now - self.last_full_close < STALL_GAP:
                 return []
-            # The whole transfer stopped: close all stuck connections plus any other idle transfer
-            # connections so downloads and uploads start afresh together.
+            # The whole transfer stopped (no progress on any transfer for >= STALL_MOVING_GRACE):
+            # close stuck connections plus any other transfer connections also idle that long.
             stuck = [cid for cid, rec in seen.items()
-                     if is_stuck(rec) or (is_transfer(rec) and now - rec[2] >= 5)]
+                     if is_stuck(rec) or (is_transfer(rec) and now - rec[2] >= STALL_MOVING_GRACE)]
             self.last_full_close = now
         for cid in stuck:
             self.seen.pop(cid, None)
@@ -1972,7 +2245,7 @@ def nextdns_app_status() -> str:
     return first or "Unknown"
 
 
-def test_udp_dns(iface: str, ip: str, host: str = "dns.nextdns.io") -> tuple[bool, str]:
+def test_udp_dns(iface: str, ip: str, host: str = "captive.apple.com") -> tuple[bool, str]:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(2.5)
     try:
@@ -2248,6 +2521,8 @@ LOG_NOISE = (
     "connection download closed",
     "connection upload closed",
     "no such network interface",
+    "failed to search process",
+    "outbound/direct[hold-out]",
 )
 
 
@@ -2619,6 +2894,14 @@ class SophosLearner:
         handshake over Wi-Fi, which shows the name to the Wi-Fi's firewall."""
         lists = (
             DEFAULT_STEAM_DOMAINS,
+            STEAM_DOWNLOAD_DOMAINS,
+            STEAM_INTERACTIVE_DOMAINS,
+            XBOX_LIVE_DOMAINS,
+            ENGINE_DOMAINS,
+            PROTON_AUTH_DOMAINS,
+            CAPTIVE_DOMAINS,
+            LOCAL_DOMAINS,
+            NOT_GAME_HOSTS,
             settings.get("extra_domain_suffixes", []),
             settings.get("wifi_domain_suffixes", []),
             [d for c in enabled_categories(settings) for d in CATEGORY_DOMAINS[c]],
@@ -2627,6 +2910,8 @@ class SophosLearner:
         )
         names = [n for n in (key, host) if n]
         if any(n == d or n.endswith("." + d) for n in names for lst in lists for d in lst):
+            return True
+        if any(re.search(rx, n) for n in names for rx in STEAM_CLOUD_REGEX):
             return True
         paths = enabled_ruleset_paths(settings)
         return any(self.rulesets.matches(n, paths) for n in names)
@@ -2771,10 +3056,11 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def dns_through_tunnel_ok() -> bool:
+def dns_through_tunnel_ok(timeout: float = 4.0) -> bool:
     """Does a fresh (uncached) lookup through sing-box's own DNS work? Catches a stuck DoH link."""
     name = f"sn{secrets.token_hex(4)}.test.nextdns.io"
-    res = run(["/usr/bin/dig", "+short", "+time=4", "+tries=1", "@172.19.0.1", name, "A"], timeout=6.0)
+    secs = max(1, int(timeout))
+    res = run(["/usr/bin/dig", "+short", f"+time={secs}", "+tries=1", "@172.19.0.1", name, "A"], timeout=timeout + 2.0)
     return res.returncode == 0 and bool(re.search(r"\d+\.\d+\.\d+\.\d+", res.stdout or ""))
 
 
@@ -2906,11 +3192,17 @@ class LogTail:
 
 
 def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_phone: bool = False,
-             phone_no_data: bool = False, phone_not_5g: bool = False) -> str:
+             phone_no_data: bool = False, phone_not_5g: bool = False,
+             auth_cell_dev: str | None = None, proton_scope: str = "blocked",
+             proton_no_data: bool = False, proton_hold: bool = False) -> str:
     """The links in use, as the watcher compares them from one pass to the next."""
     return (f"cell={cell_dev or '-'} proton={proton_dev or '-'} dns={dns_path}" + (" wifi=phone" if wifi_phone else "")
             + (" phone=nodata" if phone_no_data and not cell_dev else "")
-            + (" phone=not5g" if phone_not_5g and not cell_dev and not wifi_phone else ""))
+            + (" phone=not5g" if phone_not_5g and not cell_dev and not wifi_phone else "")
+            + (f" auth={auth_cell_dev}" if auth_cell_dev and not cell_dev and not phone_no_data else "")
+            + (" proton=nodata" if proton_no_data and not proton_dev else "")
+            + (" proton=hold" if proton_hold and not proton_dev else "")
+            + (" scope=all" if proton_scope == "all" else ""))
 
 
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
@@ -2968,6 +3260,10 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     # until two good ones.
     no_data = bool(current.get("phone_no_data"))
     phone_bad = phone_good = 0
+    proton_no_data = bool(current.get("proton_no_data"))
+    proton_bad = proton_good = 0
+    proton_bytes_prev: tuple[str, int, int, float] | None = None
+    proton_scope = current.get("proton_scope", "all")
     pending, seen = None, 0
     dns_path = current.get("dns", "wifi")
     doh_fail = doh_ok_n = 0
@@ -2975,13 +3271,15 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     api_fail = tunnel_dns_fail = 0
 
     def choose_fallback() -> str:  # reads this pass's links and settings
+        if proton_scope == "all" and proton_dev:
+            return "proton"
         alt_ok = bool(wifi_ip) and not cell_up and not proton_dev and fallback_doh_ok(settings, wifi_dev)
         return dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev, alt_ok)
 
     learner = None
     phone_net: str | None = None
     net_seen = 0.0  # when the phone last reported its network (monotonic)
-    not_5g = False
+    not_5g = bool(current.get("phone_not_5g"))
     no_data_since = last_bounce = 0.0
     stall = StallWatch()
     phone_addr: frozenset[str] | None = None
@@ -3020,15 +3318,55 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         try:
             settings = load_settings()
             port = int(settings.get("clash_api_port", 9090))
+            proton_scope = settings.get("proton_scope", "all")
             wifi_dev, cell_dev, cell_label = detect_interfaces(settings)
             cell_up = cell_link_up(cell_dev)
-            proton_dev = detect_proton() if settings.get("proton", "auto") != "off" else None
+            proton_raw = detect_proton() if settings.get("proton", "auto") != "off" else None
             last_wifi_ip, wifi_ip = wifi_ip, iface_info(wifi_dev)["ipv4"]
             wifi_phone = bool(wifi_ip) and wifi_is_phone(wifi_dev, wifi_ip)
         except Exception as e:
             append_splitnet_log(f"watch: check failed: {e}")
             time.sleep(5)
             continue
+
+        # Proton VPN tunnel liveness: a reconnecting or stalled WireGuard/Stealth utun keeps its
+        # 10.2.0.2 address even when zero packets pass through it. Two failed probes (~15 s apart)
+        # fail over all Proton routes (including general-via and proton-auth-via) until two good
+        # probes confirm traffic flows again; sustained incoming bytes skip probing.
+        if not proton_raw:
+            proton_no_data, proton_bad, proton_good = False, 0, 0
+            proton_bytes_prev = None
+        elif proton_no_data or (tick % 5 == 4 and f"proton={proton_raw}" in applied):
+            now_p = time.monotonic()
+            p_rx, p_tx = net_bytes().get(proton_raw, (0, 0))
+            p_rx_flowing = p_flowing = False
+            if proton_bytes_prev and proton_bytes_prev[0] == proton_raw:
+                dt_p = max(now_p - proton_bytes_prev[3], 1.0)
+                p_rx_d = max(0, p_rx - proton_bytes_prev[1])
+                p_tx_d = max(0, p_tx - proton_bytes_prev[2])
+                p_rx_flowing = (p_rx_d / dt_p) >= PHONE_FLOWING_BYTES_PER_SEC
+                p_flowing = ((p_rx_d + p_tx_d) / dt_p) >= PHONE_FLOWING_BYTES_PER_SEC
+            proton_bytes_prev = (proton_raw, p_rx, p_tx, now_p)
+            if (not proton_no_data and p_rx_flowing) or tcp_connects(
+                proton_raw, timeout=2.0 if proton_no_data else 3.0, http_check=proton_no_data or not p_flowing
+            ):
+                proton_bad, proton_good = 0, proton_good + 1
+            else:
+                proton_bad, proton_good = proton_bad + 1, 0
+            if not proton_no_data and proton_bad >= 2:
+                proton_no_data = True
+                append_splitnet_log(PROTON_NO_DATA.format(dev=proton_raw))
+            elif proton_no_data and proton_good >= 2:
+                proton_no_data = False
+                append_splitnet_log(f"Proton VPN ({proton_raw}) traffic is getting through again")
+        proton_dev = proton_raw if not proton_no_data else None
+        proton_expected = bool(
+            not proton_raw and settings.get("proton", "auto") != "off" and proton_scope == "all"
+            and proton_app_expects_vpn()
+        )
+        proton_hold = proton_should_hold(
+            settings, proton_dev, proton_no_data=proton_no_data, proton_expected=proton_expected
+        )
 
         # The phone's network (5G or LTE), about once a minute while it's connected (every ~15 s with
         # steam_5g_only on): each change goes in the log, so status can tell which network the phone
@@ -3045,7 +3383,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         net = net_feed.poll() if net_feed is not None else None
         if not (cell_up or wifi_phone):
             net = None
-        elif net is None and tick % (5 if five_g_only else 20) == 2:
+        elif net is None and ((tick == 1 and not_5g) or tick % (5 if five_g_only else 20) == 2):
             net = phone_network("3m" if phone_net else "1h")
         if net:
             net_seen = time.monotonic()
@@ -3063,16 +3401,22 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         # dropped), but once it is dead it's checked every pass: Steam got the phone back ~30 s after
         # its data had (2026-12-08, 17 drops in a day). A short timeout keeps a dead phone from
         # holding up the rest of the pass.
-        elif no_data or (tick % 5 == 3 and f"cell={cell_dev}" in applied):
+        elif no_data or (tick % 5 == 3 and (f"cell={cell_dev}" in applied or f"auth={cell_dev}" in applied)):
             now_b = time.monotonic()
             rx_b, tx_b = net_bytes().get(cell_dev, (0, 0))
-            cell_flowing = False
+            rx_flowing = cell_flowing = False
             if cell_bytes_prev and cell_bytes_prev[0] == cell_dev:
                 dt_b = max(now_b - cell_bytes_prev[3], 1.0)
-                moved_b = max(0, rx_b - cell_bytes_prev[1]) + max(0, tx_b - cell_bytes_prev[2])
-                cell_flowing = (moved_b / dt_b) >= PHONE_FLOWING_BYTES_PER_SEC
+                rx_delta = max(0, rx_b - cell_bytes_prev[1])
+                tx_delta = max(0, tx_b - cell_bytes_prev[2])
+                rx_flowing = (rx_delta / dt_b) >= PHONE_FLOWING_BYTES_PER_SEC
+                cell_flowing = ((rx_delta + tx_delta) / dt_b) >= PHONE_FLOWING_BYTES_PER_SEC
             cell_bytes_prev = (cell_dev, rx_b, tx_b, now_b)
-            if tcp_connects(cell_dev, timeout=2.0 if no_data else 4.0, http_check=no_data or not cell_flowing):
+            # Active incoming bytes (>= 128 KB/s sustained) already prove mobile data is alive:
+            # skip probing so we neither contend with Steam nor false-trip PHONE_NO_DATA under 5G load.
+            if (not no_data and rx_flowing) or tcp_connects(
+                cell_dev, timeout=2.0 if no_data else 4.0, http_check=no_data or not cell_flowing
+            ):
                 phone_bad, phone_good = 0, phone_good + 1
             else:
                 phone_bad, phone_good = phone_bad + 1, 0
@@ -3103,8 +3447,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                                     f"turned {svc} off and on")
 
         # Steam on 5G only (steam_5g_only): while the phone says it's on anything else, it counts as
-        # gone, so Steam waits (live, no restart) and other traffic uses Proton or the Wi-Fi. A
-        # network not heard of for PHONE_NET_FRESH (Bluetooth off) doesn't hold Steam back.
+        # gone for Steam/bulk traffic (live, no restart), while lightweight Proton VPN auth can still
+        # use the phone link (cell_alive). A network not heard of for PHONE_NET_FRESH (Bluetooth off)
+        # doesn't hold Steam back.
         was_not_5g = not_5g
         not_5g = bool(five_g_only and (cell_up or wifi_phone) and phone_net and not phone_net.startswith("5G")
                       and time.monotonic() - net_seen < PHONE_NET_FRESH)
@@ -3114,6 +3459,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             elif cell_up or wifi_phone:
                 append_splitnet_log(f"Steam only on 5G: the phone is on {phone_net or 'an unknown network'}; "
                                     "Steam may use it again")
+        cell_alive = cell_up
+        wifi_phone_alive = wifi_phone
         if not_5g:
             cell_up = wifi_phone = False
 
@@ -3134,7 +3481,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 phone_addr = addrs
             conns = phone_connections(port)
             if conns is not None:
-                stuck = stall.step(conns, time.monotonic())
+                # Spare Proton VPN's lightweight auth/API sockets from Steam's bulk stall killer.
+                steam_conns = [c for c in conns if "proton-auth-via" not in (c.get("chains") or ())]
+                stuck = stall.step(steam_conns, time.monotonic())
                 n = close_phone_connections(port, stuck) if stuck else 0
                 if n:
                     append_splitnet_log(f"A transfer over the phone stopped moving; closed {n} stuck "
@@ -3210,7 +3559,18 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         # it. While on a fallback, a better choice (the phone or Proton back, the encrypted fallback
         # answering again) or a worse one (it stopped answering) is taken once it has been the
         # choice twice in a row, so one dropped probe doesn't reload sing-box.
-        if tick % 5 == 0 and any_link:
+        # When everyday traffic is routed via Proton (proton_scope="all" and proton_dev is healthy),
+        # everyday DNS already goes through Proton (dns-via -> proton-out), so a Wi-Fi NextDNS blip
+        # must not yank DNS off Proton onto the phone.
+        if proton_scope == "all" and proton_dev:
+            doh_fail = 0
+            if dns_path != "wifi":
+                # Everyday DNS goes through Proton (dns-via -> proton-out) whenever dns_path == "wifi"
+                # and proton_scope == "all"; drop any stale Wi-Fi/cellular/DHCP fallback immediately
+                # so lookups never linger on plaintext campus DHCP DNS after Proton connects.
+                dns_path, fallback_vote, doh_ok_n = "wifi", None, 0
+                append_splitnet_log("Proton VPN is up; DNS moved back to NextDNS over Proton")
+        elif tick % 5 == 0 and any_link:
             if wifi_ip and wifi_doh_ok(settings, wifi_dev):
                 doh_fail, doh_ok_n = 0, doh_ok_n + 1
             else:
@@ -3241,44 +3601,88 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             try:
                 if learner is None:
                     learner = SophosLearner()
-                alts = ([cell_dev] if cell_up else []) + ([proton_dev] if proton_dev else [])
-                learner.step(settings, wifi_dev, alts)
+                if proton_scope == "all":
+                    # Everyday traffic is configured for Proton: never send TLS SNI probes over
+                    # campus Wi-Fi — neither while Proton is connected nor during a disconnect/stall.
+                    # Still advance the log offset so lookups don't pile up if scope switches later.
+                    learner.new_lookups()
+                else:
+                    alts = ([proton_dev] if proton_dev else []) + ([cell_dev] if cell_up else [])
+                    learner.step(settings, wifi_dev, alts)
             except Exception as e:
                 append_splitnet_log(f"watch: learning step failed: {e}")
 
-        want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data, not_5g)
+        auth_cell = cell_dev if (cell_alive and not cell_up) else None
+        want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
+                        auth_cell_dev=auth_cell, proton_scope=proton_scope, proton_no_data=proton_no_data,
+                        proton_hold=proton_hold)
         if want == applied and not force_reload:
             pending, seen = None, 0
             time.sleep(3)
             continue
         # A link that went away is acted on at once (its connections are failing right now);
-        # a link that appeared must look the same twice and pass an internet check first.
+        # returning to 5G, toggling everyday-traffic scope/kill-switch, or Proton switching utuns also acts at once.
         lost = ((not cell_up and "cell=-" not in applied) or (not proton_dev and "proton=-" not in applied)
-                or (not wifi_phone and "wifi=phone" in applied))
+                or (not wifi_phone and "wifi=phone" in applied)
+                or (not cell_alive and "auth=" in applied))
+        back_on_5g = bool(was_not_5g and not not_5g and (cell_up or wifi_phone))
+        scope_changed = ("scope=all" in want) != ("scope=all" in applied)
+        hold_changed = ("proton=hold" in want) != ("proton=hold" in applied)
+        proton_switched = bool(proton_dev and "proton=-" not in applied and f"proton={proton_dev}" not in applied)
         if want != pending:
             pending, seen = want, 1
         else:
             seen += 1
-        if seen < 2 and not lost and not force_reload:
+        if (seen < 2 and not lost and not back_on_5g and not scope_changed and not hold_changed
+                and not proton_switched and not force_reload):
             time.sleep(3)
             continue
         c_ip = "-"
-        if cell_up and f"cell={cell_dev}" not in applied:
+        need_cell_check = bool(
+            cell_dev and (
+                (cell_up and f"cell={cell_dev}" not in applied)
+                or (cell_alive and f"cell={cell_dev}" not in applied and f"auth={cell_dev}" not in applied)
+            )
+        )
+        if need_cell_check:
             c_ok, c_ip = phone_internet(cell_dev, timeout=6)
             if not c_ok:
                 # Link is up but nothing gets through (hotspot still coming up, or no signal): Steam
                 # and games wait until the checks above see the phone's data working. Said in the
                 # log, or the next "getting through again" follows another with nothing between.
                 append_splitnet_log(PHONE_NO_DATA.format(dev=cell_dev) + f" (the full check: {curl_failure(c_ip)})")
-                cell_up, no_data, phone_bad, phone_good = False, True, 0, 0
-                want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data, not_5g)
+                cell_up, cell_alive, no_data, phone_bad, phone_good = False, False, True, 0, 0
+                if not wifi_phone_alive:
+                    not_5g = False
+                want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
+                                proton_scope=proton_scope, proton_no_data=proton_no_data,
+                                proton_hold=proton_hold)
+                if want == applied and not force_reload:
+                    pending, seen = None, 0
+                    time.sleep(5)
+                    continue
+        need_proton_check = bool(proton_dev and f"proton={proton_dev}" not in applied)
+        if need_proton_check:
+            if not tcp_connects(proton_dev, timeout=3.0, http_check=True):
+                append_splitnet_log(PROTON_NO_DATA.format(dev=proton_dev))
+                proton_dev, proton_no_data, proton_bad, proton_good = None, True, 0, 0
+                proton_hold = proton_should_hold(
+                    settings, None, proton_no_data=True, proton_expected=proton_expected
+                )
+                want = link_sig(
+                    cell_dev if cell_up else None, None, dns_path, wifi_phone, no_data, not_5g,
+                    auth_cell_dev=cell_dev if (cell_alive and not cell_up) else None,
+                    proton_scope=proton_scope, proton_no_data=proton_no_data,
+                    proton_hold=proton_hold,
+                )
                 if want == applied and not force_reload:
                     pending, seen = None, 0
                     time.sleep(5)
                     continue
         ok, msg, meta = write_and_check_config(
             settings, cell_up=cell_up, proton_dev=proton_dev, dns_path=dns_path, proton_iface=proton_bind,
-            wifi_phone=wifi_phone, phone_no_data=no_data, phone_not_5g=not_5g,
+            wifi_phone=wifi_phone, phone_no_data=no_data, phone_not_5g=not_5g, cell_alive=cell_alive,
+            wifi_phone_alive=wifi_phone_alive, proton_no_data=proton_no_data, proton_hold=proton_hold,
         )
         if not ok:
             append_splitnet_log(f"watch: config for [{want}] failed check: {msg}")
@@ -3296,10 +3700,20 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         cell_came_up = bool(cell_up and cell_dev and f"cell={cell_dev}" not in applied)
         if cell_came_up and not force_reload and meta["shape"] == shape:
             # Flush any leftover cellular-out connections right before opening steam-via back onto
-            # the phone, so no stale socket survives and no brand-new Steam socket is raced.
-            n = close_phone_connections(port)
+            # the phone, so no stale socket survives and no brand-new Steam socket is raced. When
+            # returning from LTE on the same live link (auth=<dev>), spare active Proton auth sockets.
+            n = (close_phone_connections(port, exclude_chains=("proton-auth-via",))
+                 if f"auth={cell_dev}" in applied else close_phone_connections(port))
             if n:
                 append_splitnet_log(f"Closed {n} leftover connections on the phone, so Steam reconnects on its own")
+        proton_came_up = bool(proton_dev and f"proton={proton_dev}" not in applied)
+        if proton_came_up and not force_reload and meta["shape"] == shape:
+            # If Proton switched servers/utun between ticks (e.g. utun13 -> utun14) with the same
+            # 10.2.0.2 address, selectors still point at proton-out so sing-box won't interrupt stale
+            # sockets on its own: close them so apps reconnect over the new tunnel immediately.
+            n = close_proton_connections(port)
+            if n:
+                append_splitnet_log(f"Closed {n} leftover connections on Proton, so apps reconnect cleanly")
         if force_reload or meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
             why = ("Wi-Fi's address changed and the config with it" if force_reload
                    else f"links changed [{want}] onto new interfaces ({shape} -> {meta['shape']})"
@@ -3313,11 +3727,20 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             phone_addr = phone_addresses(cell_dev) or None
         elif not cell_up:
             phone_addr = None
+        if scope_changed:
+            # Switching proton_scope changes whether DEFAULT_WIFI_PINNED_CIDRS (Anthropic) are
+            # pinned to raw Wi-Fi: update kernel routes immediately.
+            try:
+                pin_wifi_routes(settings, wifi_dev)
+            except Exception as e:
+                append_splitnet_log(f"watch: updating pinned Wi-Fi routes failed: {e}")
         write_mode(state_record(meta, want))
         what = "Wi-Fi address changed" if want == applied else "links changed"
+        gen_note = (f", everyday via {meta['routes'].get('general')}"
+                    if meta["routes"].get("general") and (proton_scope == "all" or scope_changed or hold_changed) else "")
         append_splitnet_log(
             f"{what} [{want}], {how}: Steam and games via {steam_route_label(meta)}, "
-            f"blocked sites via {meta['routes']['blocked']}"
+            f"blocked sites via {meta['routes']['blocked']}{gen_note}"
             + ("" if c_ip == "-" else f" (cellular IP {c_ip})" if is_ip(c_ip) else f" (cellular {c_ip})")
         )
         applied, pending, seen, force_reload = want, None, 0, False
@@ -3338,15 +3761,23 @@ def state_record(meta: dict, sig: str) -> dict:
     return {
         "sig": sig,
         "cell": meta["cell_dev"] if meta.get("cell_up") else None,
+        "cell_alive": bool(meta.get("cell_alive")),
         "wifi_phone": bool(meta.get("wifi_phone")),
+        "wifi_phone_alive": bool(meta.get("wifi_phone_alive")),
         "phone_no_data": bool(meta.get("phone_no_data")),
         "phone_not_5g": bool(meta.get("phone_not_5g")),
         "cell_label": meta.get("cell_label"),
         "proton": meta.get("proton_dev"),
+        "proton_no_data": bool(meta.get("proton_no_data")),
+        "proton_hold": bool(meta.get("proton_hold")),
+        "proton_scope": meta.get("proton_scope", "all"),
+        "proton_killswitch": meta.get("proton_killswitch", "auto"),
         "dns": meta.get("dns_path", "wifi"),
         "steam": meta["routes"]["steam"],
         "engines": meta["routes"].get("engines"),
         "games_online": meta["routes"].get("games_online"),
+        "general": meta["routes"].get("general"),
+        "proton_auth": meta["routes"].get("proton_auth"),
         "blocked": meta["routes"]["blocked"],
         "categories": meta.get("categories", []),
         "shape": meta.get("shape", ""),
@@ -3388,6 +3819,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         cell_note = f"Cellular ({meta['cell_label']} / {cell_dev}) is inactive"
     elif not has_ifscope_default(cell_dev):
         cell_note = f"Cellular ({cell_dev}) has no scoped default route yet"
+    usb_cell_ready = not cell_note
+    wifi_hotspot_ready = bool(meta.get("wifi_phone"))
 
     w_ok, w_ip = wifi_preflight(wifi_dev)
     if not w_ok:
@@ -3395,13 +3828,52 @@ def cmd_start(args: argparse.Namespace) -> int:
         return 1
     c_ok, c_ip = False, "inactive"
     no_data = False
-    if not cell_note:
+    not_5g = False
+    if settings.get("steam_5g_only") and (usb_cell_ready or wifi_hotspot_ready):
+        net = phone_network("15m")
+        if net and not net["type"].startswith("5G"):
+            not_5g = True
+            cell_note = f"The phone is on {net['type']} (Steam only on 5G is on)"
+    if usb_cell_ready:
+        # Verify the phone link actually passes traffic even on LTE so Proton VPN auth never routes
+        # onto a dead cellular link at startup.
         c_ok, c_ip = phone_internet(cell_dev, timeout=4)
         if not c_ok:
-            cell_note, no_data = PHONE_NO_DATA.format(dev=cell_dev), True
-    if cell_note:
-        # Start anyway: Steam and games stay offline until the watcher sees the phone (or its data) back.
-        ok, msg, meta = write_and_check_config(settings, cell_up=False, phone_no_data=no_data)
+            no_data = True
+            if not (not_5g and wifi_hotspot_ready):
+                not_5g = False
+                cell_note = PHONE_NO_DATA.format(dev=cell_dev)
+    proton_dev_start = meta.get("proton_dev")
+    proton_no_data = False
+    if proton_dev_start and not retry_once(
+        lambda d: tcp_connects(d, timeout=3.0, http_check=True), proton_dev_start, passed=bool
+    ):
+        proton_no_data = True
+        print(c(PROTON_NO_DATA.format(dev=proton_dev_start) + ".", YELLOW))
+    effective_proton_start = None if proton_no_data else proton_dev_start
+    proton_expected_start = bool(
+        not proton_dev_start and settings.get("proton", "auto") != "off"
+        and settings.get("proton_scope", "all") == "all" and proton_app_expects_vpn()
+    )
+    proton_hold = proton_should_hold(
+        settings, effective_proton_start, proton_no_data=proton_no_data, proton_expected=proton_expected_start
+    )
+    need_rebuild = bool((cell_note and meta.get("cell_up")) or no_data or not_5g or proton_no_data or proton_hold)
+    if need_rebuild:
+        # Start anyway: Steam downloads wait for the phone (or 5G), and a stalled/reconnecting Proton
+        # tunnel either holds everyday traffic (kill-switch) or falls back cleanly instead of breaking start.
+        ok, msg, meta = write_and_check_config(
+            settings,
+            cell_up=False if cell_note else bool(meta.get("cell_up")),
+            proton_dev=effective_proton_start,
+            wifi_phone=(False if not_5g else None) if cell_note else bool(meta.get("wifi_phone")),
+            phone_no_data=no_data,
+            phone_not_5g=not_5g,
+            cell_alive=bool(not_5g and usb_cell_ready and not no_data) if cell_note else bool(meta.get("cell_alive")),
+            wifi_phone_alive=bool(not_5g and wifi_hotspot_ready) if cell_note else bool(meta.get("wifi_phone_alive")),
+            proton_no_data=proton_no_data,
+            proton_hold=proton_hold,
+        )
         if not ok:
             print(c(f"Config check failed: {msg}", RED))
             return 1
@@ -3431,13 +3903,24 @@ def cmd_start(args: argparse.Namespace) -> int:
             print(c(f"Took {', '.join(fixed)} out of Internet Sharing so the phone keeps its own internet.", YELLOW))
     except Exception as e:
         append_splitnet_log(f"Internet Sharing check failed: {e}")
-    refresh_rulesets()
+    updated_rules = refresh_rulesets()
 
-    ok, msg, meta = write_and_check_config(settings, cell_up=bool(meta.get("cell_up")),
-                                           phone_no_data=bool(meta.get("phone_no_data")))
-    if not ok:
-        print(c(f"Config check failed: {msg}", RED))
-        return 1
+    if updated_rules or not CONFIG_PATH.exists():
+        ok, msg, meta = write_and_check_config(
+            settings,
+            cell_up=bool(meta.get("cell_up")),
+            proton_dev=None if proton_no_data else meta.get("proton_dev"),
+            wifi_phone=bool(meta.get("wifi_phone")),
+            phone_no_data=bool(meta.get("phone_no_data")),
+            phone_not_5g=bool(meta.get("phone_not_5g")),
+            cell_alive=bool(meta.get("cell_alive")),
+            wifi_phone_alive=bool(meta.get("wifi_phone_alive")),
+            proton_no_data=proton_no_data,
+            proton_hold=proton_hold,
+        )
+        if not ok:
+            print(c(f"Config check failed: {msg}", RED))
+            return 1
     for entry in settings.get("wifi_pinned_cidrs_ignored", []):
         append_splitnet_log(f"wifi_pinned_cidrs: ignoring {entry}")
         print(c(f"wifi_pinned_cidrs: ignoring {entry}", YELLOW))
@@ -3491,7 +3974,12 @@ def cmd_start(args: argparse.Namespace) -> int:
     except Exception as e:
         append_splitnet_log(f"pinning Wi-Fi routes failed: {e}")
 
-    # Register session-scoped macOS DNS resolver (172.19.0.2 -> utun19 -> sing-box hijack-dns).
+    # Warm sing-box's NextDNS HTTP/2 pool with a single lookup BEFORE splitnet-dns advertises
+    # 172.19.0.1 to mDNSResponder: otherwise macOS's startup burst of ~80 concurrent lookups hits
+    # a cold DoH transport and opens dozens of parallel TLS handshakes at once (500-700 ms stalls).
+    dns_through_tunnel_ok(timeout=2.0)
+
+    # Register session-scoped macOS DNS resolver (172.19.0.1 -> utun19 -> sing-box hijack-dns).
     # Because splitnet-dns opens SCDynamicStore with kSCDynamicStoreUseSessionKeys, macOS configd
     # removes the resolver automatically if sing-box or splitnet-dns ever exits or crashes.
     if DNS_KEEPER_BIN.exists() and not DNS_KEEPER_BIN.is_symlink():
@@ -3523,9 +4011,23 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not dns_registered:
             append_splitnet_log("Warning: splitnet-dns did not register State:/Network/Service/SplitNet/DNS")
 
-    # Watch the links: the phone (Steam and games), Proton (blocked sites), NextDNS, Internet Sharing.
-    sig = link_sig(cell_dev if meta.get("cell_up") else None, meta.get("proton_dev"), "wifi", bool(meta.get("wifi_phone")),
-                   bool(meta.get("phone_no_data")))
+    # Flush macOS DNS cache immediately once 172.19.0.1 is registered (before launching cell-watch)
+    # so NextDNS.app's old resolver isn't reused and fewer in-flight startup lookups are interrupted.
+    flush_system_dns()
+
+    # Watch the links: the phone (Steam downloads), Proton (everyday + game services), NextDNS, Internet Sharing.
+    sig = link_sig(
+        cell_dev if meta.get("cell_up") else None,
+        meta.get("proton_dev"),
+        "wifi",
+        bool(meta.get("wifi_phone")),
+        bool(meta.get("phone_no_data")),
+        bool(meta.get("phone_not_5g")),
+        auth_cell_dev=cell_dev if meta.get("cell_alive") and not meta.get("cell_up") else None,
+        proton_scope=settings.get("proton_scope", "all"),
+        proton_no_data=bool(meta.get("proton_no_data")),
+        proton_hold=bool(meta.get("proton_hold")),
+    )
     write_mode(state_record(meta, sig))
     with open(LOG_PATH, "a") as logf:
         watch_proc = subprocess.Popen(
@@ -3538,16 +4040,24 @@ def cmd_start(args: argparse.Namespace) -> int:
     WATCH_PID_PATH.write_text(f"{watch_proc.pid}\n")
     WATCH_PID_PATH.chmod(0o644)
 
-    # Flush macOS DNS cache so NextDNS.app's old resolver isn't reused after switching to utun19
-    flush_system_dns()
-
     # Post-start safety verification: Wi-Fi & NextDNS MUST still work!
+    # When kill-switch is actively holding everyday traffic (general == "none"), unbound HTTP goes
+    # to hold-out by design, so verify Wi-Fi directly and tunnel DNS via @172.19.0.1 instead of
+    # falsely rolling back into unprotected Wi-Fi.
     post_ip_ok, post_ip = False, ""
     nd_test: dict = {"ok": False, "error": "not run"}
+    general_held = (meta.get("routes") or {}).get("general") == "none"
     for attempt in range(3):
-        time.sleep(0.7 if attempt == 0 else 0.8)
-        post_ip_ok, post_ip = curl_check(IP_URL, timeout=5)
-        nd_test = test_nextdns_live(timeout=5)
+        time.sleep(0.3 if attempt == 0 else 0.8)
+        if general_held:
+            post_ip_ok, post_ip = curl_check(IP_URL, iface=wifi_dev, timeout=5)
+            if dns_through_tunnel_ok():
+                nd_test = {"ok": True, "data": {"protocol": "DOH", "server": "tunnel-held"}}
+            else:
+                nd_test = {"ok": False, "error": "tunnel DNS lookup failed while held"}
+        else:
+            post_ip_ok, post_ip = curl_check(IP_URL, timeout=5)
+            nd_test = test_nextdns_live(timeout=5)
         if post_ip_ok and nd_test.get("ok"):
             break
 
@@ -3559,11 +4069,16 @@ def cmd_start(args: argparse.Namespace) -> int:
         _stop_internal()
         return 1
 
-    phone_route = meta.get("cell_up") or meta.get("wifi_phone")
-    steam_ok, steam_code = False, ("offline (waiting for the phone's mobile data)" if meta.get("phone_no_data")
-                                   else "offline (no phone)")
-    if phone_route:
+    steam_web_route = (meta.get("routes") or {}).get("games_online") not in (None, "none")
+    steam_ok, steam_code = False, (
+        "offline (waiting for the phone's mobile data)" if meta.get("phone_no_data")
+        else "offline (the phone isn't on 5G; Steam only on 5G is on)" if meta.get("phone_not_5g")
+        else "offline (no phone)"
+    )
+    if steam_web_route:
         steam_ok, steam_code = curl_check("https://store.steampowered.com", head_only=True, timeout=12)
+        if not steam_ok and str(c_ip).startswith("busy:") and is_busy_failure(steam_code):
+            steam_code = "link busy (check timed out)"
     cell_text = (c_ip if meta.get("cell_up") else
                  "none, Wi-Fi is the phone's hotspot" if meta.get("wifi_phone") else "down: " + cell_note)
     append_splitnet_log(f"Started cleanly (wifi={w_ip}, cell={cell_text}, steam={steam_code})")
@@ -3573,7 +4088,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         print(f"  Cellular ({cell_dev}): {c_ip} ({meta['cell_label']})")
     elif meta.get("wifi_phone"):
         print("  The Wi-Fi is the phone's hotspot: Steam and games use it.")
-    elif meta.get("phone_no_data"):
+    elif meta.get("phone_no_data") or meta.get("phone_not_5g"):
         print(c(f"  {cell_note}.", YELLOW))
     else:
         print(c(f"  {cell_note}.", YELLOW))
@@ -3581,8 +4096,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         print("  (Turn on Personal Hotspot; for USB, turn OFF 'Disable unless needed' in System Settings → Network → iPhone USB → Details.)")
     nd_data = nd_test.get("data", {})
     print(f"  NextDNS ({settings['nextdns_id'] or 'no profile'}): {nd_data.get('protocol')} via {nd_data.get('server')} (OK)")
-    if phone_route:
-        print(f"  Steam route:     HTTP {steam_code}" if steam_ok else f"  Steam check:     {steam_code}")
+    if steam_web_route:
+        via_note = " via Proton" if (meta.get("routes") or {}).get("games_online") == "proton" else ""
+        print(f"  Steam route:     HTTP {steam_code}{via_note}" if steam_ok else c(f"  Steam check:     {steam_code}", YELLOW))
     steam_chk = run(["pgrep", "-f", "steam_osx|Steam.AppBundle"])
     if steam_chk.returncode == 0 and steam_chk.stdout.strip():
         print("  Note: Steam is already running — quit (Cmd+Q) and reopen it if old connections stay on Wi-Fi.")
@@ -3818,6 +4334,15 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             cell_pre_rate >= BUSY_LINK_BYTES_PER_SEC
             or (cell_has_conns and cell_pre_rate >= PHONE_FLOWING_BYTES_PER_SEC)
         )
+        dns_mode_on_phone = bool(mode and mode.get("dns") not in (None, "wifi"))
+        # When the phone is actively downloading >= 1 MB/s (and DNS isn't relying on it), skip the
+        # 4 heavy HTTPS/TLS probes over en7 so periodic 30 s checks don't pile doomed handshakes
+        # onto a live Steam download; incoming MB/s already proves mobile data is flowing.
+        skip_cell_https = (
+            cell_stats["active"]
+            and cell_stats["rx_bps"] >= BUSY_LINK_BYTES_PER_SEC
+            and not dns_mode_on_phone
+        )
         cell_timeout = 4.0 if cell_pre_busy else 6.0
         steam_timeout = 5.0 if cell_pre_busy else 8.0
 
@@ -3826,7 +4351,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             # ~5 s instead of ~20 s and don't pile failing TLS handshakes onto a live download.
             return probe(*a) if cell_pre_busy else retry_once(probe, *a, passed=passed)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=11) as pool:
             f_wifi_ip = pool.submit(retry_once, curl_probe, IP_URL, wifi_dev, False, 3.5)
             f_wifi_ping = pool.submit(ping_probe, wifi_dev, "1.1.1.1", 4)
             f_wifi_dns = (pool.submit(retry_once, test_udp_dns, wifi_dev, dhcp_dns[0]) if dhcp_dns else None)
@@ -3838,31 +4363,36 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
                 False,
                 3.5,
             )
+            f_proton_ip = (pool.submit(retry_once, curl_probe, IP_URL, proton_dev, False, 4.0)
+                           if proton_dev else None)
             f_sys_nd = pool.submit(retry_once, test_nextdns_live, 4.0)
             if cell_stats["active"]:
-                f_cell_ip = pool.submit(cell_run, curl_probe, IP_URL, cell_dev, False, cell_timeout)
                 f_cell_ping = pool.submit(ping_probe, cell_dev, "1.1.1.1", 4)
-                f_cell_doh = pool.submit(
-                    cell_run,
-                    curl_probe,
-                    f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
-                    cell_dev,
-                    False,
-                    cell_timeout,
-                )
-                f_cell_nd_live = pool.submit(
-                    cell_run,
-                    test_nextdns_live,
-                    cell_timeout,
-                    cell_dev,
-                    settings["nextdns_id"],
-                )
-                f_st_cell = pool.submit(
-                    cell_run, curl_probe, "https://store.steampowered.com", cell_dev, True, steam_timeout,
-                    passed=steam_passed,
-                )
                 f_st_wifi = (pool.submit(curl_probe, "https://store.steampowered.com", wifi_dev, True, 3.5)
                              if steam_wifi_probe else None)
+                if skip_cell_https:
+                    f_cell_ip = f_cell_doh = f_cell_nd_live = f_st_cell = None
+                else:
+                    f_cell_ip = pool.submit(cell_run, curl_probe, IP_URL, cell_dev, False, cell_timeout)
+                    f_cell_doh = pool.submit(
+                        cell_run,
+                        curl_probe,
+                        f"https://dns.nextdns.io/{settings['nextdns_id']}?name=store.steampowered.com&type=A",
+                        cell_dev,
+                        False,
+                        cell_timeout,
+                    )
+                    f_cell_nd_live = pool.submit(
+                        cell_run,
+                        test_nextdns_live,
+                        cell_timeout,
+                        cell_dev,
+                        settings["nextdns_id"],
+                    )
+                    f_st_cell = pool.submit(
+                        cell_run, curl_probe, "https://store.steampowered.com", cell_dev, True, steam_timeout,
+                        passed=steam_passed,
+                    )
             else:
                 f_cell_ip = f_cell_ping = f_cell_doh = f_cell_nd_live = f_st_cell = f_st_wifi = None
 
@@ -3892,10 +4422,31 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
 
         wdoh_ok, wdoh_msg, wdoh_ms = f_wifi_doh.result()
         checks["wifi_nextdns"] = {"ok": wdoh_ok, "detail": "OK" if wdoh_ok else wdoh_msg, "latency_ms": wdoh_ms}
+        wifi_dns_standby = bool(
+            running and settings.get("proton_scope", "all") == "all"
+            and proton_dev and not (mode and mode.get("proton_no_data"))
+        )
         if not wdoh_ok:
-            issues.append(f"NextDNS DoH over Wi-Fi ({wifi_dev}) failed: {wdoh_msg}")
+            if wifi_dns_standby:
+                checks["wifi_nextdns"]["standby"] = True
+            else:
+                issues.append(f"NextDNS DoH over Wi-Fi ({wifi_dev}) failed: {wdoh_msg}")
 
-        if cell_stats["active"] and f_cell_ip is not None:
+        if cell_stats["active"] and skip_cell_https:
+            busy_note = f"Link busy (downloading {fmt_rate(cell_stats['rx_bps']).strip()})"
+            checks["cell_ip"] = {"ok": False, "busy": True, "detail": busy_note}
+            checks["cell_ping"] = f_cell_ping.result()
+            checks["cell_nextdns"] = {"ok": False, "busy": True, "standby": True, "detail": busy_note}
+            checks["cell_nextdns_live"] = {"ok": False, "busy": True, "standby": True, "detail": busy_note}
+            checks["steam_cell"] = {"ok": False, "busy": True, "detail": busy_note}
+            if f_st_wifi:
+                st_wifi_ok, st_wifi_code, st_wifi_ms = f_st_wifi.result()
+                checks["steam_wifi"] = {
+                    "blocked": not (st_wifi_ok and st_wifi_code in ("200", "301", "302")),
+                    "detail": f"HTTP {st_wifi_code}" if st_wifi_ok else st_wifi_code,
+                    "latency_ms": st_wifi_ms,
+                }
+        elif cell_stats["active"] and f_cell_ip is not None:
             c_ok, c_ip, c_ms = f_cell_ip.result()
             checks["cell_ip"] = {"ok": c_ok, "detail": c_ip, "latency_ms": c_ms}
             st_cell_ok, st_cell_code, st_cell_ms = f_st_cell.result()
@@ -3904,13 +4455,25 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
             if phone_dead and is_busy_failure(c_ip):
                 # If traffic is moving on a congested link (or Steam itself answered) and TCP
                 # connects, excuse all cellular checks as busy so Steam doesn't raise a false
-                # "Steam blocked" warning. If the phone is idle and Steam also failed, require a
-                # real HTTP reply so a half-dead 5G link still reports PHONE_NO_DATA.
+                # "Steam blocked" warning. If the phone is idle and Steam also failed, never call
+                # an idle link "Link busy" on a bare HTTP HEAD — verify a real HTTPS reply so a
+                # half-dead / TLS-stalled 5G link still reports PHONE_NO_DATA (2026-12-09 12:02).
                 cell_flowing = cell_rate >= PHONE_FLOWING_BYTES_PER_SEC or steam_ok
-                if tcp_connects(cell_dev, hosts=("1.1.1.1",), timeout=3.0, http_check=not cell_flowing):
-                    phone_dead = False
-                    checks["cell_ip"].update(busy=True, detail="Link busy, check timed out")
-                    cell_busy = True
+                if cell_flowing:
+                    if tcp_connects(cell_dev, hosts=("1.1.1.1",), timeout=3.0, http_check=False):
+                        phone_dead = False
+                        checks["cell_ip"].update(busy=True, detail="Link busy, check timed out")
+                        cell_busy = True
+                elif tcp_connects(cell_dev, hosts=("1.1.1.1",), timeout=3.0, http_check=True):
+                    c_ok2, c_ip2, c_ms2 = curl_probe(IP_URL, cell_dev, False, 4.0)
+                    if c_ok2:
+                        phone_dead = False
+                        checks["cell_ip"] = {"ok": True, "detail": c_ip2, "latency_ms": c_ms2}
+                        if not steam_ok and is_busy_failure(st_cell_code):
+                            st_cell_ok, st_cell_code, st_cell_ms = curl_probe(
+                                "https://store.steampowered.com", cell_dev, True, 5.0
+                            )
+                            steam_ok = steam_passed((st_cell_ok, st_cell_code))
             if phone_dead:
                 # One plain issue: the NextDNS and Steam checks below fail with it, and say nothing more.
                 issues.append(PHONE_NO_DATA.format(dev=cell_dev, detail=c_ip))
@@ -3972,23 +4535,52 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         else:
             checks["cell_ip"] = {"ok": False, "detail": "inactive"}
 
+        if f_proton_ip is not None:
+            p_ok, p_ip, p_ms = f_proton_ip.result()
+            checks["proton_ip"] = {"ok": p_ok, "detail": p_ip, "latency_ms": p_ms}
+            if not p_ok:
+                issues.append(PROTON_NO_DATA.format(dev=proton_dev) + f" ({p_ip})")
+
         checks["system_nextdns"] = f_sys_nd.result()
         if not checks["system_nextdns"].get("ok"):
-            issues.append(f"System NextDNS check failed: {checks['system_nextdns'].get('error', 'not using NextDNS')}")
+            if running and mode and mode.get("proton_hold"):
+                checks["system_nextdns"]["held"] = True
+            else:
+                issues.append(f"System NextDNS check failed: {checks['system_nextdns'].get('error', 'not using NextDNS')}")
+        if running and mode and mode.get("proton_hold") and not (mode.get("proton_no_data") and proton_dev):
+            issues.append("Proton VPN is disconnected: everyday traffic is held (kill-switch) until Proton reconnects")
+    else:
+        if running and mode and mode.get("phone_no_data") and cell_stats["active"]:
+            issues.append(PHONE_NO_DATA.format(dev=cell_dev))
+        if running and mode and mode.get("proton_no_data") and proton_dev:
+            issues.append(PROTON_NO_DATA.format(dev=proton_dev))
+        elif running and mode and mode.get("proton_hold"):
+            issues.append("Proton VPN is disconnected: everyday traffic is held (kill-switch) until Proton reconnects")
 
+    active_pins = pinned_cidrs(settings)
     return {
         "running": running,
         "pid": pid,
         "mode": mode,
-        "proton": {"connected": bool(proton_dev), "iface": proton_dev},
+        "proton": {"connected": bool(proton_dev), "iface": proton_dev,
+                   "no_data": bool(mode and mode.get("proton_no_data")),
+                   "hold": bool(mode and mode.get("proton_hold"))},
+        "proton_scope": settings.get("proton_scope", "all"),
+        "proton_killswitch": settings.get("proton_killswitch", "auto"),
+        "pinned_cidrs": active_pins,
         "routes": (
             {"steam": mode.get("steam"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
-             "games_online": mode.get("games_online"),
+             "games_online": mode.get("games_online"), "proton_auth": mode.get("proton_auth"),
+             "general": mode.get("general", "proton" if (settings.get("proton_scope", "all") == "all" and mode.get("proton")) else "wifi"),
              "dns": mode.get("dns", "wifi"), "wifi_phone": bool(mode.get("wifi_phone")),
+             "wifi_phone_alive": bool(mode.get("wifi_phone_alive")),
              "phone_no_data": bool(mode.get("phone_no_data")),
-             "phone_not_5g": bool(mode.get("phone_not_5g"))}
+             "phone_not_5g": bool(mode.get("phone_not_5g")),
+             "proton_no_data": bool(mode.get("proton_no_data")),
+             "proton_hold": bool(mode.get("proton_hold"))}
             if mode and "steam" in mode
-            else plan_routes(cell_stats["active"] and cell_stats["ifscope_ok"], proton_dev)
+            else plan_routes(cell_stats["active"] and cell_stats["ifscope_ok"], proton_dev,
+                             proton_scope=settings.get("proton_scope", "all"))
         ),
         "categories": enabled_categories(settings),
         "learned": {"count": len(learned), "recent": sorted(learned, key=lambda d: -learned[d].get("learned", 0))[:8]},
@@ -4025,7 +4617,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"{c('SplitNet Status', BOLD)}  [{state}]" + (f"  PID {snap['pid']}" if snap["pid"] else ""))
     print(f"  NextDNS Profile: {snap['nextdns_id'] or 'none'}   NextDNS.app: {snap['nextdns_app']}   Default Route: {snap['primary_default'] or '?'}")
     pr = snap["proton"]
-    print(f"  Proton VPN: {c('connected (' + pr['iface'] + ')', GREEN) if pr['connected'] else 'not connected'}")
+    pr_label = (c(f"connected ({pr['iface']}, traffic stalled)", YELLOW) if pr["connected"] and pr.get("no_data")
+                else c(f"connected ({pr['iface']})", GREEN) if pr["connected"]
+                else "not connected")
+    print(f"  Proton VPN: {pr_label}")
     if snap["running"]:
         r = snap["routes"]
         names = {"cellular": c("cellular", CYAN), "proton": c("Proton", GREEN), "wifi": c("Wi-Fi (no other link)", YELLOW),
@@ -4040,11 +4635,30 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"  Unity & Godot go via:  {phone_names.get(r['engines'], r['engines'])}")
         if r.get("games_online"):
             online = dict(phone_names, none=c("nothing: no Proton or phone data (never the campus Wi-Fi)", YELLOW))
-            print(f"  Steam web & games via: {online.get(r['games_online'], r['games_online'])}")
+            print(f"  Game services via:     {online.get(r['games_online'], r['games_online'])}")
+        if r.get("proton_auth"):
+            auth_names = dict(
+                names,
+                wifi=c("Wi-Fi (the phone's hotspot)", CYAN)
+                if (r.get("wifi_phone") or r.get("wifi_phone_alive"))
+                else c("Wi-Fi (no phone or Proton)", YELLOW),
+            )
+            print(f"  Proton VPN auth via:   {auth_names.get(r['proton_auth'], r['proton_auth'])}")
+        blocked_names = dict(names, none=c("nothing: held until Proton reconnects (kill-switch)", YELLOW))
         print(
-            f"  Blocked sites go via:  {names.get(r.get('blocked'), r.get('blocked'))}   "
+            f"  Blocked sites go via:  {blocked_names.get(r.get('blocked'), r.get('blocked'))}   "
             f"({', '.join(CATEGORY_LABELS[x] for x in snap['categories'])}, + {snap['learned']['count']} learned)"
         )
+        gen = r.get("general", "wifi")
+        gen_label = (c("Proton", GREEN) if gen == "proton"
+                     else c("nothing: held until Proton recovers (kill-switch)", YELLOW) if (gen == "none" and r.get("proton_no_data"))
+                     else c("nothing: held until Proton reconnects (kill-switch)", YELLOW) if gen == "none"
+                     else c("Wi-Fi (Proton stalled)", YELLOW) if (snap.get("proton_scope") == "all" and r.get("proton_no_data"))
+                     else c("Wi-Fi (Proton not connected)", YELLOW) if snap.get("proton_scope") == "all"
+                     else c("Wi-Fi", GREEN))
+        print(f"  Everyday traffic via:  {gen_label}")
+        if snap.get("proton_scope") == "all" and snap.get("pinned_cidrs"):
+            print(f"  Wi-Fi pinned bypass:   {c(', '.join(snap['pinned_cidrs']), YELLOW)} (skips Proton)")
         if r.get("dns", "wifi") != "wifi":
             print(f"  DNS goes via:          {c(dns_path_label(r['dns'], load_settings()), YELLOW)} "
                   "(NextDNS over Wi-Fi is failing)")
@@ -4075,7 +4689,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             print("  (no active connections right now)")
         else:
             for a in snap["apps"][:15]:
-                tag = c("CELL", CYAN + BOLD) if a["outbound"] == "cellular-out" else c("WIFI", GREEN)
+                tag = (c("CELL", CYAN + BOLD) if a["outbound"] == "cellular-out"
+                       else c("VPN ", GREEN + BOLD) if a["outbound"] == "proton-out"
+                       else c("HOLD", YELLOW + BOLD) if a["outbound"] == "hold-out"
+                       else c("WIFI", GREEN))
                 hosts = ", ".join(a["hosts"])
                 print(
                     f"  [{tag}] {a['process']:<22} {a['count']:>2} conn  "
@@ -4091,6 +4708,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             ("Wi-Fi Ping (1.1.1.1)", "wifi_ping"),
             ("Wi-Fi DHCP DNS", "wifi_dhcp_dns"),
             ("Wi-Fi NextDNS DoH", "wifi_nextdns"),
+            ("Proton VPN Internet", "proton_ip"),
             ("Cellular Internet", "cell_ip"),
             ("Cellular Ping (1.1.1.1)", "cell_ping"),
             ("Cellular NextDNS DoH", "cell_nextdns"),
@@ -4201,7 +4819,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 print(f"  Routed Totals:  ↓ {fmt_bytes(tot['download'])}  ↑ {fmt_bytes(tot['upload'])}")
                 print("\nActive Apps:")
                 for a in snap["apps"][:15]:
-                    tag = c("CELL", CYAN + BOLD) if a["outbound"] == "cellular-out" else c("WIFI", GREEN)
+                    tag = (c("CELL", CYAN + BOLD) if a["outbound"] == "cellular-out"
+                           else c("VPN ", GREEN + BOLD) if a["outbound"] == "proton-out"
+                           else c("HOLD", YELLOW + BOLD) if a["outbound"] == "hold-out"
+                           else c("WIFI", GREEN))
                     print(
                         f"  [{tag}] {a['process']:<22} {a['count']:>2} conn  "
                         f"↓ {fmt_bytes(a['download']):>9}  ↑ {fmt_bytes(a['upload']):>9}  {', '.join(a['hosts'])}"
@@ -4371,6 +4992,7 @@ QUICK_SETTINGS = {
     "general": ("proton_scope", {"wifi": "blocked", "proton": "all"}),
     "everyday": ("proton_scope", {"wifi": "blocked", "proton": "all"}),
     "proton": ("proton", {"auto": "auto", "off": "off"}),
+    "killswitch": ("proton_killswitch", {"auto": "auto", "on": "on", "off": "off"}),
 }
 
 
@@ -4383,9 +5005,14 @@ def cmd_set(args: argparse.Namespace) -> int:
     if args.value not in wanted:
         print(c(f"{args.key} can be: {', '.join(wanted)}", RED))
         return 2
-    s = load_settings()
-    s[key] = wanted[args.value]
-    save_settings(s)
+    ensure_dirs()
+    raw = raw_settings()
+    raw[key] = wanted[args.value]
+    tmp = CUSTOM_APPS_PATH.with_name(f".{CUSTOM_APPS_PATH.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(raw, indent=2) + "\n")
+    os.replace(tmp, CUSTOM_APPS_PATH)
     print(c(f"{args.key} = {args.value}", GREEN) + (" (the running watcher picks this up within a few seconds)" if singbox_pid() else ""))
     return 0
 
@@ -5047,7 +5674,7 @@ def main() -> int:
     sub.add_parser("learned", help="List sites learned as blocked on Wi-Fi")
     p_5g = sub.add_parser("steam-5g-only", help="Let Steam and games use the phone only while it's on 5G (on/off)")
     p_5g.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
-    p_set = sub.add_parser("set", help="Quick picks: general wifi|proton (everyday traffic), proton auto|off (blocked sites)")
+    p_set = sub.add_parser("set", help="Quick picks: general proton|wifi, proton auto|off, killswitch auto|on|off")
     p_set.add_argument("key", choices=sorted(QUICK_SETTINGS))
     p_set.add_argument("value", nargs="?", help="Leave out to print the current value")
     p_kw = sub.add_parser("keep-on-wifi", help="Always keep a domain on Wi-Fi (or --undo)")
