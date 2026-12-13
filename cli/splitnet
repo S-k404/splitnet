@@ -3766,7 +3766,10 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             warp_ok, warp_bad, warp_good, warp_failed = False, 0, 0, False
         elif not warp_up:
             pass
-        elif (warp_ok and tick % 5 == 1) or (not warp_ok and tick % 2 == 0):
+        # Checked every ~15 s while in use; after a failed check, again on the very next pass, so a
+        # WARP the network starts blocking hands everyday traffic to the Wi-Fi (lookups stay on
+        # NextDNS) within ~10-20 s instead of ~45 s.
+        elif (warp_ok and (tick % 5 == 1 or warp_bad)) or (not warp_ok and tick % 2 == 0):
             good, detail = warp_through(int(settings.get("warp_port", WARP_DEFAULT_PORT)),
                                         timeout=5.0 if warp_ok else 3.0)
             warp_bad, warp_good = (0, warp_good + 1) if good else (warp_bad + 1, 0)

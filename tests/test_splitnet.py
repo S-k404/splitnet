@@ -4219,6 +4219,19 @@ class WarpWatch(unittest.TestCase):
         self.assertTrue(any("WARP's proxy isn't getting through" in m for m in logs), logs)
         self.assertTrue(any("WARP's proxy is getting through again" in m for m in logs), logs)
 
+    def test_a_blocked_warp_hands_everyday_traffic_to_wifi_with_nextdns_quickly(self):
+        # Asked for on 2026-12-14: if the network blocks WARP, back to the Wi-Fi with NextDNS.
+        configs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True, "warp_data": True}
+        restarts, dns = self.run_passes([up] * 6 + [dict(up, warp_data=False)] * 7, configs=configs, selected=[],
+                                        start_sig="cell=- proton=- dns=wifi warp=on scope=all",
+                                        extra_fakes={"load_settings": lambda: settings(learn_blocked=False,
+                                                                                       proton_scope="all")})
+        self.assertEqual([c["warp"] for c in configs], [False])
+        self.assertNotIn("alt", dns or [])
+        sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=False)
+        self.assertEqual((sel["general-via"], sel["dns-via"]), ("wifi-out", "wifi-out"))
+
     def test_warp_going_away_is_acted_on_after_two_misses(self):
         configs = []
         up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True}
