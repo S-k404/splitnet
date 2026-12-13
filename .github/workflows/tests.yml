@@ -2,7 +2,9 @@ name: tests
 on: [push, pull_request]
 jobs:
   unit:
-    runs-on: ubuntu-latest
+    # cli/splitnet is the macOS version (file ACLs, networksetup, netstat -ibn), so its tests run on
+    # macOS. The Linux and Windows versions have their own: make test-linux / make test-windows.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

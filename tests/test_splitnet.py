@@ -13,6 +13,7 @@ import os
 import plistlib
 import re
 import signal
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -1330,7 +1331,16 @@ class WifiOutage(unittest.TestCase):
         script = iter(passes)
         state = dict(next(script))
 
+        real_sleep = sn.time.sleep
+
         def next_pass(seconds):  # every pass of the loop ends in a sleep
+            # Patching time.sleep patches it for the whole process: on Linux, subprocess's own wait
+            # for the real commands the watcher runs sleeps too, and must not use up a pass.
+            caller = sys._getframe(1)
+            while caller and caller.f_globals.get("__name__", "").startswith("unittest.mock"):
+                caller = caller.f_back
+            if caller and caller.f_globals.get("__name__") == "subprocess":
+                return real_sleep(seconds)
             try:
                 state.update(next(script))
             except StopIteration:
