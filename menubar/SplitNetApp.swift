@@ -2371,6 +2371,7 @@ struct SplitNetPopoverView: View {
         case "cellular": return ("Cell", cellCyan)
         case "proton": return ("Proton", Color(red: 0.62, green: 0.48, blue: 1.0))
         case "wifi": return ("Wi-Fi", .orange)
+        case "warp": return ("WARP", Color(red: 0.96, green: 0.51, blue: 0.13))  // Cloudflare WARP's proxy, Proton's stand-in
         case "none": return ("Offline", .orange)  // Steam and games use the phone only, and it's gone
         default: return ("–", .white.opacity(0.4))
         }
@@ -2402,6 +2403,9 @@ struct SplitNetPopoverView: View {
             if store.running && store.generalRoute == "proton" {
                 routeChip("Other", "proton")
                     .help("Everyday traffic: Proton VPN while connected (right-click icon to switch)")
+            } else if store.running && store.generalRoute == "warp" {
+                routeChip("Other", "warp")
+                    .help("Everyday traffic: Cloudflare WARP's local proxy while Proton VPN isn't connected (UDP skips WARP)")
             } else if store.running && store.generalRoute == "none" {
                 routeChip("Other", "none")
                     .help("Everyday traffic held (kill-switch) until Proton VPN reconnects")

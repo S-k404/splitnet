@@ -46,6 +46,13 @@ def load_cli_as_root():
 
 
 rsn, ROOT_PATH = load_cli_as_root()
+
+# This Mac may run Cloudflare WARP: no test may reach it. Tests of these use the REAL_ copies.
+REAL_DETECT_WARP, REAL_WARP_THROUGH, REAL_FIX_WARP_MODE = sn.detect_warp, sn.warp_through, sn.fix_warp_mode
+for _m in (sn, rsn):
+    _m.detect_warp = lambda settings=None: False
+    _m.warp_through = lambda port, timeout=6.0: (False, "no WARP in tests")
+    _m.fix_warp_mode = lambda settings: None
 SING_BOX =shutil.which("sing-box") or ("/opt/homebrew/bin/sing-box" if Path("/opt/homebrew/bin/sing-box").exists() else None)
 
 
@@ -89,6 +96,7 @@ class Sandbox(unittest.TestCase):
             "resolve_nextdns_ips": lambda iface=None: ["192.0.2.10", "192.0.2.11"],
             "get_secret": lambda: "test-secret",
             "append_splitnet_log": lambda m: None,
+            "detect_warp": lambda settings=None: False,
         }
         for k, v in fakes.items():
             self.saved[k] = getattr(sn, k)
@@ -359,13 +367,18 @@ class SiteKey(unittest.TestCase):
         self.assertEqual(sn.site_key("x.blob.core.windows.net"), "x.blob.core.windows.net")
 
 
+def main_rules(cfg):
+    """The route rules without their UDP twins (see sn.udp_twin_rules)."""
+    return [r for r in cfg["route"]["rules"] if r.get("outbound") not in sn.UDP_TWINS.values()]
+
+
 class BuildConfig(Sandbox):
     def build(self, cell_up, proton, **over):
         cfg, meta = sn.build_config(settings(**over), cell_up=cell_up, proton_dev="utun5" if proton else None)
         return cfg, meta
 
     def outbound_for_rule(self, cfg, key):
-        for r in cfg["route"]["rules"]:
+        for r in main_rules(cfg):
             if key in r and "outbound" in r:
                 return r["outbound"]
         return None
@@ -448,7 +461,7 @@ class BuildConfig(Sandbox):
         # check timed out behind a Steam download on the phone (2026-12-07 17:43).
         for scope, selected_want in (("blocked", "wifi-out"), ("all", "proton-out")):
             cfg, _ = self.build(True, True, proton_scope=scope)
-            rules = cfg["route"]["rules"]
+            rules = main_rules(cfg)
             gh = next(i for i, r in enumerate(rules) if "github.com" in r.get("domain_suffix", []))
             self.assertEqual(rules[gh]["outbound"], "general-via")
             self.assertEqual(self.selected(cfg, rules[gh]["outbound"]), selected_want)
@@ -690,7 +703,7 @@ class BuildConfig(Sandbox):
         self.assertEqual(self.selected(cfg, cfg["route"]["final"]), "wifi-out")
 
     def game_rule(self, cfg, key):
-        return next(r for r in cfg["route"]["rules"]
+        return next(r for r in main_rules(cfg)
                     if key in r and (r[key] == ["curated-games"] or "curated-games" in r[key] or "Epic" in str(r[key])))
 
     def test_steam_and_games_never_leave_the_phone(self):
@@ -701,7 +714,7 @@ class BuildConfig(Sandbox):
         for cell in (True, False):
             for proton in (True, False):
                 cfg, _ = self.build(cell, proton)
-                rules = cfg["route"]["rules"]
+                rules = main_rules(cfg)
                 self.assertEqual(self.outbound_for_rule(cfg, "process_name"), "game-via")
                 steam_app = next(r for r in rules
                                  if r"^/Applications/Steam\.app/.*" in r.get("process_path_regex", []))
@@ -779,7 +792,7 @@ class BuildConfig(Sandbox):
         # never pulls a game onto campus Wi-Fi, while STEAM_DOWNLOAD_DOMAINS comes even earlier so
         # Windows Steam downloads inside Bridgeplay still stay strictly on cellular (steam-via).
         cfg, _ = self.build(False, True, wifi_domain_suffixes=["login.live.com"])
-        rules = cfg["route"]["rules"]
+        rules = main_rules(cfg)
         runner = "/Users/x/Library/Application Support/bridgeplay/runners/crossover-winecx-11.17/CrossOver/bin/wineserver"
         launcher = "/Users/x/Library/Application Support/bridgeplay/launchers/4158870/Japanese Rural Life Adventure.app/Contents/MacOS/wine"
         game = next(i for i, r in enumerate(rules) if r.get("process_path_regex") == sn.GAME_ONLINE_APP_PATHS)
@@ -796,7 +809,7 @@ class BuildConfig(Sandbox):
         self.assertEqual(self.selected(self.build(False, False)[0], "game-via"), "hold-out")
 
     def engine_rules(self, cfg):
-        rules = cfg["route"]["rules"]
+        rules = main_rules(cfg)
         doms = next(i for i, r in enumerate(rules) if "unity.com" in r.get("domain_suffix", []))
         apps = next(i for i, r in enumerate(rules) if "Unity Hub" in str(r.get("process_path_regex")))
         return rules, doms, apps
@@ -847,7 +860,7 @@ class BuildConfig(Sandbox):
         for scope, expected_out in (("blocked", "wifi-out"), ("all", "wifi-out")):
             for cell in (True, False):
                 cfg, _ = self.build(cell, False, proton_scope=scope)
-                rules = cfg["route"]["rules"]
+                rules = main_rules(cfg)
                 i = next(i for i, r in enumerate(rules) if r.get("domain") == sn.NOT_GAME_HOSTS)
                 self.assertEqual(rules[i]["outbound"], "general-via")
                 self.assertEqual(cfg["route"]["final"], "general-via")
@@ -1353,6 +1366,12 @@ class WifiOutage(unittest.TestCase):
                                                     if state.get("fetch", state.get("data", True))
                                                     else (False, "curl: (28) Operation timed out")),
             "detect_proton": lambda: None,
+            # "warp": WARP's proxy answers; "warp_data": a request through it gets out (default yes);
+            # "warp_fix": what fix_warp_mode reports on that pass only.
+            "detect_warp": lambda s=None: bool(state.get("warp")),
+            "warp_through": lambda port, timeout=6.0: ((True, "104.28.220.169") if state.get("warp_data", True)
+                                                       else (False, "curl: (97) Can't complete SOCKS5 connection")),
+            "fix_warp_mode": lambda s: state.pop("warp_fix", None),
             "iface_info": iface_info,
             "pid_alive": lambda pid: True,
             "rotate_log_if_big": lambda: None,
@@ -3987,6 +4006,215 @@ class Update(unittest.TestCase):
             self.assertEqual(self.update(no_restart=True), 0)
             self.assertEqual(len(built), 1)
             self.assertEqual(relaunched, [app_dest])
+
+
+
+class Warp(Sandbox):
+    """Cloudflare WARP as Proton's stand-in, through its local SOCKS proxy (TCP only)."""
+
+    def test_warp_stands_in_for_proton_but_never_for_the_phone_on_steam_downloads(self):
+        # Asked for on 2026-12-14: Proton first; without it everyday traffic and blocked sites use
+        # WARP instead of the bare Wi-Fi or the phone; Steam downloads stay phone-only.
+        for cell in (True, False):
+            r = sn.plan_routes(cell, None, proton_scope="all", warp=True)
+            self.assertEqual((r["general"], r["blocked"], r["engines"]), ("warp", "warp", "warp"), cell)
+            self.assertEqual(r["steam"], "cellular" if cell else "none")
+            # Game services keep the phone (it carries their UDP), then WARP, never the bare Wi-Fi.
+            self.assertEqual(r["games_online"], "cellular" if cell else "warp")
+            self.assertEqual(r["proton_auth"], "cellular" if cell else "wifi")  # Proton's login never needs WARP
+            with_proton = sn.plan_routes(cell, "utun5", proton_scope="all", warp=True)
+            self.assertEqual((with_proton["general"], with_proton["blocked"]), ("proton", "proton"))
+        # Everyday traffic kept on Wi-Fi by choice stays there.
+        self.assertEqual(sn.plan_routes(False, None, proton_scope="blocked", warp=True)["general"], "wifi")
+
+    def test_warp_replaces_the_kill_switch_hold_for_tcp_and_udp_stays_held(self):
+        # "Internet stops" while Proton reconnects: with WARP up, everyday TCP goes through WARP
+        # instead of being held; UDP (which WARP's proxy can't carry) stays held, never bare Wi-Fi.
+        sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", proton_hold=True, warp=True)
+        self.assertEqual((sel["general-via"], sel["general-udp-via"]), ("warp-out", "hold-out"))
+        self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "hold-out"))
+        # Proton off on purpose: everyday TCP via WARP, its UDP on Wi-Fi as before; blocked sites' UDP
+        # is refused (browsers then use TCP through WARP) rather than sent over the campus Wi-Fi.
+        sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=True)
+        self.assertEqual((sel["general-via"], sel["general-udp-via"]), ("warp-out", "wifi-out"))
+        self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "hold-out"))
+        # With the phone, blocked UDP takes the phone.
+        sel = sn.plan_selectors(settings(proton_scope="all"), True, None, "wifi", warp=True)
+        self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "cellular-out"))
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("cellular-out", "cellular-out"))
+        # Lookups never go to WARP (the DNS selectors have no WARP option).
+        self.assertNotIn("warp-out", (sel["dns-via"], sel["blocked-dns-via"], sel["steam-dns-via"]))
+
+    def test_without_warp_each_udp_twin_matches_its_selector(self):
+        for cell in (True, False):
+            for proton in (None, "utun5"):
+                for hold in (True, False):
+                    sel = sn.plan_selectors(settings(proton_scope="all"), cell, proton, "wifi", proton_hold=hold)
+                    for tcp, udp in sn.UDP_TWINS.items():
+                        self.assertEqual(sel[tcp], sel[udp], (cell, proton, hold, tcp))
+
+    def test_config_has_a_tcp_only_warp_outbound_and_udp_twins_for_every_warp_rule(self):
+        cfg, meta = sn.build_config(settings(proton_scope="all"), cell_up=False, proton_dev=None, warp=True)
+        warp = next(o for o in cfg["outbounds"] if o["tag"] == "warp-out")
+        self.assertEqual((warp["type"], warp["server"], warp["server_port"], warp["network"]),
+                         ("socks", "127.0.0.1", sn.WARP_DEFAULT_PORT, "tcp"))
+        tags = {o["tag"]: o for o in cfg["outbounds"]}
+        for o in cfg["outbounds"]:
+            if o["type"] == "selector":
+                self.assertIn(o["default"], o["outbounds"], o["tag"])
+        for udp in sn.UDP_TWINS.values():
+            self.assertNotIn("warp-out", tags[udp]["outbounds"])
+        rules = cfg["route"]["rules"]
+        for i, r in enumerate(rules):
+            if r.get("outbound") in sn.UDP_TWINS:
+                twin = rules[i - 1]
+                self.assertEqual(twin["outbound"], sn.UDP_TWINS[r["outbound"]], r)
+                self.assertEqual(twin["network"], ["udp"])
+                self.assertEqual({k: v for k, v in twin.items() if k not in ("network", "outbound")},
+                                 {k: v for k, v in r.items() if k != "outbound"})
+        self.assertEqual(rules[-1], {"network": ["udp"], "outbound": "general-udp-via"})
+        self.assertEqual(cfg["route"]["final"], "general-via")
+        # WARP's own connection to Cloudflare is pinned to Wi-Fi ahead of everything that could reach
+        # warp-out or Proton.
+        pin = next(i for i, r in enumerate(rules) if r.get("process_path_regex") == sn.WARP_DAEMON_PATHS)
+        self.assertEqual(rules[pin]["outbound"], "wifi-out")
+        self.assertTrue(any(re.match(x, "/Applications/Cloudflare WARP.app/Contents/Resources/CloudflareWARP")
+                            for x in sn.WARP_DAEMON_PATHS))
+        self.assertLess(pin, next(i for i, r in enumerate(rules) if r.get("ip_is_private")))
+        self.assertEqual((meta["warp"], meta["selectors"]["general-via"]), (True, "warp-out"))
+        self.assertIn(f"warp={sn.WARP_DEFAULT_PORT}", meta["shape"])
+
+    def test_warp_off_in_settings_is_never_used(self):
+        _, meta = sn.build_config(settings(proton_scope="all", warp="off"), cell_up=False, proton_dev=None, warp=True)
+        self.assertEqual((meta["warp"], meta["selectors"]["general-via"]), (False, "wifi-out"))
+
+    @unittest.skipUnless(SING_BOX, "sing-box not installed")
+    def test_sing_box_accepts_the_warp_config(self):
+        for proton in (None, "utun5"):
+            cfg, _ = sn.build_config(settings(proton_scope="all"), cell_up=True, proton_dev=proton, warp=True)
+            path = self.tmp / "warp.json"
+            path.write_text(json.dumps(cfg))
+            res = subprocess.run([SING_BOX, "check", "-c", str(path)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_settings(self):
+        cases = [({}, ("auto", sn.WARP_DEFAULT_PORT)), ({"warp": "off", "warp_port": 40001}, ("off", 40001)),
+                 ({"warp": "yes", "warp_port": "40000"}, ("auto", sn.WARP_DEFAULT_PORT)),
+                 ({"warp_port": 80}, ("auto", sn.WARP_DEFAULT_PORT)), ({"warp_port": True}, ("auto", sn.WARP_DEFAULT_PORT))]
+        for raw, want in cases:
+            with mock.patch.object(sn, "raw_settings", return_value=dict({"nextdns_id": "abc123"}, **raw)), \
+                    mock.patch.object(sn, "ensure_dirs", lambda: None):
+                s = sn.load_settings()
+            self.assertEqual((s["warp"], s["warp_port"]), want, raw)
+
+    def test_warp_mode_is_read_from_warp_cli(self):
+        self.assertEqual(sn.parse_warp_mode("(consumer overrides)\tMode: WarpProxy on port 40000\n"), "WarpProxy")
+        self.assertEqual(sn.parse_warp_mode("Always On: true\n(network policy)\tMode: Warp\n"), "Warp")
+        self.assertEqual(sn.parse_warp_mode("Mode: TunnelOnly"), "TunnelOnly")
+        self.assertIsNone(sn.parse_warp_mode("nothing here"))
+
+    def test_a_tunnel_mode_is_switched_to_the_local_proxy(self):
+        # 2026-12-11: WARP in its Warp/DoH/TunnelOnly modes loaded a deny-all firewall and SplitNet's
+        # start failed its Wi-Fi check; Proton couldn't connect.
+        calls = []
+
+        def fake_owner(cmd, timeout=5.0):
+            calls.append(cmd[2:])
+            out = {"status": "Status update: Connected\nNetwork: healthy\n",
+                   "settings": "(consumer overrides)\tMode: Warp\n"}.get(cmd[2], "Success\n")
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        with mock.patch.object(sn, "run_as_owner", fake_owner), mock.patch.object(sn, "warp_cli", lambda: "/x/warp-cli"):
+            note = REAL_FIX_WARP_MODE(settings(warp_port=40001))
+            self.assertIn("Warp mode", note)
+            self.assertIn("127.0.0.1:40001", note)
+            self.assertIn(["proxy", "port", "40001"], calls)
+            self.assertIn(["mode", "proxy"], calls)
+            calls.clear()
+            self.assertIsNone(REAL_FIX_WARP_MODE(settings(warp="off")))
+            self.assertEqual(calls, [])  # "off" leaves WARP alone
+
+    def test_proxy_mode_or_a_disconnected_warp_is_left_alone(self):
+        for status, mode in (("Status update: Connected", "Mode: WarpProxy on port 40000"),
+                             ("Status update: Disconnected", "Mode: Warp")):
+            def fake_owner(cmd, timeout=5.0, status=status, mode=mode):
+                self.assertIn(cmd[2], ("status", "settings"))
+                return subprocess.CompletedProcess(cmd, 0, status if cmd[2] == "status" else mode, "")
+            with mock.patch.object(sn, "run_as_owner", fake_owner), mock.patch.object(sn, "warp_cli", lambda: "/x/warp-cli"):
+                self.assertIsNone(REAL_FIX_WARP_MODE(settings()))
+
+    def test_detect_warp_wants_a_socks5_answer(self):
+        import socket as _socket
+        import threading as _threading
+        for reply, want in ((b"\x05\x00", True), (b"HTTP/1.1 400 Bad\r\n", False)):
+            srv = _socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            def serve(srv=srv, reply=reply):
+                conn, _ = srv.accept()
+                conn.recv(3)
+                conn.sendall(reply)
+                conn.close()
+
+            t = _threading.Thread(target=serve, daemon=True)
+            t.start()
+            self.assertEqual(REAL_DETECT_WARP(settings(warp_port=port)), want, reply)
+            t.join(2)
+            srv.close()
+        self.assertFalse(REAL_DETECT_WARP(settings(warp="off")))
+
+    def test_warp_through_needs_cloudflare_to_see_warp(self):
+        def fake_run(out, rc=0, err=""):
+            return lambda cmd, timeout=5.0: subprocess.CompletedProcess(cmd, rc, out, err)
+        with mock.patch.object(sn, "run", fake_run("ip=104.28.220.169\nwarp=on\n")):
+            self.assertEqual(REAL_WARP_THROUGH(40000), (True, "104.28.220.169"))
+        with mock.patch.object(sn, "run", fake_run("ip=115.240.130.46\nwarp=off\n")):
+            self.assertFalse(REAL_WARP_THROUGH(40000)[0])
+        with mock.patch.object(sn, "run", fake_run("", 97, "curl: (97) Can't complete SOCKS5 connection\n")):
+            self.assertEqual(REAL_WARP_THROUGH(40000), (False, "curl: (97) Can't complete SOCKS5 connection"))
+
+    def test_link_sig_says_when_warp_is_in_use(self):
+        self.assertIn(" warp=on", sn.link_sig(None, None, "wifi", warp=True))
+        self.assertNotIn("warp", sn.link_sig(None, None, "wifi"))
+
+
+class WarpWatch(unittest.TestCase):
+    IP = WifiOutage.IP
+    run_passes = WifiOutage.run_passes
+
+    def test_warp_is_used_once_it_gets_through_and_dropped_after_two_failed_checks(self):
+        configs, logs = [], []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True, "warp_data": True}
+        passes = [dict(up, warp=False)] * 2 + [up] * 12 + [dict(up, warp_data=False)] * 12 + [up] * 10
+        restarts, _ = self.run_passes(passes, configs=configs, selected=[], logs=logs,
+                                      start_sig="cell=- proton=- dns=wifi")
+        self.assertEqual(restarts, 0)
+        self.assertEqual([c["warp"] for c in configs], [True, False, True])
+        self.assertTrue(any("WARP's proxy isn't getting through" in m for m in logs), logs)
+        self.assertTrue(any("WARP's proxy is getting through again" in m for m in logs), logs)
+
+    def test_warp_going_away_is_acted_on_after_two_misses(self):
+        configs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True}
+        restarts, _ = self.run_passes([up] * 3 + [dict(up, warp=False)] * 2, configs=configs, selected=[],
+                                      start_sig="cell=- proton=- dns=wifi warp=on")
+        self.assertEqual([c["warp"] for c in configs], [False])
+
+    def test_warp_restarting_its_proxy_for_one_pass_keeps_it(self):
+        # WARP shuts its port for a moment when Proton connects or disconnects.
+        configs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True}
+        self.run_passes([up] * 3 + [dict(up, warp=False)] + [up] * 3, configs=configs, selected=[],
+                        start_sig="cell=- proton=- dns=wifi warp=on")
+        self.assertEqual(configs, [])
+
+    def test_a_warp_tunnel_mode_fix_is_logged(self):
+        logs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp_fix": "Cloudflare WARP was connected in its Warp mode"}
+        self.run_passes([up] * 2, logs=logs, selected=[])
+        self.assertTrue(any("its Warp mode" in m for m in logs), logs)
 
 
 if __name__ == "__main__":

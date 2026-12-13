@@ -190,6 +190,19 @@ Wi-Fi, because it *is* the phone.
 - **Proton VPN:** use the Proton VPN app with the **WireGuard** protocol. SplitNet finds it by
   itself (by its `10.2.0.2` address) whenever it's connected; nothing to set up. Keep Proton's
   **Split Tunneling off** (see [DNS](#dns)). Set `"proton": "off"` to ignore Proton entirely.
+- **Cloudflare WARP (1.1.1.1), as Proton's stand-in:** in WARP's preferences, set the mode to
+  **Local proxy** (port `40000`), or run `warp-cli mode proxy`, and leave it connected. While Proton
+  isn't connected, everyday traffic, blocked sites and engines then go through WARP instead of the
+  bare Wi-Fi or the phone, and game services use WARP when there's no phone. WARP also replaces
+  Proton's kill-switch hold, so the internet keeps working while Proton reconnects. Steam downloads
+  stay on the phone. WARP's proxy carries TCP only: UDP (QUIC, voice, game traffic) takes the route it
+  would have without WARP, and blocked sites' UDP is refused rather than sent over the campus Wi-Fi,
+  so browsers fall back to TCP through WARP. Don't use WARP's other modes (WARP, DNS only, Tunnel
+  only) with SplitNet: they load a firewall that blocks everything not going through WARP, and that
+  includes SplitNet's Wi-Fi and phone links and Proton's tunnel. Their DNS part also can't start while
+  Internet Sharing is on. SplitNet moves a connected WARP to Local proxy by itself (at start, and about
+  once a minute after that), and says so in its log. Set `"warp": "off"` to leave WARP alone and
+  never use it.
 - **NextDNS:** put your profile ID (the 6 characters in your NextDNS setup page) in
   `~/.config/sing-box/custom-apps.json` as `"nextdns_id"`. Without one, lookups still go over
   NextDNS's encrypted DNS, just without your profile's filtering. The NextDNS app can stay on.
@@ -292,6 +305,8 @@ commands, or after editing the settings file by hand, run `splitnet restart` to 
 | `categories` | all `true` | `games` (stores phone only, with Steam; engines phone first), `gambling`, `streaming`, `torrents` |
 | `learn_blocked` | `true` | Learn blocked sites automatically. |
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
+| `warp` | `"auto"` | Use Cloudflare WARP's local proxy while Proton isn't connected, and move WARP out of its tunnel modes. `"off"` leaves WARP alone and never routes through it. |
+| `warp_port` | `40000` | The port of WARP's local proxy (`warp-cli proxy port`). |
 | `proton_scope` | `"blocked"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected. |
 | `fallback_dns` | `"cloudflare"` | Encrypted DNS used over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton is connected: `"cloudflare"`, `"quad9"`, or `"off"` to go straight to the Wi-Fi's own DNS. |
 | `wifi_interface`, `cellular_interface` | `"auto"` | Force the Wi-Fi or phone adapter by its BSD name (`en0`, `en7`…), when SplitNet picks the wrong one. `networksetup -listallhardwareports` lists them. |
@@ -377,6 +392,9 @@ fix most of it. Then look in the logs:
 
 - **Nothing loads while SplitNet runs:** stop it. If plain Wi-Fi works, run `splitnet status` and
   start again. If even stopping doesn't help, see [Emergency](#emergency-back-to-plain-wi-fi).
+- **Nothing loads, Proton won't connect, or campus sites fail since you installed Cloudflare WARP:**
+  WARP is in one of its tunnel modes. Set it to **Local proxy** (`warp-cli mode proxy`). SplitNet
+  does this by itself when it starts, unless `"warp": "off"`. `splitnet status` shows WARP's mode.
 - **Sites fail in one app but work in others:** turn off Proton VPN's Split Tunneling (see
   [DNS](#dns)), or the transparent proxy that `status` names.
 - ***SplitNet DNS (172.19.0.1) is not the first resolver*:** another VPN or DNS app took over DNS
