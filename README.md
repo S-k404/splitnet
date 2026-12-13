@@ -3,31 +3,152 @@
 Use Wi-Fi and your phone's mobile data at the same time on a Mac, a Windows PC or a Linux machine,
 with an iPhone or an Android phone.
 
-Everyday traffic stays on Wi-Fi. Steam and the other game stores and launchers go out through the
-phone, and only the phone: without it (or its mobile data) they wait, offline, never on Proton or
-the Wi-Fi. A game download over the Wi-Fi, even inside Proton, can get the Mac thrown off a campus
-network. Anything else the Wi-Fi network blocks (gambling, streaming and torrent sites and apps),
-and game engines (Unity, Godot), go through Proton VPN while it's connected, which leaves the
-phone's bandwidth to Steam, and through the phone when it isn't.
+Everyday traffic stays on Wi-Fi. Steam's game downloads go out through the phone (or a 4G/5G
+router on Ethernet), and only there: without it they wait, offline, never on Proton or the Wi-Fi. A
+game download over the Wi-Fi, even inside Proton, can get the computer thrown off a campus network.
+The rest of Steam and the game stores (sign-in, store, community, market), anything the Wi-Fi
+network blocks (gambling, streaming and torrent sites and apps), and game engines (Unity, Godot) go
+through Proton VPN while it's connected. On the Mac, Cloudflare WARP stands in for Proton while it
+isn't, and the phone after that, so the phone's bandwidth is left to Steam's downloads.
 
 It is built on [sing-box](https://github.com/SagerNet/sing-box): a local TUN adapter decides, per
 connection, which network to send it out on. It is not a VPN service; nothing leaves your machine
 except your own traffic on your own links.
 
-**Contents:** [What goes where](#what-goes-where) ·
-[Phones and computers](#phones-and-computers) · [Install on macOS](#install-on-macos) ·
+**Contents:** [Install](#install) · [What goes where](#what-goes-where) ·
+[Phones and computers](#phones-and-computers) · [macOS setup in detail](#macos-setup-in-detail) ·
 [Using it on the Mac](#using-it-on-the-mac) · [Bypassing SplitNet](#bypassing-splitnet) ·
 [Troubleshooting](#troubleshooting) · [Windows and Linux](#windows-and-linux) ·
 [Layout](#layout) · [Privacy](#privacy)
 
+## Install
+
+SplitNet runs on macOS, Windows and Linux. Each version needs [sing-box](https://github.com/SagerNet/sing-box)
+1.14 or newer and a phone that can share its mobile data (see [Phones and computers](#phones-and-computers)).
+Proton VPN, Cloudflare WARP (Mac only) and a NextDNS profile are optional.
+
+First get this repository, with git or as a ZIP (*Code → Download ZIP* on GitHub, then unzip it):
+
+```bash
+git clone https://github.com/S-k404/splitnet.git
+cd splitnet
+```
+
+### macOS
+
+Needs macOS 14 or later (Apple silicon or Intel), Apple's Command Line Tools and [Homebrew](https://brew.sh).
+
+```bash
+xcode-select --install                         # once, if you don't have the Command Line Tools
+brew install sing-box
+./install.sh                                   # the splitnet command, DNS helper and menu bar app
+sudo ~/.local/bin/splitnet install-helper      # once: Start/Stop then never ask for a password
+open ~/Applications/SplitNet.app               # the menu bar app; it opens at login from now on
+```
+
+Then connect the phone (iPhone: Personal Hotspot on, plug it in, trust the Mac; in *System Settings
+→ Network → iPhone USB → Details*, turn **Disable unless needed** off), press **Start** in the menu
+bar, and run `splitnet status`. If the shell says `splitnet: command not found`, add `~/.local/bin`
+to your `PATH`. Every step, and the optional Proton, WARP and NextDNS setup, is in
+[macOS setup in detail](#macos-setup-in-detail).
+
+### Windows
+
+Needs Windows 10 or 11 (PowerShell 5.1 and .NET Framework 4.8 are built in).
+
+1. Download `sing-box-<version>-windows-amd64.zip` (`-arm64` on ARM PCs), 1.14 or newer, from
+   [sing-box releases](https://github.com/SagerNet/sing-box/releases), and put `sing-box.exe` in the
+   `windows` folder.
+2. Optional, for the tray icon: build it with the [.NET SDK](https://dotnet.microsoft.com/download)
+   (`dotnet build windows\tray -c Release`, or `make windows-tray` on a Mac or Linux machine).
+   Without it, use the commands.
+3. Connect the phone. iPhone: install the **Apple Devices** app (or iTunes) for its USB driver, turn
+   on Personal Hotspot, plug it in and trust the PC. Android: turn on USB tethering.
+4. Open **PowerShell as Administrator** in the `windows` folder:
+
+   ```powershell
+   Set-ExecutionPolicy -Scope Process Bypass
+   .\splitnet.ps1 install                    # copies everything to C:\Program Files\SplitNet
+   .\splitnet.ps1 set nextdns abc123         # optional: your NextDNS profile ID
+   Start-ScheduledTask 'SplitNet Tray'       # the tray icon; it opens at sign-in from now on
+   ```
+
+5. Press **Start SplitNet** in the tray (or run `.\splitnet.ps1 start`), then `.\splitnet.ps1 status`.
+
+More: [windows/README.md](windows/README.md).
+
+### Linux
+
+Needs Python 3.8+, systemd, and sing-box 1.14+. Install sing-box with your package manager
+([all options](https://sing-box.sagernet.org/en/docs/installation/package-manager/)):
+
+| Distribution | sing-box |
+|---|---|
+| Arch | `sudo pacman -S sing-box` |
+| Debian, Ubuntu and derivatives | SagerNet's APT repository (`deb.sagernet.org`), set up as on the page above, then `sudo apt install sing-box` |
+| Anything else | `curl -fsSL https://sing-box.app/install.sh \| sh` (the official script), or the release tarball |
+
+For the tray icon, also GTK 3 and AppIndicator:
+
+| Distribution | Tray packages |
+|---|---|
+| Debian, Ubuntu, Mint, Pop!_OS | `sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1` |
+| Fedora | `sudo dnf install python3-gobject gtk3 libayatana-appindicator-gtk3` |
+| Arch | `sudo pacman -S python-gobject gtk3 libayatana-appindicator` |
+
+On GNOME, the icon also needs the *AppIndicator and KStatusNotifierItem Support* extension (Ubuntu
+has it already). Then:
+
+```bash
+sudo linux/install.sh          # the command, its systemd service, the tray icon, and the splitnet group
+```
+
+Log out and back in once (for the `splitnet` group), connect the phone (iPhone: Personal Hotspot
+on, plug it in, trust the computer; Android: USB tethering), press **Start SplitNet** in the tray or
+run `splitnet start`, then `splitnet status`. More: [linux/README.md](linux/README.md).
+
+### Updating and uninstalling
+
+| | Update (after `git pull`) | Uninstall |
+|---|---|---|
+| macOS | `./install.sh`, `sudo ~/.local/bin/splitnet install-helper`, `splitnet restart`, then reopen the menu bar app | [Uninstalling](#uninstalling) |
+| Windows | Administrator PowerShell in `windows`: `.\splitnet.ps1 install`, then `.\splitnet.ps1 restart` | `.\splitnet.ps1 uninstall` (settings stay in `C:\ProgramData\SplitNet`) |
+| Linux | `sudo linux/install.sh`, then `splitnet restart` | `sudo linux/install.sh --uninstall` (settings stay in `/etc/splitnet`) |
+
+Every version stays off after a restart until you press Start, so a reboot always leaves you on
+your normal network.
+
+### What each version can do
+
+| | macOS | Windows | Linux |
+|---|---|---|---|
+| Steam's game downloads over the phone only | ✓ | ✓ | ✓ |
+| Proton VPN for blocked sites and game engines | ✓ | ✓ | ✓ |
+| The rest of Steam and the game stores through Proton first | ✓ | — (phone only) | — (phone only) |
+| Cloudflare WARP as Proton's stand-in, with speed failover between them | ✓ | — | — |
+| A 4G/5G router on Ethernet in place of the phone | ✓ | — | — |
+| Learns blocked sites by itself | ✓ | — (use `add-domain`) | — (use `add-domain`) |
+| Tray or menu bar app | menu bar | tray | tray |
+| Tested on real hardware | ✓ | not yet | not yet (end to end in Docker) |
+
 ## What goes where
 
-| Traffic | Phone connected | Phone and Proton connected | Only Proton | Neither |
-|---|---|---|---|---|
-| Steam (client, downloads, games, Wine/CrossOver games), other game stores and launchers (Epic and Unreal, GOG, itch.io, Battle.net, EA, Ubisoft, Riot, Roblox, Minecraft…) and your custom apps | phone | **phone** | offline | offline |
-| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | phone | Proton | Proton | Wi-Fi |
-| Other sites and apps the Wi-Fi blocks | phone | Proton | Proton | Wi-Fi |
-| Everything else, plus LAN, printers, the captive portal, Microsoft's download servers, and GitHub (app updates such as Bridgeplay's) | Wi-Fi | Wi-Fi | Wi-Fi | Wi-Fi |
+On the Mac, by default (each column is which links are up; the first one that is up is used):
+
+| Traffic | Order | Nothing but Wi-Fi |
+|---|---|---|
+| Steam's game downloads (its content servers), Wine/CrossOver games, and your custom apps | phone or hotspot router only | offline |
+| The rest of Steam and the other game stores and launchers (sign-in, store, community, market, Epic, GOG, itch.io, Battle.net, EA, Ubisoft, Riot, Roblox, Minecraft…) | Proton → WARP → phone | offline |
+| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | Proton → WARP → phone | Wi-Fi |
+| Other sites and apps the Wi-Fi blocks | Proton → WARP → phone | Wi-Fi |
+| Everything else, plus LAN, printers, the captive portal, Microsoft's download servers, and GitHub (app updates such as Bridgeplay's) | Wi-Fi | Wi-Fi |
+
+With `"proton_scope": "all"` (`splitnet set general proton`), everything else goes Proton → WARP →
+Wi-Fi as well. Lookups always go to NextDNS, encrypted, whatever link the traffic takes. WARP is
+used only in its *Local proxy* mode, and only for TCP: UDP takes the route it would have without
+WARP. If WARP stops getting through (or the network blocks it), SplitNet notices within about 20
+seconds and goes on to the next link. Windows and Linux have no WARP, and keep all of Steam and
+the game stores on the phone (see [What each version can do](#what-each-version-can-do)).
 
 Plugging the phone in or out, or turning Proton on or off, switches the routes within a few seconds
 without a reload, so your other connections stay up. Without the phone, Steam's and the games'
@@ -121,7 +242,7 @@ If the Mac's Wi-Fi itself is joined to the phone's hotspot, there is no other Wi
 SplitNet sees that, and Steam and the games use the Wi-Fi (the phone) instead of going offline. A
 phone plugged in as well is still preferred.
 
-## Install on macOS
+## macOS setup in detail
 
 ### 1. What you need
 
