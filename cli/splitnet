@@ -392,6 +392,13 @@ def load_settings() -> dict:
         # SOCKS proxy whenever it answers, and moves WARP out of its tunnel modes, whose firewall
         # blocks SplitNet and Proton; "off" leaves WARP alone and never routes through it.
         "warp": "off" if raw.get("warp") == "off" else "auto",
+        # A mobile (4G/5G) router plugged in by Ethernet, standing in for the phone for Steam downloads:
+        # "auto" finds one by itself (see ethernet_is_hotspot), "off" never uses one, "enN" names it.
+        "ethernet_hotspot": (raw.get("ethernet_hotspot")
+                             if raw.get("ethernet_hotspot") in ("auto", "off")
+                             or (isinstance(raw.get("ethernet_hotspot"), str)
+                                 and re.fullmatch(r"en\d{1,3}", raw.get("ethernet_hotspot")))
+                             else "auto"),
         "warp_port": (raw.get("warp_port") if isinstance(raw.get("warp_port"), int)
                       and not isinstance(raw.get("warp_port"), bool) and 1024 <= raw.get("warp_port") <= 65535
                       else WARP_DEFAULT_PORT),
@@ -467,6 +474,52 @@ def iface_info(dev: str) -> dict:
     return {"exists": True, "active": active, "ipv4": ipv4, "ipv6": ipv6}
 
 
+HOTSPOT_ROUTER_SUFFIX = " (hotspot router)"
+_eth_hotspot_cache: dict[tuple, tuple[float, bool]] = {}
+
+
+def iface_router(dev: str) -> str | None:
+    out = (run(["ipconfig", "getoption", dev, "router"], timeout=3).stdout or "").strip()
+    return out if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", out) else None
+
+
+def ethernet_is_hotspot(dev: str, wifi_dev: str, settings: dict | None) -> bool:
+    """Is the wired network on `dev` its own internet link (a 4G/5G router, or any network that isn't
+    the one the Wi-Fi is on)? Then Steam downloads can use it like the phone. With the setting
+    "auto": it has a router of its own, a different one from the Wi-Fi's, a different DHCP domain
+    (the campus's wired network shares the Wi-Fi's), and reaches the internet from a different
+    public address than the Wi-Fi does. Remembered for 10 minutes (a minute when it isn't one), so
+    the watcher's passes don't fetch anything; plugging it into another router starts afresh."""
+    choice = settings.get("ethernet_hotspot", "auto") if settings is not None else "off"
+    if choice == "off":
+        return False
+    if choice != "auto":
+        return dev == choice
+    router = iface_router(dev)
+    if not router:
+        return False
+    key = (dev, router, iface_info(dev).get("ipv4"))
+    hit = _eth_hotspot_cache.get(key)
+    if hit and time.monotonic() - hit[0] < (600 if hit[1] else 60):
+        return hit[1]
+    verdict = _own_internet_link(dev, wifi_dev, router)
+    _eth_hotspot_cache[key] = (time.monotonic(), verdict)
+    return verdict
+
+
+def _own_internet_link(dev: str, wifi_dev: str, router: str) -> bool:
+    if iface_router(wifi_dev) == router:
+        return False
+    domain = (get_dhcp_domain(dev) or "").lower()
+    if domain and domain == (get_dhcp_domain(wifi_dev) or "").lower():
+        return False
+    ok, eth_ip = curl_check(IP_URL, iface=dev, timeout=4)
+    if not ok:
+        return False
+    wifi_ok, wifi_ip = curl_check(IP_URL, iface=wifi_dev, timeout=4)
+    return not (wifi_ok and wifi_ip == eth_ip)
+
+
 def detect_interfaces(settings: dict) -> tuple[str, str | None, str]:
     ports = hardware_ports()
     wifi_dev = settings.get("wifi_interface", "auto")
@@ -477,7 +530,7 @@ def detect_interfaces(settings: dict) -> tuple[str, str | None, str]:
     if cell_setting != "auto":
         name = next((n for n, d in ports if d == cell_setting), cell_setting)
         return wifi_dev, cell_setting, name
-    cell_dev, cell_label = pick_phone_link(ports, wifi_dev, iface_table())
+    cell_dev, cell_label = pick_phone_link(ports, wifi_dev, iface_table(), settings)
     return wifi_dev, cell_dev, cell_label
 
 
@@ -526,8 +579,11 @@ def wifi_is_phone(wifi_dev: str, ipv4: str | None = None) -> bool:
     return bool(ipv4) and iface_is_metered(wifi_dev)
 
 
-def pick_phone_link(ports: list[tuple[str, str]], wifi_dev: str, table: dict[str, dict]) -> tuple[str | None, str]:
+def pick_phone_link(ports: list[tuple[str, str]], wifi_dev: str, table: dict[str, dict],
+                    settings: dict | None = None) -> tuple[str | None, str]:
     """The phone's own link to the Mac, however it is plugged in. In order:
+      0. a 4G/5G router on Ethernet (ethernet_is_hotspot; only with settings given): it is there
+         for exactly this, and leaves the phone free;
       1. a port macOS names after the phone: iPhone USB, an Android phone's USB tethering (shown
          under the phone's name, or as RNDIS/NCM), an iPad;
       2. any other adapter macOS treats as a phone's (iface_is_metered): a tether under a generic
@@ -552,6 +608,10 @@ def pick_phone_link(ports: list[tuple[str, str]], wifi_dev: str, table: dict[str
         info = table.get(dev) or {}
         return bool(info.get("active") and info.get("ipv4"))
 
+    if settings is not None:
+        for name, dev in generic:
+            if up(dev) and not iface_is_metered(dev) and ethernet_is_hotspot(dev, wifi_dev, settings):
+                return dev, name + HOTSPOT_ROUTER_SUFFIX
     for name, dev in named:
         if up(dev):
             return dev, name
@@ -953,6 +1013,19 @@ WARP_DAEMON_PATHS = [
     r"^/Applications/Cloudflare WARP\.app/Contents/Resources/CloudflareWARP$",
 ]
 WARP_DEFAULT_PORT = 40000
+# Where WARP's own encrypted tunnel goes (Cloudflare's published ingress ranges, consumer and
+# Zero Trust, MASQUE and WireGuard). Kept out of utun19 so that UDP stream skips sing-box's
+# userspace stack: through it WARP measured ~320 ms to its edge, straight over Wi-Fi ~40 ms.
+# Only WARP's daemon talks to these, and it is pinned to Wi-Fi anyway.
+WARP_EDGE_CIDRS = [
+    "162.159.192.0/24",
+    "162.159.193.0/24",
+    "162.159.197.0/24",
+    "162.159.198.0/24",
+    "2606:4700:100::/48",
+    "2606:4700:102::/48",
+    "2606:4700:103::/48",
+]
 WARP_CLI_PATHS = ["/usr/local/bin/warp-cli", "/Applications/Cloudflare WARP.app/Contents/Resources/warp-cli"]
 PROTON_AUTH_DOMAINS = [
     "vpn-api.proton.me",
@@ -1187,6 +1260,99 @@ def fix_warp_mode(settings: dict) -> str | None:
                + ". Set WARP's mode to \"Local proxy\" in its preferences"))
 
 
+# ---------------------------------------------------------------------------------------------
+# Health + speed failover between Proton and WARP (asked for on 2026-12-14). Proton keeps priority;
+# while both pass traffic the watcher times how long each takes to open a connection to the same
+# neutral addresses, and ProtonSpeed moves everyday traffic to WARP when Proton is far slower.
+# ---------------------------------------------------------------------------------------------
+
+SPEED_TARGETS = ("8.8.8.8", "9.9.9.9")  # anycast, close to any exit: compares the paths, not the sites
+
+
+def warp_connect_ms(port: int, ip: str, dport: int = 443, timeout: float = 2.0) -> float | None:
+    """How long WARP's proxy takes to open a TCP connection to ip:dport, in ms (None if it can't)."""
+    try:
+        s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    except OSError:
+        return None
+    try:
+        s.settimeout(timeout)
+        s.sendall(b"\x05\x01\x00")
+        if s.recv(2) != b"\x05\x00":
+            return None
+        t = time.monotonic()
+        s.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(ip) + dport.to_bytes(2, "big"))
+        reply = s.recv(10)
+        if len(reply) < 2 or reply[1] != 0:
+            return None
+        return (time.monotonic() - t) * 1000
+    except OSError:
+        return None
+    finally:
+        s.close()
+
+
+def best_ms(measure, targets=SPEED_TARGETS) -> float | None:
+    times = [ms for ms in (measure(ip) for ip in targets) if ms is not None]
+    return min(times) if times else None
+
+
+class ProtonSpeed:
+    """Decides when a connected Proton is slow enough to leave for WARP, and when to come back.
+    A sample (one every ~15 s) is slow when Proton takes over 3x WARP's time and at least 250 ms
+    more, or fails while WARP answers; two in a row (~30 s) move everyday traffic to WARP. Back once
+    three in a row (~45 s) are within 2x WARP's time or 120 ms of it, so a borderline server doesn't
+    make traffic flap between the two."""
+    ENTER, LEAVE = 2, 3
+
+    def __init__(self) -> None:
+        self.slow, self.bad, self.good = False, 0, 0
+        self.last: tuple[float | None, float | None] = (None, None)
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def step(self, proton_ms: float | None, warp_ms: float | None) -> str | None:
+        self.last = (proton_ms, warp_ms)
+        if warp_ms is None:
+            return None  # nothing to compare with
+        slow = proton_ms is None or (proton_ms > 3 * warp_ms and proton_ms - warp_ms >= 250)
+        fine = proton_ms is not None and (proton_ms <= 2 * warp_ms or proton_ms - warp_ms <= 120)
+        if not self.slow:
+            self.bad = self.bad + 1 if slow else 0
+            if self.bad >= self.ENTER:
+                self.slow, self.bad, self.good = True, 0, 0
+                return "slow"
+        else:
+            self.good = self.good + 1 if fine else 0
+            if self.good >= self.LEAVE:
+                self.slow, self.bad, self.good = False, 0, 0
+                return "recovered"
+        return None
+
+
+def fmt_ms(ms: float | None) -> str:
+    return "failed" if ms is None else f"{ms:.0f} ms"
+
+
+def write_speed(data: dict) -> None:
+    try:
+        path = RUNTIME_DIR / "speed"
+        path.write_text(json.dumps(dict(data, updated=int(time.time()))) + "\n")
+        path.chmod(0o644)
+    except Exception:
+        pass
+
+
+def read_speed() -> dict | None:
+    for path in (d / "speed" for d in state_dirs()):
+        try:
+            return json.loads(path.read_text())
+        except Exception:
+            continue
+    return None
+
+
 PROTON_PREFS_REL = Path("Library/Containers/ch.protonvpn.mac/Data/Library/Preferences/ch.protonvpn.mac.plist")
 
 
@@ -1245,13 +1411,13 @@ def plan_routes(
 ) -> dict:
     """Which egress each class of traffic uses, given what is connected right now.
     warp says Cloudflare WARP's local proxy is up: it stands in for Proton while Proton isn't
-    connected (everyday, blocked sites, engines; games after the phone), ahead of the phone and of
+    connected (everyday, blocked sites, engines, game services), ahead of the phone and of
     the bare Wi-Fi, and instead of the kill-switch's hold (WARP hides traffic from the campus too).
     WARP's proxy carries TCP only; plan_selectors gives each such route a UDP twin.
     - Steam downloads (and custom cellular rules): strictly the phone's mobile data; without it
       their route is "none" (hold-out), never Proton or campus Wi-Fi.
     - All other game-related services (Steam client/store/community/CM/cloud, Bridgeplay/Xbox Live,
-      game stores/launchers/sites): Proton priority #1, fallback to cellular, never campus Wi-Fi.
+      game stores/launchers/sites): Proton priority #1, then WARP, then cellular, never campus Wi-Fi.
     - Game engines (Unity, Godot): Proton -> cellular -> Wi-Fi.
     - Blocked sites/apps (gambling, streaming, torrents, learned): Proton -> cellular -> Wi-Fi (or
       hold-out when proton_hold is active so blocked traffic never leaks during a Proton drop).
@@ -1268,8 +1434,10 @@ def plan_routes(
     w = "warp" if warp else None
     blocked = "proton" if proton_dev else (w or phone or ("none" if hold else "wifi"))
     engines = "proton" if proton_dev else (w or phone or "wifi")
-    # All non-download game services: Proton priority #1, then cellular, then WARP, never bare campus Wi-Fi.
-    games_online = "proton" if proton_dev else (phone or w or "none")
+    # All non-download game services (Steam login/store/community/market...): Proton priority #1, then
+    # WARP, then the phone's data, never bare campus Wi-Fi (asked for on 2026-12-14). Their UDP has no
+    # WARP: its twin keeps the phone.
+    games_online = "proton" if proton_dev else (w or phone or "none")
     # Everyday / other traffic: Proton when proton_scope == "all" and Proton is healthy, else WARP;
     # without either, held on hold-out when kill-switch holds (stall/reconnect/"on"), else Wi-Fi.
     general = ("proton" if proton_dev else (w or ("none" if hold else "wifi"))) if proton_scope == "all" else "wifi"
@@ -1608,7 +1776,7 @@ def build_config(
         selector("engines-via", ["cellular-out", "proton-out", "warp-out", "wifi-out"]),
         selector("engines-udp-via", ["cellular-out", "proton-out", "wifi-out"]),
         # All other game-related services: Proton first, then cellular, then WARP, else hold-out (never bare campus Wi-Fi).
-        selector("game-via", ["proton-out", "cellular-out", "warp-out", "wifi-out", "hold-out"]),
+        selector("game-via", ["proton-out", "warp-out", "cellular-out", "wifi-out", "hold-out"]),
         selector("game-udp-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
         selector("proton-auth-via", ["cellular-out", "proton-out", "wifi-out"]),
         selector("blocked-via", ["proton-out", "warp-out", "cellular-out", "wifi-out", "hold-out"]),
@@ -1752,7 +1920,9 @@ def build_config(
                 "mtu": 4064,
                 "auto_route": True,
                 "strict_route": False,
-                "route_exclude_address": list(dict.fromkeys(pinned_cidrs(settings) + LOCAL_TUN_EXCLUDES)),
+                "route_exclude_address": list(dict.fromkeys(
+                    pinned_cidrs(settings) + LOCAL_TUN_EXCLUDES
+                    + ([] if settings.get("warp") == "off" else WARP_EDGE_CIDRS))),
                 # gvisor is required on macOS: system/mixed TCP NAT resets connections on Darwin
                 # utun with strict_route=False (2026-12-09: curl 35 Connection reset by peer).
                 # Raising MTU to 4064 above cuts gVisor packet/syscall overhead ~2.7x safely.
@@ -2385,6 +2555,40 @@ def bounce_phone_service(dev: str) -> str | None:
     return svc
 
 
+def service_order_all() -> list[tuple[str, str]]:
+    """Every network service in macOS's order, disabled ones too (as (name, device))."""
+    items, cur = [], None
+    for line in run(["networksetup", "-listnetworkserviceorder"]).stdout.splitlines():
+        m = re.match(r"^\((?:\d+|\*)\)\s+(.+)$", line.strip())
+        if m:
+            cur = m.group(1)
+        elif line.strip().startswith("(Hardware Port:") and cur:
+            dm = re.search(r"Device:\s*([^)]*)\)", line)
+            items.append((cur, dm.group(1).strip() if dm else ""))
+            cur = None
+    return items
+
+
+def keep_wifi_ahead(dev: str, wifi_dev: str) -> str | None:
+    """Root only. Puts the Wi-Fi's network service ahead of the one on `dev` (a hotspot router on
+    Ethernet), so macOS keeps its default route on the Wi-Fi: otherwise everything outside SplitNet's
+    tunnel (Proton's and WARP's own connections, system services) would run on mobile data. Without
+    Wi-Fi the router's service still becomes the default by itself. Returns a line for the log."""
+    order = service_order_all()
+    names = [n for n, _ in order]
+    eth = next((n for n, d in order if d == dev), None)
+    wifi = next((n for n, d in order if d == wifi_dev), None)
+    if not eth or not wifi or names.index(wifi) < names.index(eth):
+        return None
+    names.remove(eth)
+    names.insert(names.index(wifi) + 1, eth)
+    res = run(["networksetup", "-ordernetworkservices", *names])
+    if res.returncode != 0:
+        return f"Couldn't put {wifi} ahead of {eth} in the network service order: {(res.stderr or res.stdout).strip()}"
+    return (f"Hotspot router on {eth} ({dev}): moved {wifi} ahead of it in the network service order, "
+            "so only Steam downloads use its data")
+
+
 def service_order_list() -> list[tuple[str, str]]:
     res = run(["networksetup", "-listnetworkserviceorder"])
     items = []
@@ -2810,7 +3014,12 @@ PHONE_PORT_RE = re.compile(
 
 
 def phone_devices() -> list[str]:
-    return [dev for name, dev in hardware_ports() if PHONE_PORT_RE.search(name)]
+    devs = [dev for name, dev in hardware_ports() if PHONE_PORT_RE.search(name)]
+    try:  # a hotspot router named in the settings is kept out of Internet Sharing like a phone
+        eth = load_settings().get("ethernet_hotspot", "auto")
+    except Exception:
+        eth = "auto"
+    return devs + ([eth] if eth not in ("auto", "off") and eth not in devs else [])
 
 
 def tether_conflicts() -> list[str]:
@@ -3356,7 +3565,8 @@ class LogTail:
 def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_phone: bool = False,
              phone_no_data: bool = False, phone_not_5g: bool = False,
              auth_cell_dev: str | None = None, proton_scope: str = "blocked",
-             proton_no_data: bool = False, proton_hold: bool = False, warp: bool = False) -> str:
+             proton_no_data: bool = False, proton_hold: bool = False, warp: bool = False,
+             proton_slow: bool = False) -> str:
     """The links in use, as the watcher compares them from one pass to the next."""
     return (f"cell={cell_dev or '-'} proton={proton_dev or '-'} dns={dns_path}" + (" wifi=phone" if wifi_phone else "")
             + (" phone=nodata" if phone_no_data and not cell_dev else "")
@@ -3364,6 +3574,7 @@ def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_p
             + (f" auth={auth_cell_dev}" if auth_cell_dev and not cell_dev and not phone_no_data else "")
             + (" proton=nodata" if proton_no_data and not proton_dev else "")
             + (" proton=hold" if proton_hold and not proton_dev else "")
+            + (" proton=slow" if proton_slow and not proton_dev else "")
             + (" warp=on" if warp else "")
             + (" scope=all" if proton_scope == "all" else ""))
 
@@ -3432,6 +3643,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     warp_ok = bool(current.get("warp")) or " warp=on" in applied
     warp_bad = warp_good = warp_missing = 0
     warp_failed = False
+    speed, speed_dev = ProtonSpeed(), None
+    eth_setup_done: set[str] = set()
     pending, seen = None, 0
     dns_path = current.get("dns", "wifi")
     doh_fail = doh_ok_n = 0
@@ -3565,6 +3778,46 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 if warp_failed:
                     append_splitnet_log("Cloudflare WARP's proxy is getting through again")
 
+        # Health + speed failover: while Proton and WARP both pass traffic, time each one every ~15 s;
+        # a Proton far slower than WARP hands everyday traffic (and everything else it carries) to
+        # WARP until it speeds up again. Only ever towards WARP: never onto the bare Wi-Fi.
+        comparable = bool(proton_raw and warp_ok and not proton_no_data)
+        if not comparable or proton_raw != speed_dev:
+            if speed.slow:
+                append_splitnet_log("Proton VPN is no longer compared with Cloudflare WARP ("
+                                    + ("WARP isn't available" if proton_raw and not warp_ok else "Proton changed")
+                                    + "); its traffic goes back to Proton's own health checks")
+            speed.reset()
+            speed_dev = proton_raw
+        if tick % 5 == 2 and warp_ok and (comparable or not proton_raw):
+            wport = int(settings.get("warp_port", WARP_DEFAULT_PORT))
+            p_ms = best_ms(lambda ip: connect_ms(ip, proton_raw)) if comparable else None
+            w_ms = best_ms(lambda ip: warp_connect_ms(wport, ip))
+            event = speed.step(p_ms, w_ms) if comparable else None
+            write_speed({"proton_dev": proton_raw if comparable else None, "proton_ms": p_ms,
+                         "warp_ms": w_ms, "proton_slow": speed.slow})
+            if event == "slow":
+                append_splitnet_log(f"Proton VPN ({proton_raw}) is much slower than Cloudflare WARP "
+                                    f"({fmt_ms(p_ms)} vs {fmt_ms(w_ms)} to open a connection); "
+                                    "its traffic uses WARP until Proton speeds up")
+            elif event == "recovered":
+                append_splitnet_log(f"Proton VPN ({proton_raw}) is fast again ({fmt_ms(p_ms)} vs WARP's "
+                                    f"{fmt_ms(w_ms)}); traffic is back on Proton")
+        proton_slow = speed.slow
+        if proton_slow:
+            proton_dev, proton_hold = None, False
+
+        # A hotspot router on Ethernet: keep the Wi-Fi ahead of it in macOS's service order (once
+        # per plug-in), so only what SplitNet sends there uses its data.
+        cell_is_router = bool(cell_dev and cell_label.endswith(HOTSPOT_ROUTER_SUFFIX))
+        if cell_is_router and cell_up and cell_dev not in eth_setup_done and AS_ROOT:
+            eth_setup_done.add(cell_dev)
+            note = keep_wifi_ahead(cell_dev, wifi_dev)
+            if note:
+                append_splitnet_log(note)
+        elif not cell_is_router or not cell_up:
+            eth_setup_done.discard(cell_dev or "")
+
         # The phone's network (5G or LTE), about once a minute while it's connected (every ~15 s with
         # steam_5g_only on): each change goes in the log, so status can tell which network the phone
         # was on when its data dropped.
@@ -3648,8 +3901,9 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         # use the phone link (cell_alive). A network not heard of for PHONE_NET_FRESH (Bluetooth off)
         # doesn't hold Steam back.
         was_not_5g = not_5g
-        not_5g = bool(five_g_only and (cell_up or wifi_phone) and phone_net and not phone_net.startswith("5G")
-                      and time.monotonic() - net_seen < PHONE_NET_FRESH)
+        # A hotspot router's network isn't known (the phone's reports are about the phone).
+        not_5g = bool(five_g_only and (cell_up or wifi_phone) and not cell_is_router and phone_net
+                      and not phone_net.startswith("5G") and time.monotonic() - net_seen < PHONE_NET_FRESH)
         if not_5g != was_not_5g:
             if not_5g:
                 append_splitnet_log(f"Steam only on 5G: the phone is on {phone_net}; Steam waits for 5G")
@@ -3812,7 +4066,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         auth_cell = cell_dev if (cell_alive and not cell_up) else None
         want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
                         auth_cell_dev=auth_cell, proton_scope=proton_scope, proton_no_data=proton_no_data,
-                        proton_hold=proton_hold, warp=warp_ok)
+                        proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow)
         if want == applied and not force_reload:
             pending, seen = None, 0
             time.sleep(3)
@@ -3854,7 +4108,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     not_5g = False
                 want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
                                 proton_scope=proton_scope, proton_no_data=proton_no_data,
-                                proton_hold=proton_hold, warp=warp_ok)
+                                proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow)
                 if want == applied and not force_reload:
                     pending, seen = None, 0
                     time.sleep(5)
@@ -3883,6 +4137,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             wifi_phone_alive=wifi_phone_alive, proton_no_data=proton_no_data, proton_hold=proton_hold,
             warp=warp_ok,
         )
+        meta["proton_slow"] = proton_slow
         if not ok:
             append_splitnet_log(f"watch: config for [{want}] failed check: {msg}")
             pending, seen, force_reload = None, 0, False
@@ -3969,6 +4224,7 @@ def state_record(meta: dict, sig: str) -> dict:
         "proton": meta.get("proton_dev"),
         "proton_no_data": bool(meta.get("proton_no_data")),
         "proton_hold": bool(meta.get("proton_hold")),
+        "proton_slow": bool(meta.get("proton_slow")),
         "proton_scope": meta.get("proton_scope", "all"),
         "proton_killswitch": meta.get("proton_killswitch", "auto"),
         "warp": bool(meta.get("warp")),
@@ -4785,7 +5041,9 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "mode": mode,
         "warp": {"off": warp_off, "port": warp_port, "proxy": (not warp_off) and warp_socks_answers(warp_port),
                  "in_use": bool(mode and mode.get("warp")), "tunnel_mode": warp_mode_bad},
+        "speed": read_speed() if running else None,
         "proton": {"connected": bool(proton_dev), "iface": proton_dev,
+                   "slow": bool(mode and mode.get("proton_slow")),
                    "no_data": bool(mode and mode.get("proton_no_data")),
                    "hold": bool(mode and mode.get("proton_hold"))},
         "proton_scope": settings.get("proton_scope", "all"),
@@ -4800,6 +5058,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
              "phone_no_data": bool(mode.get("phone_no_data")),
              "phone_not_5g": bool(mode.get("phone_not_5g")),
              "proton_no_data": bool(mode.get("proton_no_data")),
+             "proton_slow": bool(mode.get("proton_slow")),
              "proton_hold": bool(mode.get("proton_hold"))}
             if mode and "steam" in mode
             else plan_routes(cell_stats["active"] and cell_stats["ifscope_ok"], proton_dev,
@@ -4841,6 +5100,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"  NextDNS Profile: {snap['nextdns_id'] or 'none'}   NextDNS.app: {snap['nextdns_app']}   Default Route: {snap['primary_default'] or '?'}")
     pr = snap["proton"]
     pr_label = (c(f"connected ({pr['iface']}, traffic stalled)", YELLOW) if pr["connected"] and pr.get("no_data")
+                else c(f"connected ({pr['iface']}), but much slower than WARP: traffic uses WARP until it speeds up",
+                       YELLOW) if pr["connected"] and pr.get("slow")
                 else c(f"connected ({pr['iface']})", GREEN) if pr["connected"]
                 else "not connected")
     print(f"  Proton VPN: {pr_label}")
@@ -4852,6 +5113,11 @@ def cmd_status(args: argparse.Namespace) -> int:
                 else c(f"proxy on 127.0.0.1:{wp.get('port')} isn't getting traffic through", YELLOW) if wp.get("proxy")
                 else "not running (or not in \"Local proxy\" mode)")
     print(f"  Cloudflare WARP: {wp_label}")
+    sp = snap.get("speed") or {}
+    if sp and time.time() - sp.get("updated", 0) < 120 and (sp.get("proton_ms") or sp.get("warp_ms")):
+        parts = ([f"Proton {fmt_ms(sp.get('proton_ms'))}"] if sp.get("proton_dev") else []) + \
+                ([f"WARP {fmt_ms(sp.get('warp_ms'))}"] if sp.get("warp_ms") is not None else [])
+        print(f"  Time to connect: {' · '.join(parts)}  ({int(time.time() - sp['updated'])} s ago)")
     if snap["running"]:
         r = snap["routes"]
         names = {"cellular": c("cellular", CYAN), "proton": c("Proton", GREEN), "wifi": c("Wi-Fi (no other link)", YELLOW),
@@ -4883,6 +5149,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         )
         gen = r.get("general", "wifi")
         gen_label = (c("Proton", GREEN) if gen == "proton"
+                     else c("Cloudflare WARP (Proton is much slower right now)", YELLOW)
+                     if (gen == "warp" and r.get("proton_slow"))
                      else c("Cloudflare WARP (Proton not connected)", GREEN) if gen == "warp"
                      else c("nothing: held until Proton recovers (kill-switch)", YELLOW) if (gen == "none" and r.get("proton_no_data"))
                      else c("nothing: held until Proton reconnects (kill-switch)", YELLOW) if gen == "none"
@@ -5217,6 +5485,23 @@ def cmd_steam_5g_only(args: argparse.Namespace) -> int:
     print(c("Steam and games now use the phone only while it's on 5G; on LTE they wait." if s["steam_5g_only"]
             else "Steam and games use the phone on any network again.", GREEN)
           + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
+    return 0
+
+
+def cmd_ethernet_hotspot(args: argparse.Namespace) -> int:
+    s = load_settings()
+    if args.state is None:
+        print(s["ethernet_hotspot"])
+        return 0
+    if args.state not in ("auto", "off") and not re.fullmatch(r"en\d{1,3}", args.state):
+        print(c("Use auto, off, or a device name such as en8 (see: networksetup -listallhardwareports).", RED))
+        return 2
+    s["ethernet_hotspot"] = args.state
+    save_settings(s)
+    msg = {"auto": "A 4G/5G router plugged in by Ethernet is found by itself and used for Steam downloads.",
+           "off": "Ethernet is never used for Steam downloads."}.get(
+        args.state, f"{args.state} is treated as a hotspot router for Steam downloads.")
+    print(c(msg, GREEN) + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
     return 0
 
 
@@ -5907,6 +6192,9 @@ def main() -> int:
     sub.add_parser("learned", help="List sites learned as blocked on Wi-Fi")
     p_5g = sub.add_parser("steam-5g-only", help="Let Steam and games use the phone only while it's on 5G (on/off)")
     p_5g.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
+    p_eth = sub.add_parser("ethernet-hotspot",
+                           help="A 4G/5G router on Ethernet for Steam downloads: auto (default), off, or enN")
+    p_eth.add_argument("state", nargs="?", help="auto, off or a device (en8); leave out to print it")
     p_set = sub.add_parser("set", help="Quick picks: general proton|wifi, proton auto|off, killswitch auto|on|off")
     p_set.add_argument("key", choices=sorted(QUICK_SETTINGS))
     p_set.add_argument("value", nargs="?", help="Leave out to print the current value")
@@ -5989,6 +6277,8 @@ def main() -> int:
         return cmd_keep_on_wifi(args)
     if cmd == "steam-5g-only":
         return cmd_steam_5g_only(args)
+    if cmd == "ethernet-hotspot":
+        return cmd_ethernet_hotspot(args)
     if cmd == "set":
         return cmd_set(args)
     if cmd == "probe":

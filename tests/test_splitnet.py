@@ -53,6 +53,11 @@ for _m in (sn, rsn):
     _m.detect_warp = lambda settings=None: False
     _m.warp_through = lambda port, timeout=6.0: (False, "no WARP in tests")
     _m.fix_warp_mode = lambda settings: None
+REAL_WARP_CONNECT_MS, REAL_ETH_IS_HOTSPOT, REAL_WRITE_SPEED = sn.warp_connect_ms, sn.ethernet_is_hotspot, sn.write_speed
+for _m in (sn, rsn):
+    _m.warp_connect_ms = lambda port, ip, dport=443, timeout=2.0: None
+    _m.ethernet_is_hotspot = lambda dev, wifi_dev, settings: False
+    _m.write_speed = lambda data: None
 SING_BOX =shutil.which("sing-box") or ("/opt/homebrew/bin/sing-box" if Path("/opt/homebrew/bin/sing-box").exists() else None)
 
 
@@ -1372,6 +1377,11 @@ class WifiOutage(unittest.TestCase):
             "warp_through": lambda port, timeout=6.0: ((True, "104.28.220.169") if state.get("warp_data", True)
                                                        else (False, "curl: (97) Can't complete SOCKS5 connection")),
             "fix_warp_mode": lambda s: state.pop("warp_fix", None),
+            # "p_ms"/"w_ms": how long Proton / WARP take to open a connection (None: it fails).
+            "connect_ms": lambda ip, iface=None, port=443: state.get("p_ms", 60.0),
+            "warp_connect_ms": lambda port, ip, dport=443, timeout=2.0: (state.get("w_ms", 50.0)
+                                                                          if state.get("warp") else None),
+            "write_speed": lambda data: None,
             "iface_info": iface_info,
             "pid_alive": lambda pid: True,
             "rotate_log_if_big": lambda: None,
@@ -4019,8 +4029,11 @@ class Warp(Sandbox):
             r = sn.plan_routes(cell, None, proton_scope="all", warp=True)
             self.assertEqual((r["general"], r["blocked"], r["engines"]), ("warp", "warp", "warp"), cell)
             self.assertEqual(r["steam"], "cellular" if cell else "none")
-            # Game services keep the phone (it carries their UDP), then WARP, never the bare Wi-Fi.
-            self.assertEqual(r["games_online"], "cellular" if cell else "warp")
+            # Game services (Steam login/store/community): WARP, then the phone, never the bare Wi-Fi.
+            self.assertEqual(r["games_online"], "warp")
+            self.assertEqual(sn.plan_routes(cell, None, proton_scope="all")["games_online"],
+                             "cellular" if cell else "none")
+            self.assertEqual(sn.plan_routes(cell, "utun5", proton_scope="all", warp=True)["games_online"], "proton")
             self.assertEqual(r["proton_auth"], "cellular" if cell else "wifi")  # Proton's login never needs WARP
             with_proton = sn.plan_routes(cell, "utun5", proton_scope="all", warp=True)
             self.assertEqual((with_proton["general"], with_proton["blocked"]), ("proton", "proton"))
@@ -4041,7 +4054,8 @@ class Warp(Sandbox):
         # With the phone, blocked UDP takes the phone.
         sel = sn.plan_selectors(settings(proton_scope="all"), True, None, "wifi", warp=True)
         self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "cellular-out"))
-        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("cellular-out", "cellular-out"))
+        # Steam login/store/community go through WARP before the phone; their UDP keeps the phone.
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "cellular-out"))
         # Lookups never go to WARP (the DNS selectors have no WARP option).
         self.assertNotIn("warp-out", (sel["dns-via"], sel["blocked-dns-via"], sel["steam-dns-via"]))
 
@@ -4087,6 +4101,16 @@ class Warp(Sandbox):
     def test_warp_off_in_settings_is_never_used(self):
         _, meta = sn.build_config(settings(proton_scope="all", warp="off"), cell_up=False, proton_dev=None, warp=True)
         self.assertEqual((meta["warp"], meta["selectors"]["general-via"]), (False, "wifi-out"))
+
+    def test_warps_own_tunnel_skips_utun19(self):
+        # Through sing-box's userspace stack WARP measured ~320 ms to its edge; straight out ~40 ms.
+        cfg, _ = sn.build_config(settings(proton_scope="all"), cell_up=False, proton_dev=None, warp=True)
+        excl = cfg["inbounds"][0]["route_exclude_address"]
+        for cidr in ("162.159.198.0/24", "162.159.197.0/24", "2606:4700:102::/48"):
+            self.assertIn(cidr, excl)
+        self.assertIn("fe80::/10", excl)
+        off, _ = sn.build_config(settings(proton_scope="all", warp="off"), cell_up=False, proton_dev=None)
+        self.assertNotIn("162.159.198.0/24", off["inbounds"][0]["route_exclude_address"])
 
     @unittest.skipUnless(SING_BOX, "sing-box not installed")
     def test_sing_box_accepts_the_warp_config(self):
@@ -4215,6 +4239,168 @@ class WarpWatch(unittest.TestCase):
         up = {"ip": self.IP, "nextdns": True, "alt": False, "warp_fix": "Cloudflare WARP was connected in its Warp mode"}
         self.run_passes([up] * 2, logs=logs, selected=[])
         self.assertTrue(any("its Warp mode" in m for m in logs), logs)
+
+
+class ProtonSpeedFailover(unittest.TestCase):
+    """Health + speed failover (asked for on 2026-12-14): Proton keeps priority, but a connected
+    Proton far slower than WARP hands its traffic to WARP until it speeds up."""
+
+    def test_two_slow_samples_move_to_warp_and_three_fine_ones_move_back(self):
+        sp = sn.ProtonSpeed()
+        self.assertIsNone(sp.step(900, 60))   # one slow sample isn't enough
+        self.assertEqual(sp.step(950, 60), "slow")
+        self.assertTrue(sp.slow)
+        self.assertIsNone(sp.step(100, 60))
+        self.assertIsNone(sp.step(110, 60))
+        self.assertEqual(sp.step(90, 60), "recovered")
+        self.assertFalse(sp.slow)
+
+    def test_failures_count_as_slow_only_while_warp_answers(self):
+        sp = sn.ProtonSpeed()
+        for _ in range(5):
+            self.assertIsNone(sp.step(None, None))  # nothing to compare with
+        self.assertFalse(sp.slow)
+        sp.step(None, 50)
+        self.assertEqual(sp.step(None, 50), "slow")
+
+    def test_a_borderline_proton_neither_leaves_nor_flaps(self):
+        sp = sn.ProtonSpeed()
+        for p in (200, 260, 300, 240):  # slower than WARP's 80 ms, but not 3x and 250 ms worse
+            self.assertIsNone(sp.step(p, 80))
+        self.assertFalse(sp.slow)
+        sp.step(900, 80), sp.step(900, 80)
+        for p in (300, 100, 300, 100, 100):  # in between: the fine streak restarts
+            sp.step(p, 80)
+        self.assertTrue(sp.slow)
+        self.assertEqual(sp.step(100, 80), "recovered")
+
+    def test_link_sig_marks_a_slow_proton(self):
+        self.assertIn(" proton=slow", sn.link_sig(None, None, "wifi", warp=True, proton_slow=True))
+        self.assertNotIn("slow", sn.link_sig(None, "utun5", "wifi", warp=True, proton_slow=True))
+
+    def test_warp_connect_ms_times_the_socks_connect(self):
+        import socket as _socket
+        import threading as _threading
+        for reply, ok in ((b"\x05\x00\x00\x01" + bytes(6), True), (b"\x05\x04\x00\x01" + bytes(6), False)):
+            srv = _socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+
+            def serve(srv=srv, reply=reply):
+                conn, _ = srv.accept()
+                conn.recv(3)
+                conn.sendall(b"\x05\x00")
+                conn.recv(10)
+                conn.sendall(reply)
+                conn.close()
+
+            th = _threading.Thread(target=serve, daemon=True)
+            th.start()
+            ms = REAL_WARP_CONNECT_MS(port, "8.8.8.8")
+            th.join(2)
+            srv.close()
+            self.assertEqual(ms is not None, ok, reply)
+        self.assertIsNone(REAL_WARP_CONNECT_MS(1, "8.8.8.8"))  # nothing listening
+
+
+class ProtonSpeedWatch(unittest.TestCase):
+    IP = WifiOutage.IP
+    run_passes = WifiOutage.run_passes
+
+    def test_a_slow_proton_hands_traffic_to_warp_and_gets_it_back(self):
+        configs, logs = [], []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True, "w_ms": 60.0, "p_ms": 80.0}
+        passes = [up] * 6 + [dict(up, p_ms=1200.0)] * 15 + [up] * 20
+        self.run_passes(passes, configs=configs, selected=[], logs=logs,
+                        start_sig="cell=- proton=utun5 dns=wifi warp=on scope=all",
+                        extra_fakes={"detect_proton": lambda: "utun5",
+                                     "load_settings": lambda: settings(learn_blocked=False, proton_scope="all")})
+        self.assertEqual([c["proton_dev"] for c in configs], [None, "utun5"], configs)
+        self.assertTrue(any("much slower than Cloudflare WARP" in m for m in logs), logs)
+        self.assertTrue(any("fast again" in m for m in logs), logs)
+
+    def test_without_warp_a_slow_proton_is_kept(self):
+        configs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": False, "p_ms": 1500.0}
+        self.run_passes([up] * 20, configs=configs, selected=[],
+                        start_sig="cell=- proton=utun5 dns=wifi scope=all",
+                        extra_fakes={"detect_proton": lambda: "utun5",
+                                     "load_settings": lambda: settings(learn_blocked=False, proton_scope="all")})
+        self.assertEqual(configs, [])
+
+
+class EthernetHotspot(unittest.TestCase):
+    """A 4G/5G router plugged in by Ethernet stands in for the phone (asked for on 2026-12-14)."""
+    PORTS = [("Wi-Fi", "en0"), ("USB 10/100/1G/2.5G LAN", "en8"), ("iPhone USB", "en7"),
+             ("Thunderbolt Bridge", "bridge0")]
+
+    def table(self, *up):
+        return {d: {"active": d in up, "ipv4": "192.168.8.100" if d in up else None, "ipv6": []}
+                for _, d in self.PORTS}
+
+    def test_router_is_picked_ahead_of_the_phone(self):
+        with mock.patch.object(sn, "iface_is_metered", lambda d: d == "en7"), \
+                mock.patch.object(sn, "ethernet_is_hotspot", lambda d, w, s: d == "en8"):
+            dev, label = sn.pick_phone_link(self.PORTS, "en0", self.table("en0", "en8", "en7"), settings())
+            self.assertEqual((dev, label), ("en8", "USB 10/100/1G/2.5G LAN" + sn.HOTSPOT_ROUTER_SUFFIX))
+            # Without settings (older callers) nothing changes.
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", self.table("en0", "en8", "en7"))[0], "en7")
+
+    def test_a_wired_network_that_isnt_one_is_left_alone(self):
+        with mock.patch.object(sn, "iface_is_metered", lambda d: False), \
+                mock.patch.object(sn, "ethernet_is_hotspot", lambda d, w, s: False):
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", self.table("en0", "en8"), settings())[0], "en7")
+
+    def test_auto_detection(self):
+        def check(router, wifi_router, dom, wifi_dom, eth_ip, wifi_ip):
+            sn._eth_hotspot_cache.clear()
+            fakes = {
+                "iface_router": lambda d: router if d == "en8" else wifi_router,
+                "get_dhcp_domain": lambda d: dom if d == "en8" else wifi_dom,
+                "curl_check": lambda url, iface=None, timeout=4: ((True, eth_ip) if iface == "en8" and eth_ip
+                                                                   else (True, wifi_ip) if iface == "en0"
+                                                                   else (False, "curl: (28)")),
+                "iface_info": lambda d: {"ipv4": "192.168.8.100"},
+            }
+            with mock.patch.multiple(sn, **fakes):
+                return REAL_ETH_IS_HOTSPOT("en8", "en0", settings())
+
+        self.assertTrue(check("192.168.8.1", "10.2.0.1", None, "campus.example", "49.36.1.2", "115.240.130.46"))
+        # The campus's own wired network: same DHCP domain, or same public address as the Wi-Fi.
+        self.assertFalse(check("10.4.0.1", "10.2.0.1", "CAMPUS.EXAMPLE", "campus.example", "49.36.1.2", "1.2.3.4"))
+        self.assertFalse(check("10.4.0.1", "10.2.0.1", None, "x", "115.240.130.46", "115.240.130.46"))
+        self.assertFalse(check("10.2.0.1", "10.2.0.1", None, None, "49.36.1.2", "1.2.3.4"))  # same router
+        self.assertFalse(check("192.168.8.1", "10.2.0.1", None, None, None, "1.2.3.4"))   # no internet
+        self.assertFalse(check(None, "10.2.0.1", None, None, "49.36.1.2", "1.2.3.4"))     # no router
+
+    def test_the_setting(self):
+        self.assertFalse(REAL_ETH_IS_HOTSPOT("en8", "en0", settings(ethernet_hotspot="off")))
+        self.assertTrue(REAL_ETH_IS_HOTSPOT("en8", "en0", settings(ethernet_hotspot="en8")))
+        self.assertFalse(REAL_ETH_IS_HOTSPOT("en9", "en0", settings(ethernet_hotspot="en8")))
+        self.assertFalse(REAL_ETH_IS_HOTSPOT("en8", "en0", None))
+
+    def test_wifi_is_kept_ahead_of_the_router(self):
+        order = ("An asterisk (*) denotes that a network service is disabled.\n"
+                 "(1) USB 10/100/1G/2.5G LAN\n(Hardware Port: USB 10/100/1G/2.5G LAN, Device: en8)\n\n"
+                 "(2) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n\n"
+                 "(*) Bluetooth PAN\n(Hardware Port: Bluetooth PAN, Device: en9)\n\n"
+                 "(3) iPhone USB\n(Hardware Port: iPhone USB, Device: en7)\n")
+        calls = []
+
+        def run(cmd, timeout=None, **kw):
+            calls.append(cmd)
+            return mock.Mock(returncode=0, stdout=order if "-listnetworkserviceorder" in cmd else "", stderr="")
+
+        with mock.patch.object(sn, "run", run):
+            note = sn.keep_wifi_ahead("en8", "en0")
+        self.assertIn("moved Wi-Fi ahead", note)
+        self.assertEqual(calls[-1], ["networksetup", "-ordernetworkservices", "Wi-Fi", "USB 10/100/1G/2.5G LAN",
+                                     "Bluetooth PAN", "iPhone USB"])
+        calls.clear()
+        with mock.patch.object(sn, "run", run):
+            self.assertIsNone(sn.keep_wifi_ahead("en7", "en0"))  # Wi-Fi is already ahead of en7
+        self.assertEqual([c for c in calls if "-ordernetworkservices" in c], [])
 
 
 if __name__ == "__main__":

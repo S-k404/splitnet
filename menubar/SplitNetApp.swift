@@ -307,6 +307,7 @@ final class SplitNetStore: ObservableObject {
     @Published var protonConnected: Bool = false
     @Published var protonIface: String = ""
     @Published var protonNoData: Bool = false
+    @Published var protonSlow: Bool = false
     @Published var protonHold: Bool = false
     @Published var steamRoute: String = ""
     @Published var blockedRoute: String = ""
@@ -653,12 +654,14 @@ final class SplitNetStore: ObservableObject {
                     self.phoneNot5G = (rt["phone_not_5g"] as? Bool) ?? false
                     self.protonNoData = (rt["proton_no_data"] as? Bool) ?? false
                     self.protonHold = (rt["proton_hold"] as? Bool) ?? false
+                    self.protonSlow = (rt["proton_slow"] as? Bool) ?? false
                     self.routesFromModeAt = Date()
                 } else if !running {
                     self.phoneNoData = false
                     self.phoneNot5G = false
                     self.protonNoData = false
                     self.protonHold = false
+                    self.protonSlow = false
                     self.generalRoute = "wifi"
                 }
                 self.phoneOnWifi = (modeRoutes?["wifi_phone"] as? Bool) ?? false
@@ -930,6 +933,7 @@ final class SplitNetStore: ObservableObject {
             self.dnsRoute = rt["dns"] as? String ?? "wifi"
             self.protonNoData = (rt["proton_no_data"] as? Bool) ?? false
             self.protonHold = (rt["proton_hold"] as? Bool) ?? false
+            self.protonSlow = (rt["proton_slow"] as? Bool) ?? false
         }
         if let ln = obj["learned"] as? [String: Any] {
             self.learnedCount = ln["count"] as? Int ?? 0
@@ -2399,13 +2403,15 @@ struct SplitNetPopoverView: View {
         let protonStalled = store.protonConnected && store.protonNoData
         return HStack(spacing: 6) {
             routeChip("Steam", store.running ? store.steamRoute : "")
-                .help("Steam game downloads (and custom cellular rules): over the phone only; all other game services use Proton first")
+                .help("Steam game downloads (and custom cellular rules): over the phone or a hotspot router only; other game services use Proton, then WARP")
             if store.running && store.generalRoute == "proton" {
                 routeChip("Other", "proton")
                     .help("Everyday traffic: Proton VPN while connected (right-click icon to switch)")
             } else if store.running && store.generalRoute == "warp" {
                 routeChip("Other", "warp")
-                    .help("Everyday traffic: Cloudflare WARP's local proxy while Proton VPN isn't connected (UDP skips WARP)")
+                    .help(store.protonSlow
+                          ? "Everyday traffic: Cloudflare WARP, because Proton VPN is much slower right now; back to Proton once it speeds up"
+                          : "Everyday traffic: Cloudflare WARP's local proxy while Proton VPN isn't connected (UDP skips WARP)")
             } else if store.running && store.generalRoute == "none" {
                 routeChip("Other", "none")
                     .help("Everyday traffic held (kill-switch) until Proton VPN reconnects")

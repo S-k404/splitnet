@@ -185,6 +185,16 @@ It works, but slowly.
 **No cable at all:** join the Mac's Wi-Fi to the phone's hotspot. Steam and games then use the
 Wi-Fi, because it *is* the phone.
 
+**A 4G/5G hotspot router on Ethernet** (instead of the phone): plug it into the Mac with a cable
+or USB Ethernet adapter. SplitNet finds it by itself and uses it the way it uses the phone, ahead
+of the phone if both are there. It counts as a hotspot router when the wired network has its own
+router (not the Wi-Fi's), a different DHCP domain from the Wi-Fi (so the campus's own wired
+network doesn't count), and reaches the internet from a different public address than the Wi-Fi.
+SplitNet then sets it up: it moves the Wi-Fi above it in macOS's service order (so only what
+SplitNet sends there uses its data, not the whole Mac) and keeps it out of Internet Sharing.
+`steam_5g_only` doesn't apply to it. `splitnet ethernet-hotspot en8` names the adapter yourself,
+and `splitnet ethernet-hotspot off` turns this off.
+
 ### 4. Optional: Proton VPN and NextDNS
 
 - **Proton VPN:** use the Proton VPN app with the **WireGuard** protocol. SplitNet finds it by
@@ -193,7 +203,8 @@ Wi-Fi, because it *is* the phone.
 - **Cloudflare WARP (1.1.1.1), as Proton's stand-in:** in WARP's preferences, set the mode to
   **Local proxy** (port `40000`), or run `warp-cli mode proxy`, and leave it connected. While Proton
   isn't connected, everyday traffic, blocked sites and engines then go through WARP instead of the
-  bare Wi-Fi or the phone, and game services use WARP when there's no phone. WARP also replaces
+  bare Wi-Fi or the phone, and so do game services (Steam's sign-in, store, community and market;
+  the phone only when WARP isn't there). WARP also replaces
   Proton's kill-switch hold, so the internet keeps working while Proton reconnects. Steam downloads
   stay on the phone. WARP's proxy carries TCP only: UDP (QUIC, voice, game traffic) takes the route it
   would have without WARP, and blocked sites' UDP is refused rather than sent over the campus Wi-Fi,
@@ -202,7 +213,17 @@ Wi-Fi, because it *is* the phone.
   includes SplitNet's Wi-Fi and phone links and Proton's tunnel. Their DNS part also can't start while
   Internet Sharing is on. SplitNet moves a connected WARP to Local proxy by itself (at start, and about
   once a minute after that), and says so in its log. Set `"warp": "off"` to leave WARP alone and
-  never use it.
+  never use it. WARP's own tunnel to Cloudflare (`162.159.192.0/24`, `.193`, `.197`, `.198` and
+  `2606:4700:100::/48`, `:102::`, `:103::`) is kept outside SplitNet's tunnel: through it, WARP
+  measured about 320 ms and called the connection unstable; straight out, about 40 ms.
+- **Proton and WARP together (speed failover):** Proton always comes first. While both are
+  connected, SplitNet times how long each takes to open a connection (to `8.8.8.8` and `9.9.9.9`,
+  every 15 seconds or so). When Proton is over 3 times slower than WARP and at least 250 ms slower,
+  or fails while WARP works, twice in a row (about 30 seconds), its traffic moves to WARP. It moves
+  back after three good checks in a row (about 45 seconds; within twice WARP's time or 120 ms of
+  it), so a borderline server doesn't make traffic flap. `splitnet status` shows both times and why,
+  and the menu bar's WARP chip says Proton is slow. It never falls back onto the bare Wi-Fi this way:
+  Proton's own health checks (stalled traffic, the kill-switch hold) still handle that.
 - **NextDNS:** put your profile ID (the 6 characters in your NextDNS setup page) in
   `~/.config/sing-box/custom-apps.json` as `"nextdns_id"`. Without one, lookups still go over
   NextDNS's encrypted DNS, just without your profile's filtering. The NextDNS app can stay on.
@@ -286,6 +307,7 @@ Your settings stay in `~/.config/sing-box/custom-apps.json`; delete it too if yo
 | `splitnet set general wifi\|proton` | Everyday traffic: Wi-Fi, or Proton while it's connected. |
 | `splitnet set proton auto\|off` | Blocked sites and engines: Proton first, or the phone only. |
 | `splitnet steam-5g-only on\|off` | Steam and games use the phone only while it's on 5G. |
+| `splitnet ethernet-hotspot auto\|off\|enN` | A 4G/5G router on Ethernet for Steam downloads: found by itself, never, or this adapter. |
 | `splitnet fix-tether` | Stop sharing the Mac's connection back to the phone. |
 | `splitnet refresh-rules` | Download the category lists now. |
 | `splitnet sync` | Rebuild and check the sing-box config from your settings. |
@@ -307,6 +329,7 @@ commands, or after editing the settings file by hand, run `splitnet restart` to 
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
 | `warp` | `"auto"` | Use Cloudflare WARP's local proxy while Proton isn't connected, and move WARP out of its tunnel modes. `"off"` leaves WARP alone and never routes through it. |
 | `warp_port` | `40000` | The port of WARP's local proxy (`warp-cli proxy port`). |
+| `ethernet_hotspot` | `"auto"` | A 4G/5G router on Ethernet used like the phone: `"auto"` finds one, `"off"` never, or an adapter name (`"en8"`). |
 | `proton_scope` | `"blocked"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected. |
 | `fallback_dns` | `"cloudflare"` | Encrypted DNS used over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton is connected: `"cloudflare"`, `"quad9"`, or `"off"` to go straight to the Wi-Fi's own DNS. |
 | `wifi_interface`, `cellular_interface` | `"auto"` | Force the Wi-Fi or phone adapter by its BSD name (`en0`, `en7`…), when SplitNet picks the wrong one. `networksetup -listallhardwareports` lists them. |
