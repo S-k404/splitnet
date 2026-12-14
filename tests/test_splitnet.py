@@ -234,6 +234,51 @@ class RoutePlan(unittest.TestCase):
         )
 
 
+    def test_steam_via_warp_is_opt_in(self):
+        self.assertEqual(sn.plan_routes(False, None, warp=True)["steam"], "none")
+        self.assertEqual(sn.plan_routes(True, None, warp=True)["steam"], "cellular")
+        for cell in (False, True):
+            self.assertEqual(sn.plan_routes(cell, None, warp=True, steam_warp=True)["steam"], "warp")
+        # WARP down: back to the phone, never Wi-Fi
+        self.assertEqual(sn.plan_routes(True, None, warp=False, steam_warp=True)["steam"], "cellular")
+        self.assertEqual(sn.plan_routes(False, None, warp=False, steam_warp=True)["steam"], "none")
+
+    def test_route_through_warp_puts_warp_ahead_of_proton_and_the_phone(self):
+        # Menu bar: Route Through > WARP. Everything WARP can carry goes to it, whatever else is up.
+        for cell in (True, False):
+            for proton in (None, "utun5"):
+                for scope in ("all", "blocked"):
+                    r = sn.plan_routes(cell, proton, proton_scope=scope, warp=True, route_via="warp")
+                    self.assertEqual({k: v for k, v in r.items() if k != "proton_auth"},
+                                     {k: "warp" for k in ("steam", "blocked", "engines", "games_online", "general")},
+                                     (cell, proton, scope))
+                    # Proton's own app keeps its route, so Proton can still connect.
+                    self.assertEqual(r["proton_auth"], "proton" if proton else ("cellular" if cell else "wifi"))
+
+    def test_route_through_warp_falls_back_to_the_normal_routes_while_warp_is_down(self):
+        for cell in (True, False):
+            for proton in (None, "utun5"):
+                self.assertEqual(sn.plan_routes(cell, proton, warp=False, route_via="warp"),
+                                 sn.plan_routes(cell, proton, warp=False), (cell, proton))
+
+    def test_automatic_and_splitnet_only_leave_the_routes_as_they_were(self):
+        for via in ("auto", "splitnet"):
+            for proton in (None, "utun5"):
+                self.assertEqual(sn.plan_routes(True, proton, warp=True, route_via=via),
+                                 sn.plan_routes(True, proton, warp=True), (via, proton))
+
+    def test_route_sig_is_empty_for_the_defaults_and_names_each_choice(self):
+        self.assertEqual(sn.route_sig({}), "")
+        self.assertEqual(sn.route_sig({"route_via": "auto"}), "")
+        self.assertEqual(sn.route_sig({"route_via": "warp"}), " via=warp")
+        self.assertEqual(sn.route_sig({"route_via": "splitnet", "steam_via_warp": True}), " via=splitnet steam=warp")
+        self.assertEqual(sn.link_sig("en7", None, "wifi", warp=True, prefs=sn.route_sig({"route_via": "warp"})),
+                         "cell=en7 proton=- dns=wifi warp=on via=warp")
+        # A routing choice must never look like WARP being in use.
+        for t in sn.ROUTE_SIG_TOKENS:
+            self.assertNotIn("warp=on", t)
+
+
 class PhoneLink(unittest.TestCase):
     """Picking the phone's link: by name, then any link macOS marks as a phone's, then Bluetooth."""
 
@@ -411,7 +456,7 @@ class BuildConfig(Sandbox):
                         for t in o["outbounds"]:
                             self.assertIn(t, outs)
                 # The phone or hold-out; the Wi-Fi only when it is the phone's hotspot (not here).
-                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out", "wifi-out", "hold-out"])
+                self.assertEqual(outs["steam-via"]["outbounds"], ["cellular-out", "wifi-out", "warp-out", "hold-out"])
                 self.assertEqual(self.selected(cfg, "steam-via"), "cellular-out" if cell else "hold-out")
                 self.assertEqual(self.selected(cfg, "blocked-via"), sn.OUT_FOR[meta["routes"]["blocked"]])
                 dns_tags = {s["tag"] for s in cfg["dns"]["servers"]}
@@ -740,7 +785,7 @@ class BuildConfig(Sandbox):
                 self.assertEqual(self.game_rule(cfg, "process_path_regex")["outbound"], "game-via")
                 sel = next(o for o in cfg["outbounds"] if o["tag"] == "steam-via")
                 self.assertEqual((sel["outbounds"], sel["default"]),
-                                 (["cellular-out", "wifi-out", "hold-out"], "cellular-out" if cell else "hold-out"))
+                                 (["cellular-out", "wifi-out", "warp-out", "hold-out"], "cellular-out" if cell else "hold-out"))
                 game_sel = next(o for o in cfg["outbounds"] if o["tag"] == "game-via")
                 self.assertEqual(
                     game_sel["default"],
@@ -758,7 +803,7 @@ class BuildConfig(Sandbox):
                                  ("cellular-out" if cell else "wifi-out"))
         # Custom user cellular overrides (splitnet add-app / add-domain) still use steam-via.
         cfg_extra, _ = self.build(True, True, extra_process_names=["MyApp"], extra_domain_suffixes=["bulk.example"])
-        rules_extra = cfg_extra["route"]["rules"]
+        rules_extra = main_rules(cfg_extra)
         ep = next(r for r in rules_extra if r.get("process_name") == ["MyApp"])
         ed = next(r for r in rules_extra if r.get("domain_suffix") == ["bulk.example"])
         self.assertEqual(ep["outbound"], "steam-via")
@@ -2207,6 +2252,52 @@ class PinnedCidrSettings(unittest.TestCase):
         saved = json.loads(sn.CUSTOM_APPS_PATH.read_text())
         self.assertEqual(saved, dict(original, extra_domain_suffixes=["example.com"]))
         self.assertEqual(stat_mode(sn.CUSTOM_APPS_PATH), 0o600)
+
+    def test_route_through_is_validated_and_saved_without_touching_other_settings(self):
+        for given, want in (("warp", "warp"), ("splitnet", "splitnet"), ("auto", "auto"),
+                            ("wrap", "auto"), (None, "auto"), (True, "auto")):
+            self.write({"nextdns_id": "abc123", "route_via": given})
+            self.assertEqual(sn.load_settings()["route_via"], want, given)
+        self.write({"nextdns_id": "abc123", "a_future_key": 1})
+        with mock.patch.object(sn, "singbox_pid", return_value=None), mock.patch.object(sn, "warp_cli", lambda: "/x/warp-cli"), \
+                mock.patch.object(sn, "warp_socks_answers", lambda port, timeout=0.5: True), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="warp")), 0)
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode=None)), 0)
+        self.assertEqual(json.loads(sn.CUSTOM_APPS_PATH.read_text()),
+                         {"nextdns_id": "abc123", "a_future_key": 1, "route_via": "warp"})
+        self.assertTrue(out.getvalue().rstrip().endswith("warp"))
+        with mock.patch.object(sn, "singbox_pid", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="splitnet")), 0)
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="auto")), 0)
+        self.assertEqual(sn.load_settings()["route_via"], "auto")
+
+    def test_route_through_warp_gets_warp_connected_in_proxy_mode(self):
+        self.write({"nextdns_id": "abc123"})
+        answers = iter([False, True])  # not answering before, answering once told to connect
+        asked = []
+        with mock.patch.object(sn, "singbox_pid", return_value=None), mock.patch.object(sn, "warp_cli", lambda: "/x/warp-cli"), \
+                mock.patch.object(sn, "warp_socks_answers", lambda port, timeout=0.5: next(answers, True)), \
+                mock.patch.object(sn, "warp_to_proxy_mode", lambda port: asked.append(port) or (True, "WARP is a proxy")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="warp")), 0)
+        self.assertEqual(asked, [sn.WARP_DEFAULT_PORT])
+        self.assertEqual(sn.load_settings()["route_via"], "warp")
+
+    def test_route_through_warp_is_refused_without_warp_and_changes_nothing(self):
+        self.write({"nextdns_id": "abc123"})
+        with mock.patch.object(sn, "warp_cli", lambda: None), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="warp")), 1)
+        self.assertIn("isn't installed", out.getvalue())
+        self.write({"nextdns_id": "abc123", "warp": "off"})
+        with mock.patch.object(sn, "warp_cli", lambda: "/x/warp-cli"), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="warp")), 1)
+        self.assertIn("switched off", out.getvalue())
+        self.assertNotIn("route_via", json.loads(sn.CUSTOM_APPS_PATH.read_text()))
+        # Leaving WARP alone is always allowed, installed or not.
+        with mock.patch.object(sn, "warp_cli", lambda: None), mock.patch.object(sn, "singbox_pid", return_value=None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sn.cmd_route_via(mock.Mock(mode="splitnet")), 0)
 
     def test_quick_picks(self):
         # The menu bar's right-click picks: names shared with the Windows and Linux versions.
@@ -4209,6 +4300,59 @@ class Warp(Sandbox):
         with mock.patch.object(sn, "run", fake_run("", 97, "curl: (97) Can't complete SOCKS5 connection\n")):
             self.assertEqual(REAL_WARP_THROUGH(40000), (False, "curl: (97) Can't complete SOCKS5 connection"))
 
+    def test_route_through_warp_selectors_send_tcp_to_warp_and_udp_the_bare_way(self):
+        for cell in (True, False):
+            for proton in (None, "utun5"):
+                sel = sn.plan_selectors(settings(proton_scope="all", route_via="warp"), cell, proton, "wifi", warp=True)
+                for tcp in ("steam-via", "engines-via", "game-via", "blocked-via", "general-via"):
+                    self.assertEqual(sel[tcp], "warp-out", (cell, proton, tcp))
+                # WARP's proxy can't carry UDP: Steam's takes the phone (or waits), never WARP or the bare Wi-Fi.
+                self.assertEqual(sel["steam-udp-via"], "cellular-out" if cell else "hold-out")
+                self.assertEqual(sel["general-udp-via"], "proton-out" if proton else "wifi-out")
+                for udp in sn.UDP_TWINS.values():
+                    self.assertNotEqual(sel[udp], "warp-out", udp)
+                self.assertNotIn("warp-out", (sel["dns-via"], sel["steam-dns-via"], sel["blocked-dns-via"]))
+
+    def test_steam_udp_twin_exists_in_the_config_and_never_leads_to_warp(self):
+        for via, steam_warp in (("auto", True), ("warp", False), ("splitnet", True)):
+            cfg, meta = sn.build_config(settings(proton_scope="all", route_via=via, steam_via_warp=steam_warp),
+                                        cell_up=True, proton_dev=None, warp=True,
+                                        wifi_phone=False)
+            tags = {o["tag"]: o for o in cfg["outbounds"]}
+            self.assertNotIn("warp-out", tags["steam-udp-via"]["outbounds"])
+            self.assertEqual(meta["selectors"]["steam-udp-via"], "cellular-out", via)
+            # Custom cellular rules and the Steam CDNs keep a UDP twin ahead of them.
+            rules = cfg["route"]["rules"]
+            steam_rule = next(i for i, r in enumerate(rules) if r.get("outbound") == "steam-via")
+            self.assertEqual(rules[steam_rule - 1]["outbound"], "steam-udp-via")
+            self.assertEqual(rules[steam_rule - 1]["network"], ["udp"])
+
+    def test_route_through_splitnet_only_never_uses_warp(self):
+        # Even with WARP's proxy answering, and Steam-via-WARP on: SplitNet's own routes carry everything.
+        for proton in (None, "utun5"):
+            cfg, meta = sn.build_config(settings(proton_scope="all", route_via="splitnet", steam_via_warp=True),
+                                        cell_up=True, proton_dev=proton, warp=True)
+            self.assertFalse(meta["warp"])
+            self.assertNotIn("warp-out", meta["selectors"].values())
+            self.assertEqual(meta["routes"]["steam"], "cellular")
+            self.assertEqual(meta["routes"]["general"], "proton" if proton else "wifi")
+        self.assertFalse(REAL_DETECT_WARP(settings(route_via="splitnet")))
+        # Not the same as "warp": "off": WARP is still kept out of its tunnel modes.
+        self.assertTrue(sn.warp_routing_allowed(settings(route_via="auto")))
+        self.assertTrue(sn.warp_routing_allowed(settings(route_via="warp")))
+        self.assertFalse(sn.warp_routing_allowed(settings(route_via="splitnet")))
+        self.assertFalse(sn.warp_routing_allowed(settings(warp="off")))
+
+    def test_route_through_warp_uses_warp_for_steam_even_without_the_steam_option(self):
+        cfg, meta = sn.build_config(settings(proton_scope="all", route_via="warp", steam_via_warp=False),
+                                    cell_up=True, proton_dev="utun5", warp=True)
+        self.assertEqual((meta["selectors"]["steam-via"], meta["selectors"]["general-via"]), ("warp-out", "warp-out"))
+        self.assertEqual((meta["routes"]["steam"], meta["routes"]["general"]), ("warp", "warp"))
+        # With WARP down it is plain SplitNet again.
+        _, meta = sn.build_config(settings(proton_scope="all", route_via="warp"), cell_up=True, proton_dev="utun5",
+                                  warp=False)
+        self.assertEqual((meta["routes"]["steam"], meta["routes"]["general"]), ("cellular", "proton"))
+
     def test_link_sig_says_when_warp_is_in_use(self):
         self.assertIn(" warp=on", sn.link_sig(None, None, "wifi", warp=True))
         self.assertNotIn("warp", sn.link_sig(None, None, "wifi"))
@@ -4248,6 +4392,48 @@ class WarpWatch(unittest.TestCase):
         restarts, _ = self.run_passes([up] * 3 + [dict(up, warp=False)] * 2, configs=configs, selected=[],
                                       start_sig="cell=- proton=- dns=wifi warp=on")
         self.assertEqual([c["warp"] for c in configs], [False])
+
+    def test_switching_route_through_is_applied_live_within_a_few_passes(self):
+        # The signature the watcher compares used to ignore routing choices: flipping one did nothing
+        # until a link happened to change. Now each one is acted on at once, without a reload.
+        for start_via, now_via, start_tokens in (("auto", "warp", ""), ("warp", "splitnet", " via=warp"),
+                                                 ("splitnet", "auto", " via=splitnet")):
+            configs, selected, sigs = [], [], []
+            via = {"now": start_via, "reads": 0}
+
+            def load_settings():
+                via["reads"] += 1
+                if via["reads"] > 4:  # the user picks another route a few passes in
+                    via["now"] = now_via
+                return settings(learn_blocked=False, proton_scope="all", route_via=via["now"])
+
+            up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True, "warp_data": True}
+            restarts, _ = self.run_passes(
+                [up] * 12, configs=configs, selected=selected, config_changed=False,
+                start_sig="cell=- proton=- dns=wifi warp=on scope=all" + start_tokens,
+                extra_fakes={"load_settings": load_settings, "write_mode": lambda m: sigs.append(m["sig"])})
+            self.assertEqual(restarts, 0, (start_via, now_via))
+            self.assertEqual(len(selected), 1, (start_via, now_via))  # switched live, once
+            self.assertEqual((" via=" + now_via) in sigs[-1], now_via != "auto", sigs[-1])
+
+    def test_an_unchanged_route_through_is_left_alone(self):
+        configs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True, "warp_data": True}
+        self.run_passes([up] * 10, configs=configs, selected=[], config_changed=False,
+                        start_sig="cell=- proton=- dns=wifi warp=on scope=all via=warp steam=warp",
+                        extra_fakes={"load_settings": lambda: settings(learn_blocked=False, proton_scope="all",
+                                                                       route_via="warp", steam_via_warp=True)})
+        self.assertEqual(configs, [])
+
+    def test_a_proton_much_slower_than_warp_is_not_compared_when_everything_is_on_warp(self):
+        logs = []
+        up = {"ip": self.IP, "nextdns": True, "alt": False, "warp": True, "w_ms": 60.0, "p_ms": 1500.0}
+        self.run_passes([up] * 20, configs=[], selected=[], logs=logs, config_changed=False,
+                        start_sig="cell=- proton=utun5 dns=wifi warp=on scope=all via=warp",
+                        extra_fakes={"detect_proton": lambda: "utun5",
+                                     "load_settings": lambda: settings(learn_blocked=False, proton_scope="all",
+                                                                       route_via="warp")})
+        self.assertFalse(any("slower" in m for m in logs), logs)
 
     def test_warp_restarting_its_proxy_for_one_pass_keeps_it(self):
         # WARP shuts its port for a moment when Proton connects or disconnects.

@@ -235,6 +235,9 @@ final class SplitNetStore: ObservableObject {
     // Verification & DNS health
     @Published var nextdnsID: String = ""
     @Published var steam5GOnly: Bool = false
+    /// Route Through: "auto" (Proton first, Cloudflare WARP standing in while it isn't connected),
+    /// "warp" (WARP first for everything it can carry) or "splitnet" (SplitNet only, never WARP).
+    @Published var routeVia: String = "auto"
 
     /// The phone's mobile network as it last reported it ("5G", "LTE", "None", ...), its signal (0-4)
     /// and when. phoneOnWifi: the Mac's Wi-Fi is the phone's hotspot (from the watcher's mode file).
@@ -1034,6 +1037,8 @@ final class SplitNetStore: ObservableObject {
         var updated = rules
         if let nd = obj["nextdns_id"] as? String { nextdnsID = nd }
         steam5GOnly = obj["steam_5g_only"] as? Bool ?? false
+        let via = obj["route_via"] as? String ?? "auto"
+        routeVia = (via == "warp" || via == "splitnet") ? via : "auto"
         everydayVia = (obj["proton_scope"] as? String) == "blocked" ? "wifi" : "proton"
         protonMode = (obj["proton"] as? String) == "off" ? "off" : "auto"
         let ks = obj["proton_killswitch"] as? String ?? "auto"
@@ -1177,6 +1182,26 @@ final class SplitNetStore: ObservableObject {
         statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
         refreshFastStats()
         scheduleHealthCheck(after: 2.0)
+    }
+
+    /// `splitnet route-via auto|warp|splitnet`. Choosing WARP also gets WARP connected (in its local
+    /// proxy mode), which can take a few seconds, so it runs off the main thread. The watcher picks
+    /// the change up within a few seconds, so no restart is needed. The command refuses (WARP not
+    /// installed, or switched off in SplitNet's settings) without changing anything, and the setting
+    /// is read back from the file either way.
+    func setRouteVia(_ mode: String) {
+        guard mode != routeVia else { return }
+        let bin = splitnetBin
+        statusMessage = mode == "warp" ? "Switching to Cloudflare WARP…" : nil
+        Task.detached {
+            let out = Self.runCmd(bin, ["route-via", mode], timeout: 40)
+            await MainActor.run {
+                self.reloadCustomAppsLocal()
+                self.statusMessage = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.refreshFastStats()
+                self.scheduleHealthCheck(after: 2.0)
+            }
+        }
     }
 
     /// `splitnet set KEY VALUE` (general wifi|proton, proton auto|off). The watcher re-reads the
@@ -2787,6 +2812,23 @@ struct SplitNetPopoverView: View {
                             .frame(width: 176)
                         }
 
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Route through")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.white.opacity(0.55))
+                            SegmentedChoice(
+                                options: [("auto", "Auto"), ("warp", "WARP"), ("splitnet", "SplitNet")],
+                                selection: Binding(get: { store.routeVia }, set: { store.setRouteVia($0) })
+                            )
+                            Text(store.routeVia == "warp"
+                                 ? "Everything WARP can carry (TCP) goes through Cloudflare WARP, Steam downloads included"
+                                 : store.routeVia == "splitnet"
+                                 ? "SplitNet's own routes only: Proton, the phone and Wi-Fi, never WARP"
+                                 : "Proton first; WARP stands in while Proton isn't connected")
+                                .font(.system(size: 10))
+                                .foregroundColor(.white.opacity(0.48))
+                        }
+
                         Toggle(isOn: Binding(
                             get: { store.steam5GOnly },
                             set: { store.setSteam5GOnly($0) }
@@ -3182,6 +3224,11 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
         menu.addItem(quickPickMenu("Everyday Traffic", key: "general", current: store.everydayVia, choices: [
             ("proton", "Proton VPN, while it's connected"), ("wifi", "Wi-Fi"),
         ]))
+        menu.addItem(quickPickMenu("Route Through", key: "route", current: store.routeVia, choices: [
+            ("auto", "Automatic (Proton first, WARP stands in)"),
+            ("warp", "Cloudflare WARP"),
+            ("splitnet", "SplitNet only (never WARP)"),
+        ]))
         menu.addItem(quickPickMenu("Proton Kill-Switch", key: "killswitch", current: store.protonKillswitch, choices: [
             ("auto", "Auto (hold on unexpected drop/stall)"),
             ("on", "Always On (hold whenever Proton is off)"),
@@ -3234,7 +3281,7 @@ final class SplitNetAppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
 
     @objc private func menuQuickPick(_ sender: NSMenuItem) {
         guard let kv = sender.representedObject as? [String], kv.count == 2, sender.state != .on else { return }
-        store.setQuickSetting(kv[0], kv[1])
+        if kv[0] == "route" { store.setRouteVia(kv[1]) } else { store.setQuickSetting(kv[0], kv[1]) }
     }
 
     @objc private func menuSetIconTheme(_ sender: NSMenuItem) {
