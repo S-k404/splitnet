@@ -374,6 +374,12 @@ def load_settings() -> dict:
         "categories": {k: bool(cats.get(k, True)) for k in ("games", "gambling", "streaming", "torrents")},
         "learn_blocked": bool(raw.get("learn_blocked", True)),
         "steam_5g_only": bool(raw.get("steam_5g_only", False)),
+        "steam_via_warp": bool(raw.get("steam_via_warp", False)),
+        # Which links carry traffic (menu bar: Route Through): "auto" is Proton first with Cloudflare
+        # WARP standing in while Proton isn't connected; "warp" puts WARP ahead of Proton and the
+        # phone for everything it can carry (TCP), Steam downloads included; "splitnet" never uses
+        # WARP for traffic (it is only kept out of the way, see "warp" below).
+        "route_via": raw.get("route_via") if raw.get("route_via") in ROUTE_VIA_CHOICES else "auto",
         "proton": "off" if raw.get("proton") == "off" else "auto",
         # Default "all": when Proton VPN is connected, honor the user's VPN for everyday traffic
         # instead of silently sending browsers over raw Wi-Fi. Opt out with `splitnet set general wifi`.
@@ -1013,6 +1019,7 @@ WARP_DAEMON_PATHS = [
     r"^/Applications/Cloudflare WARP\.app/Contents/Resources/CloudflareWARP$",
 ]
 WARP_DEFAULT_PORT = 40000
+ROUTE_VIA_CHOICES = ("auto", "warp", "splitnet")
 # Where WARP's own encrypted tunnel goes (Cloudflare's published ingress ranges, consumer and
 # Zero Trust, MASQUE and WireGuard). Kept out of utun19 so that UDP stream skips sing-box's
 # userspace stack: through it WARP measured ~320 ms to its edge, straight over Wi-Fi ~40 ms.
@@ -1183,10 +1190,17 @@ def warp_socks_answers(port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+def warp_routing_allowed(settings: dict) -> bool:
+    """May traffic go through WARP at all? Not with "warp": "off", nor with Route Through set to
+    SplitNet only. (Keeping WARP out of its tunnel modes is a separate thing: only "warp": "off"
+    stops that.)"""
+    return settings.get("warp", "auto") != "off" and settings.get("route_via", "auto") != "splitnet"
+
+
 def detect_warp(settings: dict | None = None) -> bool:
     """Cloudflare WARP's local proxy is up (and SplitNet may use it). Cheap: one loopback handshake."""
     settings = settings if settings is not None else load_settings()
-    if settings.get("warp", "auto") == "off":
+    if not warp_routing_allowed(settings):
         return False
     return warp_socks_answers(int(settings.get("warp_port", WARP_DEFAULT_PORT)))
 
@@ -1408,12 +1422,18 @@ def plan_routes(
     proton_scope: str = "all",
     proton_hold: bool = False,
     warp: bool = False,
+    steam_warp: bool = False,
+    route_via: str = "auto",
 ) -> dict:
     """Which egress each class of traffic uses, given what is connected right now.
     warp says Cloudflare WARP's local proxy is up: it stands in for Proton while Proton isn't
     connected (everyday, blocked sites, engines, game services), ahead of the phone and of
     the bare Wi-Fi, and instead of the kill-switch's hold (WARP hides traffic from the campus too).
     WARP's proxy carries TCP only; plan_selectors gives each such route a UDP twin.
+    route_via="warp" (menu bar: Route Through > WARP) puts WARP first while it is up: ahead of Proton
+    for everyday traffic, blocked sites, engines and game services, and ahead of the phone for Steam
+    downloads. Only Proton's own app/API keeps its route, so Proton can still connect. Without WARP
+    it falls back to the routes below.
     - Steam downloads (and custom cellular rules): strictly the phone's mobile data; without it
       their route is "none" (hold-out), never Proton or campus Wi-Fi.
     - All other game-related services (Steam client/store/community/CM/cloud, Bridgeplay/Xbox Live,
@@ -1430,17 +1450,21 @@ def plan_routes(
         "wifi" if (wifi_phone or wifi_phone_alive) else None
     )
     hold = bool(proton_hold) and not proton_dev and proton_scope == "all"
-    steam = phone or "none"
     w = "warp" if warp else None
-    blocked = "proton" if proton_dev else (w or phone or ("none" if hold else "wifi"))
-    engines = "proton" if proton_dev else (w or phone or "wifi")
+    # steam_warp (opt-in, `splitnet steam-via-warp on`): downloads go through WARP while it is up,
+    # else the phone as usual. WARP carries TCP only, which is all Steam's CDN downloads use.
+    warp_first = bool(w) and route_via == "warp"
+    steam = (w if (steam_warp or warp_first) else None) or phone or "none"
+    blocked = w if warp_first else ("proton" if proton_dev else (w or phone or ("none" if hold else "wifi")))
+    engines = w if warp_first else ("proton" if proton_dev else (w or phone or "wifi"))
     # All non-download game services (Steam login/store/community/market...): Proton priority #1, then
     # WARP, then the phone's data, never bare campus Wi-Fi (asked for on 2026-12-14). Their UDP has no
     # WARP: its twin keeps the phone.
-    games_online = "proton" if proton_dev else (w or phone or "none")
+    games_online = w if warp_first else ("proton" if proton_dev else (w or phone or "none"))
     # Everyday / other traffic: Proton when proton_scope == "all" and Proton is healthy, else WARP;
     # without either, held on hold-out when kill-switch holds (stall/reconnect/"on"), else Wi-Fi.
-    general = ("proton" if proton_dev else (w or ("none" if hold else "wifi"))) if proton_scope == "all" else "wifi"
+    general = w if warp_first else (
+        ("proton" if proton_dev else (w or ("none" if hold else "wifi"))) if proton_scope == "all" else "wifi")
     # Proton VPN app & API: use Proton's own tunnel while it's up and passing traffic so status/API
     # checks never fail on a dropping/congested phone; when Proton is disconnected or stalled, use
     # cellular (even on LTE) so login and reconnects bypass campus Wi-Fi resets.
@@ -1457,7 +1481,7 @@ def plan_routes(
 
 OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out", "warp": "warp-out"}
 # Selectors that may point at warp-out, and the twin each one's UDP follows (WARP's proxy is TCP only).
-UDP_TWINS = {"general-via": "general-udp-via", "blocked-via": "blocked-udp-via",
+UDP_TWINS = {"steam-via": "steam-udp-via", "general-via": "general-udp-via", "blocked-via": "blocked-udp-via",
              "game-via": "game-udp-via", "engines-via": "engines-udp-via"}
 # Kept outside the tunnel and pinned to Wi-Fi, so starting, stopping or reloading SplitNet (or
 # connecting Proton) never cuts their connections: Anthropic (Claude apps, claude.ai, the API).
@@ -1541,17 +1565,25 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
     proton_scope = settings.get("proton_scope", "all")
     routes = plan_routes(cell_up, proton_dev, wifi_phone, cell_alive=cell_alive,
                          wifi_phone_alive=wifi_phone_alive, proton_scope=proton_scope,
-                         proton_hold=proton_hold, warp=warp)
+                         proton_hold=proton_hold, warp=warp,
+                         steam_warp=bool(settings.get("steam_via_warp")),
+                         route_via=settings.get("route_via", "auto"))
     # The same without WARP: where UDP goes (WARP's proxy carries TCP only).
     bare = plan_routes(cell_up, proton_dev, wifi_phone, cell_alive=cell_alive,
                        wifi_phone_alive=wifi_phone_alive, proton_scope=proton_scope,
                        proton_hold=proton_hold) if warp else routes
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
     sel = {
-        # Steam downloads (and custom cellular rules): phone only, never Proton or campus Wi-Fi.
+        # Steam downloads (and custom cellular rules): phone only, never Proton or campus Wi-Fi
+        # (unless Steam is sent through WARP, see steam_via_warp and Route Through).
         "steam-via": ("wifi-out" if routes["steam"] == "wifi"
                       else "cellular-out" if routes["steam"] == "cellular"
+                      else "warp-out" if routes["steam"] == "warp"
                       else "hold-out"),
+        # Their UDP (WARP's proxy carries TCP only): the phone, never WARP or the bare campus Wi-Fi.
+        "steam-udp-via": ("wifi-out" if bare["steam"] == "wifi"
+                          else "cellular-out" if bare["steam"] == "cellular"
+                          else "hold-out"),
         "engines-via": OUT_FOR[routes["engines"]],
         "engines-udp-via": OUT_FOR[bare["engines"]],
         # All other game-related services: Proton first, else cellular, else hold-out (never campus Wi-Fi).
@@ -1651,7 +1683,7 @@ def build_config(
     warp_port = int(settings.get("warp_port", WARP_DEFAULT_PORT))
     if warp is None:
         warp = detect_warp(settings)
-    warp = bool(warp) and settings.get("warp", "auto") != "off"
+    warp = bool(warp) and warp_routing_allowed(settings)
     if wifi_phone is None:
         wifi_phone = wifi_is_phone(wifi_dev)
     dhcp_dns = get_dhcp_dns(wifi_dev)
@@ -1671,7 +1703,9 @@ def build_config(
     wifi_phone_alive = bool(wifi_phone or wifi_phone_alive)
     routes = plan_routes(cell_up, proton_dev, wifi_phone, cell_alive=cell_alive,
                          wifi_phone_alive=wifi_phone_alive, proton_scope=proton_scope,
-                         proton_hold=proton_hold, warp=warp)
+                         proton_hold=proton_hold, warp=warp,
+                         steam_warp=bool(settings.get("steam_via_warp")),
+                         route_via=settings.get("route_via", "auto"))
 
     local_suffixes = list(LOCAL_DOMAINS)
     if dhcp_domain:
@@ -1772,7 +1806,8 @@ def build_config(
         {"type": "socks", "tag": "warp-out", "server": "127.0.0.1", "server_port": warp_port,
          "version": "5", "network": "tcp"},
         # Steam game downloads & custom cellular rules: phone only, never Proton or campus Wi-Fi.
-        selector("steam-via", ["cellular-out", "wifi-out", "hold-out"]),
+        selector("steam-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
+        selector("steam-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "warp-out", "wifi-out"]),
         selector("engines-udp-via", ["cellular-out", "proton-out", "wifi-out"]),
         # All other game-related services: Proton first, then cellular, then WARP, else hold-out (never bare campus Wi-Fi).
@@ -3566,8 +3601,10 @@ def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_p
              phone_no_data: bool = False, phone_not_5g: bool = False,
              auth_cell_dev: str | None = None, proton_scope: str = "blocked",
              proton_no_data: bool = False, proton_hold: bool = False, warp: bool = False,
-             proton_slow: bool = False) -> str:
-    """The links in use, as the watcher compares them from one pass to the next."""
+             proton_slow: bool = False, prefs: str = "") -> str:
+    """The links in use, as the watcher compares them from one pass to the next. prefs is the routing
+    choices in settings (route_sig): changing one of them has to look like a change here, or the
+    watcher would leave the selectors as they were until a link happened to change."""
     return (f"cell={cell_dev or '-'} proton={proton_dev or '-'} dns={dns_path}" + (" wifi=phone" if wifi_phone else "")
             + (" phone=nodata" if phone_no_data and not cell_dev else "")
             + (" phone=not5g" if phone_not_5g and not cell_dev and not wifi_phone else "")
@@ -3576,7 +3613,18 @@ def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_p
             + (" proton=hold" if proton_hold and not proton_dev else "")
             + (" proton=slow" if proton_slow and not proton_dev else "")
             + (" warp=on" if warp else "")
-            + (" scope=all" if proton_scope == "all" else ""))
+            + (" scope=all" if proton_scope == "all" else "")
+            + prefs)
+
+
+ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp")
+
+
+def route_sig(settings: dict) -> str:
+    """Route Through and Steam-via-WARP, as tokens for link_sig (nothing at all for the defaults)."""
+    via = settings.get("route_via", "auto")
+    return ((f" via={via}" if via in ("warp", "splitnet") else "")
+            + (" steam=warp" if settings.get("steam_via_warp") else ""))
 
 
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
@@ -3784,7 +3832,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         # Health + speed failover: while Proton and WARP both pass traffic, time each one every ~15 s;
         # a Proton far slower than WARP hands everyday traffic (and everything else it carries) to
         # WARP until it speeds up again. Only ever towards WARP: never onto the bare Wi-Fi.
-        comparable = bool(proton_raw and warp_ok and not proton_no_data)
+        # (Not with Route Through set to WARP: everything WARP can carry is on it anyway.)
+        comparable = bool(proton_raw and warp_ok and not proton_no_data and settings.get("route_via") != "warp")
         if not comparable or proton_raw != speed_dev:
             if speed.slow:
                 append_splitnet_log("Proton VPN is no longer compared with Cloudflare WARP ("
@@ -4069,7 +4118,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         auth_cell = cell_dev if (cell_alive and not cell_up) else None
         want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
                         auth_cell_dev=auth_cell, proton_scope=proton_scope, proton_no_data=proton_no_data,
-                        proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow)
+                        proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow,
+                        prefs=route_sig(settings))
         if want == applied and not force_reload:
             pending, seen = None, 0
             time.sleep(3)
@@ -4083,13 +4133,14 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         back_on_5g = bool(was_not_5g and not not_5g and (cell_up or wifi_phone))
         scope_changed = ("scope=all" in want) != ("scope=all" in applied)
         hold_changed = ("proton=hold" in want) != ("proton=hold" in applied)
+        prefs_changed = any((t in want) != (t in applied) for t in ROUTE_SIG_TOKENS)
         proton_switched = bool(proton_dev and "proton=-" not in applied and f"proton={proton_dev}" not in applied)
         if want != pending:
             pending, seen = want, 1
         else:
             seen += 1
         if (seen < 2 and not lost and not back_on_5g and not scope_changed and not hold_changed
-                and not proton_switched and not force_reload):
+                and not prefs_changed and not proton_switched and not force_reload):
             time.sleep(3)
             continue
         c_ip = "-"
@@ -4111,7 +4162,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     not_5g = False
                 want = link_sig(None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
                                 proton_scope=proton_scope, proton_no_data=proton_no_data,
-                                proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow)
+                                proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow,
+                                prefs=route_sig(settings))
                 if want == applied and not force_reload:
                     pending, seen = None, 0
                     time.sleep(5)
@@ -4128,7 +4180,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     cell_dev if cell_up else None, None, dns_path, wifi_phone, no_data, not_5g,
                     auth_cell_dev=cell_dev if (cell_alive and not cell_up) else None,
                     proton_scope=proton_scope, proton_no_data=proton_no_data,
-                    proton_hold=proton_hold, warp=warp_ok,
+                    proton_hold=proton_hold, warp=warp_ok, prefs=route_sig(settings),
                 )
                 if want == applied and not force_reload:
                     pending, seen = None, 0
@@ -4501,6 +4553,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         proton_no_data=bool(meta.get("proton_no_data")),
         proton_hold=bool(meta.get("proton_hold")),
         warp=bool(meta.get("warp")),
+        prefs=route_sig(settings),
     )
     write_mode(state_record(meta, sig))
     with open(LOG_PATH, "a") as logf:
@@ -5042,6 +5095,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "running": running,
         "pid": pid,
         "mode": mode,
+        "route_via": settings.get("route_via", "auto"),
         "warp": {"off": warp_off, "port": warp_port, "proxy": (not warp_off) and warp_socks_answers(warp_port),
                  "in_use": bool(mode and mode.get("warp")), "tunnel_mode": warp_mode_bad},
         "speed": read_speed() if running else None,
@@ -5109,13 +5163,20 @@ def cmd_status(args: argparse.Namespace) -> int:
                 else "not connected")
     print(f"  Proton VPN: {pr_label}")
     wp = snap.get("warp") or {}
+    via = snap.get("route_via", "auto")
     wp_label = (c("not used (warp is off)", YELLOW) if wp.get("off")
                 else c(f"in its {wp['tunnel_mode']} mode: blocks SplitNet and Proton", RED) if wp.get("tunnel_mode")
+                else c("not used (Route Through is SplitNet only)", YELLOW) if via == "splitnet"
+                else c(f"proxy on 127.0.0.1:{wp.get('port')}, used first for everything it can carry (TCP; UDP skips it)", GREEN)
+                if wp.get("proxy") and via == "warp" and (wp.get("in_use") or not snap["running"])
                 else c(f"proxy on 127.0.0.1:{wp.get('port')}, used while Proton isn't connected (TCP; UDP skips it)", GREEN)
                 if wp.get("proxy") and (wp.get("in_use") or not snap["running"])
                 else c(f"proxy on 127.0.0.1:{wp.get('port')} isn't getting traffic through", YELLOW) if wp.get("proxy")
                 else "not running (or not in \"Local proxy\" mode)")
     print(f"  Cloudflare WARP: {wp_label}")
+    print("  Route through:   " + {"auto": "Automatic: Proton first, WARP standing in while Proton isn't connected",
+                                   "warp": c("Cloudflare WARP first (falls back to SplitNet's own routes if WARP stops)", GREEN),
+                                   "splitnet": c("SplitNet only: WARP is never used", CYAN)}.get(via, via))
     sp = snap.get("speed") or {}
     if sp and time.time() - sp.get("updated", 0) < 120 and (sp.get("proton_ms") or sp.get("warp_ms")):
         parts = ([f"Proton {fmt_ms(sp.get('proton_ms'))}"] if sp.get("proton_dev") else []) + \
@@ -5475,6 +5536,58 @@ def cmd_keep_on_wifi(args: argparse.Namespace) -> int:
         print(c(f"Config check failed: {err}", RED))
         return 1
     print(c(msg, GREEN) + (" Restart SplitNet to apply." if singbox_pid() else ""))
+    return 0
+
+
+def cmd_steam_via_warp(args: argparse.Namespace) -> int:
+    s = load_settings()
+    if args.state is None:
+        print("on" if s["steam_via_warp"] else "off")
+        return 0
+    s["steam_via_warp"] = args.state == "on"
+    save_settings(s)
+    print(c("Steam downloads go through Cloudflare WARP while it is up (phone otherwise)." if s["steam_via_warp"]
+            else "Steam downloads use the phone only again.", GREEN)
+          + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
+    return 0
+
+
+ROUTE_VIA_SAYS = {
+    "auto": "Routing is automatic again: Proton first, Cloudflare WARP standing in while it isn't connected.",
+    "warp": "Cloudflare WARP now comes first for everything it can carry (TCP), Steam downloads included. "
+            "UDP and anything WARP can't carry use SplitNet's own routes.",
+    "splitnet": "SplitNet only: nothing goes through Cloudflare WARP now (Steam downloads use the phone).",
+}
+
+
+def cmd_route_via(args: argparse.Namespace) -> int:
+    """Menu bar: Route Through. `splitnet route-via warp` also gets WARP connected, in its local proxy
+    mode (the tunnel modes block SplitNet), since the point of asking for it is to use it."""
+    s = load_settings()
+    if args.mode is None:
+        print(s["route_via"])
+        return 0
+    if args.mode == "warp":
+        if s["warp"] == "off":
+            print(c('Cloudflare WARP is switched off in SplitNet ("warp": "off" in custom-apps.json).', RED))
+            return 1
+        if not warp_cli():
+            print(c("Cloudflare WARP isn't installed (warp-cli not found), so there is nothing to route through.", RED))
+            return 1
+    s["route_via"] = args.mode
+    save_settings(s)
+    note = ""
+    if args.mode == "warp" and not warp_socks_answers(s["warp_port"]):
+        ok, msg = warp_to_proxy_mode(s["warp_port"])
+        deadline = time.time() + 6
+        while ok and time.time() < deadline and not warp_socks_answers(s["warp_port"]):
+            time.sleep(0.5)
+        if ok and warp_socks_answers(s["warp_port"]):
+            note = " " + msg + "."
+        else:
+            note = c(f" WARP isn't answering yet ({msg}); SplitNet's own routes carry traffic until it does.", YELLOW)
+    print(c(ROUTE_VIA_SAYS[args.mode], GREEN) + note
+          + (" Switching within a few seconds." if singbox_pid() else ""))
     return 0
 
 
@@ -6195,6 +6308,10 @@ def main() -> int:
     sub.add_parser("learned", help="List sites learned as blocked on Wi-Fi")
     p_5g = sub.add_parser("steam-5g-only", help="Let Steam and games use the phone only while it's on 5G (on/off)")
     p_5g.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
+    p_rv = sub.add_parser("route-via", help="Route through: auto (Proton, WARP stands in), warp (WARP first) or splitnet (never WARP)")
+    p_rv.add_argument("mode", nargs="?", choices=list(ROUTE_VIA_CHOICES), help="Leave out to print the current setting")
+    p_sw = sub.add_parser("steam-via-warp", help="Send Steam downloads through Cloudflare WARP while it is up (on/off)")
+    p_sw.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
     p_eth = sub.add_parser("ethernet-hotspot",
                            help="A 4G/5G router on Ethernet for Steam downloads: auto (default), off, or enN")
     p_eth.add_argument("state", nargs="?", help="auto, off or a device (en8); leave out to print it")
@@ -6278,6 +6395,10 @@ def main() -> int:
         return cmd_learned(args)
     if cmd == "keep-on-wifi":
         return cmd_keep_on_wifi(args)
+    if cmd == "steam-via-warp":
+        return cmd_steam_via_warp(args)
+    if cmd == "route-via":
+        return cmd_route_via(args)
     if cmd == "steam-5g-only":
         return cmd_steam_5g_only(args)
     if cmd == "ethernet-hotspot":
