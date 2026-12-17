@@ -1611,7 +1611,10 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                                        else bare["blocked"], "hold-out"),
         # Always present so `splitnet set general proton|wifi` and kill-switch hold switch live.
         "general-via": OUT_FOR.get(routes["general"], "hold-out"),
-        "general-udp-via": OUT_FOR.get(bare["general"], "hold-out"),
+        # Everyday UDP (QUIC/HTTP3, WebRTC) while everyday TCP is in WARP and Proton is off: refused,
+        # never the bare campus Wi-Fi (it would show the campus IP); browsers retry over TCP in WARP.
+        "general-udp-via": OUT_FOR.get("none" if routes["general"] == "warp" and bare["general"] == "wifi"
+                                       else bare["general"], "hold-out"),
         "dns-via": OUT_FOR[dns_link],
     }
     if proton_scope == "all" and proton_dev and dns_link == "wifi":

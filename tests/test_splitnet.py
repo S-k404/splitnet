@@ -4166,11 +4166,17 @@ class Warp(Sandbox):
         sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", proton_hold=True, warp=True)
         self.assertEqual((sel["general-via"], sel["general-udp-via"]), ("warp-out", "hold-out"))
         self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "hold-out"))
-        # Proton off on purpose: everyday TCP via WARP, its UDP on Wi-Fi as before; blocked sites' UDP
-        # is refused (browsers then use TCP through WARP) rather than sent over the campus Wi-Fi.
+        # Proton off on purpose: everyday TCP via WARP; its UDP and blocked sites' UDP are refused
+        # (browsers then use TCP through WARP) rather than sent over the campus Wi-Fi with its IP.
         sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=True)
-        self.assertEqual((sel["general-via"], sel["general-udp-via"]), ("warp-out", "wifi-out"))
+        self.assertEqual((sel["general-via"], sel["general-udp-via"]), ("warp-out", "hold-out"))
         self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "hold-out"))
+        # Everyday traffic kept on Wi-Fi by choice: its UDP stays on Wi-Fi too.
+        sel_wifi = sn.plan_selectors(settings(proton_scope="blocked"), False, None, "wifi", warp=True)
+        self.assertEqual(sel_wifi["general-udp-via"], "wifi-out")
+        # WARP down and Proton off on purpose (kill switch "auto"): plain Wi-Fi for both, as before.
+        sel_bare = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=False)
+        self.assertEqual((sel_bare["general-via"], sel_bare["general-udp-via"]), ("wifi-out", "wifi-out"))
         # With the phone, blocked UDP takes the phone.
         sel = sn.plan_selectors(settings(proton_scope="all"), True, None, "wifi", warp=True)
         self.assertEqual((sel["blocked-via"], sel["blocked-udp-via"]), ("warp-out", "cellular-out"))
@@ -4361,7 +4367,8 @@ class Warp(Sandbox):
                     self.assertEqual(sel[tcp], "warp-out", (cell, proton, tcp))
                 # WARP's proxy can't carry UDP: Steam's takes the phone (or waits), never WARP or the bare Wi-Fi.
                 self.assertEqual(sel["steam-udp-via"], "cellular-out" if cell else "hold-out")
-                self.assertEqual(sel["general-udp-via"], "proton-out" if proton else "wifi-out")
+                # Everyday UDP: Proton, else refused (never the bare Wi-Fi while its TCP hides in WARP).
+                self.assertEqual(sel["general-udp-via"], "proton-out" if proton else "hold-out")
                 for udp in sn.UDP_TWINS.values():
                     self.assertNotEqual(sel[udp], "warp-out", udp)
                 self.assertNotIn("warp-out", (sel["dns-via"], sel["steam-dns-via"], sel["blocked-dns-via"]))
