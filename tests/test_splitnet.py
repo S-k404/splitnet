@@ -103,6 +103,8 @@ class Sandbox(unittest.TestCase):
             "get_secret": lambda: "test-secret",
             "append_splitnet_log": lambda m: None,
             "detect_warp": lambda settings=None: False,
+            "GAME_APP_DIRS": [self.tmp / "Applications"],
+            "GAME_DOMAINS_DB": self.tmp / "game-domains-db.json",
         }
         for k, v in fakes.items():
             self.saved[k] = getattr(sn, k)
@@ -244,14 +246,17 @@ class RoutePlan(unittest.TestCase):
         self.assertEqual(sn.plan_routes(False, None, warp=False, steam_warp=True)["steam"], "none")
 
     def test_route_through_warp_puts_warp_ahead_of_proton_and_the_phone(self):
-        # Menu bar: Route Through > WARP. Everything WARP can carry goes to it, whatever else is up.
+        # Menu bar: Route Through > WARP. Sign-in, play and everyday traffic go to WARP, whatever else
+        # is up; big downloads keep the phone's 5G (2026-12-17), WARP only while there is no phone.
         for cell in (True, False):
             for proton in (None, "utun5"):
                 for scope in ("all", "blocked"):
                     r = sn.plan_routes(cell, proton, proton_scope=scope, warp=True, route_via="warp")
-                    self.assertEqual({k: v for k, v in r.items() if k != "proton_auth"},
-                                     {k: "warp" for k in ("steam", "blocked", "engines", "games_online", "general")},
+                    self.assertEqual({k: v for k, v in r.items() if k not in ("proton_auth", "steam", "downloads")},
+                                     {k: "warp" for k in ("blocked", "engines", "games_online", "general")},
                                      (cell, proton, scope))
+                    self.assertEqual(r["steam"], "cellular" if cell else "none")
+                    self.assertEqual(r["downloads"], "cellular" if cell else "warp")
                     # Proton's own app keeps its route, so Proton can still connect.
                     self.assertEqual(r["proton_auth"], "proton" if proton else ("cellular" if cell else "wifi"))
 
@@ -840,6 +845,133 @@ class BuildConfig(Sandbox):
         self.assertFalse([r for r in cfg["route"]["rules"] if r.get("process_path_regex") == sn.GAME_ONLINE_APP_PATHS])
         self.assertFalse([r for r in cfg["route"]["rules"] if r.get("domain") == sn.NOT_GAME_HOSTS])
 
+    def make_app(self, name, ios_genre=None, category=None, inner=None, leading_space=False):
+        app = self.tmp / "Applications" / name
+        if ios_genre is not None:
+            (app / "Wrapper" / inner).mkdir(parents=True)
+            (app / "Wrapper" / "iTunesMetadata.plist").write_bytes(plistlib.dumps(
+                {"genreId": ios_genre, "itemName": name[:-4]}))
+        else:
+            (app / "Contents").mkdir(parents=True)
+            data = plistlib.dumps({"LSApplicationCategoryType": category} if category else {})
+            (app / "Contents" / "Info.plist").write_bytes(b"\t" + data if leading_space else data)
+
+    def test_game_apps_are_found_from_their_own_metadata(self):
+        self.make_app("AFKJourney.app", ios_genre=6014, inner="AFKJourney.app")
+        self.make_app("Reverse: 1999.app", ios_genre=6014, inner="Reverse1999.app")
+        self.make_app("Finamp.app", ios_genre=6011, inner="Finamp.app")  # Music: not a game
+        self.make_app("Balatro.app", category="public.app-category.games")
+        self.make_app("Taiko Pop Tap.app", category="public.app-category.music-games")
+        self.make_app("Forza Horizon 5.app", category="public.app-category.games", leading_space=True)
+        self.make_app("Safari.app", category="public.app-category.productivity")
+        games = sn.find_game_apps()
+        self.assertEqual(sorted(games), ["AFKJourney", "Balatro", "Forza Horizon 5", "Reverse: 1999", "Taiko Pop Tap"])
+        regexes = list(games.values())
+        # iPhone apps run from a temporary copy, never from /Applications.
+        for path, hit in [
+            ("/private/var/folders/_0/ab/X/FE35236D/d/Wrapper/AFKJourney.app/AFKJourney", True),
+            ("/private/var/folders/_0/ab/X/1479DF5A/d/Wrapper/Reverse1999.app/Reverse1999", True),
+            ("/Applications/Taiko Pop Tap.app/Contents/MacOS/Taiko Pop Tap", True),
+            ("/private/var/folders/_0/ab/X/0000/d/Wrapper/Finamp.app/Finamp", False),
+            ("/Applications/Safari.app/Contents/MacOS/Safari", False),
+        ]:
+            self.assertEqual(any(re.match(r, path) for r in regexes), hit, path)
+
+    def test_game_apps_go_the_games_way_and_new_ones_join_live(self):
+        self.make_app("AFKJourney.app", ios_genre=6014, inner="AFKJourney.app")
+        cfg, _ = self.build(False, True)
+        rules = main_rules(cfg)
+        i = rules.index({"rule_set": ["game-apps"], "outbound": "game-via"})
+        self.assertLess(i, next(i for i, r in enumerate(rules) if r.get("rule_set") and "learned" in r["rule_set"]))
+        tags = {r["tag"]: r for r in cfg["route"]["rule_set"]}
+        path = Path(tags["game-apps"]["path"])
+        self.assertNotIn("game-apps", next(r for r in cfg["dns"]["rules"] if r.get("rule_set") and "learned" in r["rule_set"])["rule_set"])
+        self.assertEqual(json.loads(path.read_text())["rules"],
+                         [{"process_path_regex": [r"^.*/Wrapper/AFKJourney\.app/.*"]}])
+        # A game installed later: the file changes (sing-box reloads it by itself), only once.
+        self.make_app("Reverse: 1999.app", ios_genre=6014, inner="Reverse1999.app")
+        self.assertTrue(sn.write_game_apps_ruleset(path, sn.find_game_apps()))
+        self.assertFalse(sn.write_game_apps_ruleset(path, sn.find_game_apps()))
+        self.assertIn("Reverse1999", path.read_text())
+
+    def test_big_game_downloads_use_the_phone_then_warp_never_the_wifi(self):
+        self.make_app("AFKJourney.app", ios_genre=6014, inner="AFKJourney.app")
+        cfg, meta = self.build(True, False, route_via="warp")
+        rules = main_rules(cfg)
+        dl = next(i for i, r in enumerate(rules) if r.get("type") == "logical")
+        self.assertEqual(rules[dl]["outbound"], "downloads-via")
+        self.assertEqual(rules[dl + 1]["rules"][0], {"rule_set": ["game-domains"]})
+        self.assertEqual(rules[dl + 1]["outbound"], "downloads-via")
+        self.assertEqual(rules[dl + 2], {"rule_set": ["game-apps"], "outbound": "game-via"})
+        hosts = rules[dl]["rules"][1]["domain_regex"]
+        for host, big in [("igame-cdn-first.farlightgames.com", True), ("oss-resource.farlightgames.com", True),
+                          ("hotupdate-hw.sl916.com", True), ("upres-hw.sl916.com", True),
+                          ("igame-prod-global-gate-first.farlightgames.com", False),
+                          ("confapiv2-global.farlightgames.com", False), ("gamesdk-en.sl916.com", False),
+                          ("psp-api.farlightgames.com", False), ("app.farlightgames.com", False)]:
+            self.assertEqual(any(re.search(x, host) for x in hosts), big, host)
+        store = next(r for r in rules if "osxapps.itunes.apple.com" in r.get("domain_suffix", []))
+        self.assertEqual(store["outbound"], "downloads-via")
+        outs = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertNotIn("warp-out", outs["downloads-udp-via"]["outbounds"])
+        for cell, warp, want in ((True, True, "cellular-out"), (False, True, "warp-out"), (False, False, "hold-out")):
+            sel = sn.plan_selectors(settings(route_via="warp"), cell, None, "wifi", warp=warp)
+            self.assertEqual(sel["downloads-via"], want, (cell, warp))
+            self.assertNotEqual(sel["downloads-udp-via"], "wifi-out")
+
+    def test_game_downloads_fetched_by_macos_downloader_follow_the_game(self):
+        # Reverse: 1999 hands its downloads to nsurlsessiond: the game's own domains are learned
+        # from its connections, and their download hosts go the downloads' way for any process.
+        game = "/private/var/folders/x/X/UUID/d/Wrapper/Reverse1999.app/Reverse1999"
+        games = {"Reverse: 1999": r"^.*/Wrapper/Reverse1999\.app/.*"}
+        conns = [
+            {"id": "a", "metadata": {"processPath": game, "host": "hotupdate-hw.sl916.com"}},
+            {"id": "b", "metadata": {"processPath": game, "host": "bluepoch.aihelp.net.in"}},
+            {"id": "c", "metadata": {"processPath": game, "host": "graph.facebook.com"}},
+            {"id": "d", "metadata": {"processPath": game, "host": "203.0.113.9"}},
+            {"id": "e", "metadata": {"processPath": "/usr/libexec/nsurlsessiond", "host": "evil-cdn.example.com"}},
+        ]
+        db = {}
+        self.assertEqual(sorted(sn.learn_game_domains(conns, games, db, 1000.0)), ["aihelp.net.in", "sl916.com"])
+        self.assertEqual(sn.learn_game_domains(conns, games, db, 1001.0), [])
+        self.assertTrue(sn.is_game_download("upres-hw.sl916.com", db))
+        self.assertFalse(sn.is_game_download("account-en.sl916.com", db))
+        self.assertFalse(sn.is_game_download("cdn.example.com", db))
+        # A shared cloud (AFK Journey's Alibaba storage) is learned as the exact host only.
+        oss = [{"id": "f", "metadata": {"processPath": game, "host": "afk-res.oss-accelerate.aliyuncs.com"}}]
+        self.assertEqual(sn.learn_game_domains(oss, games, db, 1002.0), ["afk-res.oss-accelerate.aliyuncs.com"])
+        self.assertIsNone(sn.game_domain_key("aliyuncs.com"))
+        sn._save_json(sn.GAME_DOMAINS_DB, {"aliyuncs.com": {"game": "AFK Journey", "learned": 1}, **db})
+        self.assertNotIn("aliyuncs.com", sn.load_game_domains())
+        self.assertIn("sl916.com", sn.load_game_domains())
+        del db["afk-res.oss-accelerate.aliyuncs.com"]
+        # Downloads that started before the domain was learned are restarted once; later ones and
+        # ones already on the downloads' way are left alone.
+        nsurl = {"processPath": "/usr/libexec/nsurlsessiond", "host": "upres-hw.sl916.com"}
+        live = [
+            {"id": "old", "start": "1970-01-01T00:16:30+00:00", "chains": ["warp-out", "general-via"], "metadata": nsurl},
+            {"id": "new", "start": "1970-01-01T00:17:30+00:00", "chains": ["warp-out", "general-via"], "metadata": nsurl},
+            {"id": "ok", "start": "1970-01-01T00:16:30+00:00", "chains": ["cellular-out", "downloads-via"], "metadata": nsurl},
+            {"id": "api", "start": "1970-01-01T00:16:30+00:00", "chains": ["warp-out", "general-via"],
+             "metadata": {"processPath": "/usr/libexec/nsurlsessiond", "host": "account-en.sl916.com"}},
+        ]
+        self.assertEqual(sn.misrouted_game_downloads(live, db), ["old"])
+        # The learned domains reach sing-box as a rule set, kept out of the DNS game rule.
+        sn._save_json(sn.GAME_DOMAINS_DB, db)
+        self.make_app("Reverse: 1999.app", ios_genre=6014, inner="Reverse1999.app")
+        cfg, _ = self.build(True, False, route_via="warp")
+        path = Path(next(r for r in cfg["route"]["rule_set"] if r["tag"] == "game-domains")["path"])
+        self.assertEqual(json.loads(path.read_text())["rules"], [{"domain_suffix": ["aihelp.net.in", "sl916.com"]}])
+        for r in cfg["dns"]["rules"]:
+            self.assertNotIn("game-domains", r.get("rule_set", []))
+
+    def test_no_game_apps_writes_a_rule_that_matches_nothing(self):
+        cfg, _ = self.build(False, True)
+        path = Path(next(r for r in cfg["route"]["rule_set"] if r["tag"] == "game-apps")["path"])
+        self.assertEqual(json.loads(path.read_text())["rules"], [{"domain": ["splitnet-empty.invalid"]}])
+        cfg, _ = self.build(False, True, categories={"games": False, "gambling": True, "streaming": True, "torrents": True})
+        self.assertNotIn("game-apps", [r["tag"] for r in cfg["route"]["rule_set"]])
+
     def test_bridgeplay_games_go_online_ahead_of_wifi_exceptions_and_steam(self):
         # Bridgeplay's runners match ahead of wifi_forced so a domain kept on Wi-Fi (login.live.com)
         # never pulls a game onto campus Wi-Fi, while STEAM_DOWNLOAD_DOMAINS comes even earlier so
@@ -1204,6 +1336,28 @@ class SlowCommands(unittest.TestCase):
         with mock.patch.object(sn, "connect_ms", side_effect=lambda ip, iface=None: times[ip].pop()):
             self.assertEqual(sn.fastest_first(list(times)),
                              ["192.0.2.3", "192.0.2.1", "192.0.2.4", "192.0.2.2"])
+
+    def nextdns_ips(self, times):
+        dig = subprocess.CompletedProcess(["dig"], 0, stdout="198.51.100.25\n", stderr="")
+        sn._nextdns_ips_cache.clear()
+        with mock.patch.object(sn.subprocess, "run", return_value=dig), \
+                mock.patch.object(sn, "connect_ms", side_effect=lambda ip, iface=None: times.get(ip)):
+            return sn.resolve_nextdns_ips("utun12")
+
+    def test_nextdns_anycast_leads_even_when_a_unicast_pop_is_quicker(self):
+        # A Wi-Fi-picked unicast PoP (Mumbai) is a continent away once lookups go through Proton.
+        ips = self.nextdns_ips({"198.51.100.25": 20.0, "45.90.28.0": 30.0, "45.90.30.0": 200.0})
+        self.assertEqual(ips, ["45.90.28.0", "198.51.100.25", "45.90.30.0"])
+        self.assertIn("utun12", sn._nextdns_ips_cache)
+
+    def test_unreachable_nextdns_anycast_does_not_lead(self):
+        ips = self.nextdns_ips({"198.51.100.25": 20.0, "45.90.30.0": 200.0})
+        self.assertEqual(ips, ["198.51.100.25", "45.90.30.0", "45.90.28.0"])
+
+    def test_stalled_link_puts_anycast_first_and_is_not_cached(self):
+        ips = self.nextdns_ips({})
+        self.assertEqual(ips[0], "45.90.28.0")
+        self.assertNotIn("utun12", sn._nextdns_ips_cache)
 
 
 class Retries(unittest.TestCase):
@@ -4243,6 +4397,9 @@ class Warp(Sandbox):
             if r.get("outbound") in sn.UDP_TWINS:
                 twin = rules[i - 1]
                 self.assertEqual(twin["outbound"], sn.UDP_TWINS[r["outbound"]], r)
+                if r.get("type") == "logical":
+                    self.assertEqual(twin["rules"], r["rules"] + [{"network": ["udp"]}])
+                    continue
                 self.assertEqual(twin["network"], ["udp"])
                 self.assertEqual({k: v for k, v in twin.items() if k not in ("network", "outbound")},
                                  {k: v for k, v in r.items() if k != "outbound"})
@@ -4363,8 +4520,10 @@ class Warp(Sandbox):
         for cell in (True, False):
             for proton in (None, "utun5"):
                 sel = sn.plan_selectors(settings(proton_scope="all", route_via="warp"), cell, proton, "wifi", warp=True)
-                for tcp in ("steam-via", "engines-via", "game-via", "blocked-via", "general-via"):
+                for tcp in ("engines-via", "game-via", "blocked-via", "general-via"):
                     self.assertEqual(sel[tcp], "warp-out", (cell, proton, tcp))
+                self.assertEqual(sel["steam-via"], "cellular-out" if cell else "hold-out")
+                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "warp-out")
                 # WARP's proxy can't carry UDP: Steam's takes the phone (or waits), never WARP or the bare Wi-Fi.
                 self.assertEqual(sel["steam-udp-via"], "cellular-out" if cell else "hold-out")
                 # Everyday UDP: Proton, else refused (never the bare Wi-Fi while its TCP hides in WARP).
@@ -4403,11 +4562,14 @@ class Warp(Sandbox):
         self.assertFalse(sn.warp_routing_allowed(settings(route_via="splitnet")))
         self.assertFalse(sn.warp_routing_allowed(settings(warp="off")))
 
-    def test_route_through_warp_uses_warp_for_steam_even_without_the_steam_option(self):
+    def test_route_through_warp_keeps_steam_downloads_on_the_phone_unless_the_steam_option_is_on(self):
         cfg, meta = sn.build_config(settings(proton_scope="all", route_via="warp", steam_via_warp=False),
                                     cell_up=True, proton_dev="utun5", warp=True)
-        self.assertEqual((meta["selectors"]["steam-via"], meta["selectors"]["general-via"]), ("warp-out", "warp-out"))
-        self.assertEqual((meta["routes"]["steam"], meta["routes"]["general"]), ("warp", "warp"))
+        self.assertEqual((meta["selectors"]["steam-via"], meta["selectors"]["general-via"]), ("cellular-out", "warp-out"))
+        self.assertEqual((meta["routes"]["steam"], meta["routes"]["games_online"]), ("cellular", "warp"))
+        _, meta = sn.build_config(settings(proton_scope="all", route_via="warp", steam_via_warp=True),
+                                  cell_up=True, proton_dev="utun5", warp=True)
+        self.assertEqual(meta["routes"]["steam"], "warp")
         # With WARP down it is plain SplitNet again.
         _, meta = sn.build_config(settings(proton_scope="all", route_via="warp"), cell_up=True, proton_dev="utun5",
                                   warp=False)
