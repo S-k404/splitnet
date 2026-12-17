@@ -274,6 +274,8 @@ class RoutePlan(unittest.TestCase):
         self.assertEqual(sn.route_sig({"route_via": "splitnet", "steam_via_warp": True}), " via=splitnet steam=warp")
         self.assertEqual(sn.link_sig("en7", None, "wifi", warp=True, prefs=sn.route_sig({"route_via": "warp"})),
                          "cell=en7 proton=- dns=wifi warp=on via=warp")
+        self.assertEqual(sn.route_sig({"game_udp_wifi": True}), "")
+        self.assertEqual(sn.route_sig({"game_udp_wifi": False}), " game-udp=off")
         # A routing choice must never look like WARP being in use.
         for t in sn.ROUTE_SIG_TOKENS:
             self.assertNotIn("warp=on", t)
@@ -2272,6 +2274,23 @@ class PinnedCidrSettings(unittest.TestCase):
             self.assertEqual(sn.cmd_route_via(mock.Mock(mode="auto")), 0)
         self.assertEqual(sn.load_settings()["route_via"], "auto")
 
+    def test_game_udp_on_the_wifi_is_on_by_default_and_saved_without_touching_other_settings(self):
+        self.write({"nextdns_id": "abc123"})
+        self.assertIs(sn.load_settings()["game_udp_wifi"], True)
+        for given, want in ((False, False), (True, True), (0, False), (None, False)):
+            self.write({"nextdns_id": "abc123", "game_udp_wifi": given})
+            self.assertIs(sn.load_settings()["game_udp_wifi"], want, given)
+        self.write({"nextdns_id": "abc123", "a_future_key": 1})
+        with mock.patch.object(sn, "singbox_pid", return_value=None), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(sn.cmd_game_udp_wifi(mock.Mock(state="off")), 0)
+            self.assertEqual(sn.cmd_game_udp_wifi(mock.Mock(state=None)), 0)
+        self.assertEqual(json.loads(sn.CUSTOM_APPS_PATH.read_text()),
+                         {"nextdns_id": "abc123", "a_future_key": 1, "game_udp_wifi": False})
+        self.assertTrue(out.getvalue().rstrip().endswith("off"))
+        with mock.patch.object(sn, "singbox_pid", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sn.cmd_game_udp_wifi(mock.Mock(state="on")), 0)
+        self.assertIs(sn.load_settings()["game_udp_wifi"], True)
+
     def test_route_through_warp_gets_warp_connected_in_proxy_mode(self):
         self.write({"nextdns_id": "abc123"})
         answers = iter([False, True])  # not answering before, answering once told to connect
@@ -4159,6 +4178,40 @@ class Warp(Sandbox):
         self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "cellular-out"))
         # Lookups never go to WARP (the DNS selectors have no WARP option).
         self.assertNotIn("warp-out", (sel["dns-via"], sel["blocked-dns-via"], sel["steam-dns-via"]))
+
+    def test_game_udp_takes_the_wifi_when_warp_is_the_only_link(self):
+        # 2026-12-14, Forza Horizon 5: "Unable to join session ... Quality of connection: Measurement
+        # Failed (0x80600001, 0 locations)". Its matchmaking measures latency with UDP beacons to Azure
+        # (port 3075); with WARP carrying the TCP and neither Proton nor the phone, those went to
+        # hold-out and none was ever answered.
+        sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=True)
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "wifi-out"))
+        # Only game services' UDP: Steam downloads stay held, blocked sites' UDP stays refused.
+        self.assertEqual((sel["steam-via"], sel["steam-udp-via"]), ("hold-out", "hold-out"))
+        self.assertEqual(sel["blocked-udp-via"], "hold-out")
+        # Opted out (`splitnet game-udp-wifi off`): held as before.
+        sel = sn.plan_selectors(settings(proton_scope="all", game_udp_wifi=False), False, None, "wifi", warp=True)
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "hold-out"))
+        # Proton or the phone keep the UDP, WARP or not, so the Wi-Fi is only the last resort.
+        sel = sn.plan_selectors(settings(proton_scope="all"), True, None, "wifi", warp=True)
+        self.assertEqual(sel["game-udp-via"], "cellular-out")
+        sel = sn.plan_selectors(settings(proton_scope="all"), False, "utun5", "wifi", warp=True)
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("proton-out", "proton-out"))
+        # WARP down: nothing carries the TCP either, so the game is offline as before (no UDP leak).
+        sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=False)
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("hold-out", "hold-out"))
+        # WARP first (Route Through > WARP) with no phone: same, the UDP can't go through WARP.
+        sel = sn.plan_selectors(settings(proton_scope="all", route_via="warp"), False, None, "wifi", warp=True)
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "wifi-out"))
+
+    def test_game_udp_rule_in_the_config_follows_the_wifi_selector(self):
+        cfg, meta = sn.build_config(settings(proton_scope="all"), cell_up=False, proton_dev=None, warp=True)
+        self.assertEqual(meta["selectors"]["game-udp-via"], "wifi-out")
+        rules = cfg["route"]["rules"]
+        i = next(n for n, r in enumerate(rules) if r.get("outbound") == "game-udp-via"
+                 and r.get("process_path_regex") == sn.GAME_ONLINE_APP_PATHS)
+        self.assertEqual(rules[i]["network"], ["udp"])
+        self.assertEqual(rules[i + 1], {"process_path_regex": sn.GAME_ONLINE_APP_PATHS, "outbound": "game-via"})
 
     def test_without_warp_each_udp_twin_matches_its_selector(self):
         for cell in (True, False):
