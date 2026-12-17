@@ -375,6 +375,10 @@ def load_settings() -> dict:
         "learn_blocked": bool(raw.get("learn_blocked", True)),
         "steam_5g_only": bool(raw.get("steam_5g_only", False)),
         "steam_via_warp": bool(raw.get("steam_via_warp", False)),
+        # Games online (Forza via Bridgeplay, Steam services) while WARP carries their TCP and there is
+        # no Proton or phone: their UDP, which WARP's proxy can't carry, goes out over the Wi-Fi instead
+        # of being dropped (see plan_selectors). `splitnet game-udp-wifi off` drops it again.
+        "game_udp_wifi": bool(raw.get("game_udp_wifi", True)),
         # Which links carry traffic (menu bar: Route Through): "auto" is Proton first with Cloudflare
         # WARP standing in while Proton isn't connected; "warp" puts WARP ahead of Proton and the
         # phone for everything it can carry (TCP), Steam downloads included; "splitnet" never uses
@@ -1573,6 +1577,16 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                        wifi_phone_alive=wifi_phone_alive, proton_scope=proton_scope,
                        proton_hold=proton_hold) if warp else routes
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
+    # Game services' UDP: Proton or the phone, as without WARP. With WARP as the only link (no Proton,
+    # no phone) the game's TCP is online through WARP, but its UDP has nowhere to go and was dropped:
+    # Forza Horizon 5 measures latency to Azure with UDP beacons (port 3075) before it joins a session,
+    # got no answer from any of them and failed with "Quality of connection: Measurement Failed
+    # (0x80600001, 0 locations)" (2026-12-14). Only that UDP takes the Wi-Fi: no domains, no TLS, none
+    # of the TCP the campus firewall resets. `splitnet game-udp-wifi off` keeps it held instead.
+    game_udp = OUT_FOR.get(bare["games_online"], "hold-out")
+    if (warp and routes["games_online"] == "warp" and bare["games_online"] == "none"
+            and settings.get("game_udp_wifi", True)):
+        game_udp = "wifi-out"
     sel = {
         # Steam downloads (and custom cellular rules): phone only, never Proton or campus Wi-Fi
         # (unless Steam is sent through WARP, see steam_via_warp and Route Through).
@@ -1588,7 +1602,7 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
         "engines-udp-via": OUT_FOR[bare["engines"]],
         # All other game-related services: Proton first, else cellular, else hold-out (never campus Wi-Fi).
         "game-via": OUT_FOR.get(routes["games_online"], "hold-out"),
-        "game-udp-via": OUT_FOR.get(bare["games_online"], "hold-out"),
+        "game-udp-via": game_udp,
         "proton-auth-via": OUT_FOR[routes["proton_auth"]],
         "blocked-via": OUT_FOR.get(routes["blocked"], "hold-out"),
         # Blocked sites' UDP (QUIC, torrents) while their TCP is in WARP: the phone if there is one,
@@ -1597,7 +1611,10 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                                        else bare["blocked"], "hold-out"),
         # Always present so `splitnet set general proton|wifi` and kill-switch hold switch live.
         "general-via": OUT_FOR.get(routes["general"], "hold-out"),
-        "general-udp-via": OUT_FOR.get(bare["general"], "hold-out"),
+        # Everyday UDP (QUIC/HTTP3, WebRTC) while everyday TCP is in WARP and Proton is off: refused,
+        # never the bare campus Wi-Fi (it would show the campus IP); browsers retry over TCP in WARP.
+        "general-udp-via": OUT_FOR.get("none" if routes["general"] == "warp" and bare["general"] == "wifi"
+                                       else bare["general"], "hold-out"),
         "dns-via": OUT_FOR[dns_link],
     }
     if proton_scope == "all" and proton_dev and dns_link == "wifi":
@@ -3617,14 +3634,16 @@ def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_p
             + prefs)
 
 
-ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp")
+ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp", " game-udp=off")
 
 
 def route_sig(settings: dict) -> str:
-    """Route Through and Steam-via-WARP, as tokens for link_sig (nothing at all for the defaults)."""
+    """Route Through, Steam-via-WARP and game UDP on the Wi-Fi, as tokens for link_sig (nothing at all
+    for the defaults)."""
     via = settings.get("route_via", "auto")
     return ((f" via={via}" if via in ("warp", "splitnet") else "")
-            + (" steam=warp" if settings.get("steam_via_warp") else ""))
+            + (" steam=warp" if settings.get("steam_via_warp") else "")
+            + (" game-udp=off" if not settings.get("game_udp_wifi", True) else ""))
 
 
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
@@ -5109,6 +5128,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "routes": (
             {"steam": mode.get("steam"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
              "games_online": mode.get("games_online"), "proton_auth": mode.get("proton_auth"),
+             "game_udp": (mode.get("selectors") or {}).get("game-udp-via"),
              "general": mode.get("general", "proton" if (settings.get("proton_scope", "all") == "all" and mode.get("proton")) else "wifi"),
              "dns": mode.get("dns", "wifi"), "wifi_phone": bool(mode.get("wifi_phone")),
              "wifi_phone_alive": bool(mode.get("wifi_phone_alive")),
@@ -5198,6 +5218,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         if r.get("games_online"):
             online = dict(phone_names, none=c("nothing: no Proton or phone data (never the campus Wi-Fi)", YELLOW))
             print(f"  Game services via:     {online.get(r['games_online'], r['games_online'])}")
+            if r["games_online"] == "warp" and r.get("game_udp") == "wifi-out":
+                print(c("  Game UDP (Forza etc.): Wi-Fi: WARP carries TCP only "
+                        "(`splitnet game-udp-wifi off` holds it instead)", CYAN))
         if r.get("proton_auth"):
             auth_names = dict(
                 names,
@@ -5548,6 +5571,20 @@ def cmd_steam_via_warp(args: argparse.Namespace) -> int:
     save_settings(s)
     print(c("Steam downloads go through Cloudflare WARP while it is up (phone otherwise)." if s["steam_via_warp"]
             else "Steam downloads use the phone only again.", GREEN)
+          + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
+    return 0
+
+
+def cmd_game_udp_wifi(args: argparse.Namespace) -> int:
+    s = load_settings()
+    if args.state is None:
+        print("on" if s["game_udp_wifi"] else "off")
+        return 0
+    s["game_udp_wifi"] = args.state == "on"
+    save_settings(s)
+    print(c("Games' UDP (Forza's matchmaking) uses the Wi-Fi while Cloudflare WARP carries their TCP and there is "
+            "no Proton or phone." if s["game_udp_wifi"]
+            else "Games' UDP is held again without Proton or the phone (online play in Forza won't work then).", GREEN)
           + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
     return 0
 
@@ -6312,6 +6349,9 @@ def main() -> int:
     p_rv.add_argument("mode", nargs="?", choices=list(ROUTE_VIA_CHOICES), help="Leave out to print the current setting")
     p_sw = sub.add_parser("steam-via-warp", help="Send Steam downloads through Cloudflare WARP while it is up (on/off)")
     p_sw.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
+    p_gu = sub.add_parser("game-udp-wifi",
+                          help="Games' UDP (Forza's matchmaking) over the Wi-Fi while WARP is the only link (on/off)")
+    p_gu.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
     p_eth = sub.add_parser("ethernet-hotspot",
                            help="A 4G/5G router on Ethernet for Steam downloads: auto (default), off, or enN")
     p_eth.add_argument("state", nargs="?", help="auto, off or a device (en8); leave out to print it")
@@ -6397,6 +6437,8 @@ def main() -> int:
         return cmd_keep_on_wifi(args)
     if cmd == "steam-via-warp":
         return cmd_steam_via_warp(args)
+    if cmd == "game-udp-wifi":
+        return cmd_game_udp_wifi(args)
     if cmd == "route-via":
         return cmd_route_via(args)
     if cmd == "steam-5g-only":
