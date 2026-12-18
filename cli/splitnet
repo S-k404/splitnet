@@ -109,6 +109,31 @@ STEAM_DOWNLOAD_DOMAINS = [
     "steamcdn-a.akamaihd.net",
 ]
 
+# Big game and app downloads other than Steam's: other launchers' download servers and the App
+# Store's app files (iPhone/iPad games on the Mac update from it). They go over the phone's 5G
+# (downloads-via), with WARP standing in while the phone has no data, never the campus Wi-Fi:
+# asked for on 2026-12-17 ("massive game downloads or update downloads through 5G, authentication
+# and latency through WARP").
+GAME_DOWNLOAD_DOMAINS = [
+    "download.epicgames.com", "download2.epicgames.com", "download3.epicgames.com",
+    "download4.epicgames.com", "epicgames-download1.akamaized.net", "fastly-download.epicgames.com",
+    "cloudflare.epicgamescdn.com",
+    "gog-cdn.akamaized.net", "gog-cdn-fastly.gog.com", "cdn.gog.com",
+    "level3.blizzard.com", "blzddist1-a.akamaihd.net", "blizzard.vo.llnwd.net",
+    "origin-a.akamaihd.net", "ea.com.edgesuite.net",
+    "uplaypc-s-ubisoft.cdn.ubi.com", "uplaypc-s-ubisoft.cdn.ubionline.com.cn",
+    "lol.secure.dyn.riotcdn.net", "valorant.secure.dyn.riotcdn.net",
+    "osxapps.itunes.apple.com", "iosapps.itunes.apple.com",
+]
+# A game app's own download servers (patches and asset packs inside the game: AFK Journey's
+# igame-cdn-first.farlightgames.com and oss-resource..., Reverse: 1999's hotupdate-hw.sl916.com and
+# upres-hw...): host names of a game app (game-apps.json) that say what they are. Matched only for
+# game apps, so a game installed later needs nothing either.
+GAME_APP_DOWNLOAD_HOST_REGEX = [
+    r"(?:^|[.-])(?:cdn|hotupdate|hot-update|upres|patch|patches|download|downloads|dl|oss-resource|"
+    r"resource|resources|res|assets|asset|bundle|bundles|update|updates)(?:[0-9]*)(?:[.-]|$)",
+]
+
 # Steam interactive services (Store, Community, API, login/CM, Chat, Cloud saves, trailers, broadcasts):
 # routed via game-via (Proton priority #1, cellular fallback, never campus Wi-Fi).
 STEAM_INTERACTIVE_DOMAINS = [
@@ -381,7 +406,7 @@ def load_settings() -> dict:
         "game_udp_wifi": bool(raw.get("game_udp_wifi", True)),
         # Which links carry traffic (menu bar: Route Through): "auto" is Proton first with Cloudflare
         # WARP standing in while Proton isn't connected; "warp" puts WARP ahead of Proton and the
-        # phone for everything it can carry (TCP), Steam downloads included; "splitnet" never uses
+        # phone for everything it can carry (TCP) but big downloads (phone's 5G); "splitnet" never uses
         # WARP for traffic (it is only kept out of the way, see "warp" below).
         "route_via": raw.get("route_via") if raw.get("route_via") in ROUTE_VIA_CHOICES else "auto",
         "proton": "off" if raw.get("proton") == "off" else "auto",
@@ -722,7 +747,7 @@ def connect_ms(ip: str, iface: str | None = None, port: int = 443) -> float | No
         s.close()
 
 
-def fastest_first(ips: list[str], iface: str | None = None) -> list[str]:
+def fastest_first(ips: list[str], iface: str | None = None, reachable: set[str] | None = None) -> list[str]:
     """ips sorted by connection time, best of two tries each; unreachable ones keep their order at the end.
     NextDNS's own lookup often names a server farther away than its anycast address (Mumbai at ~50 ms
     against Bangalore at ~25 ms here), and its second anycast address can land on another continent."""
@@ -731,15 +756,27 @@ def fastest_first(ips: list[str], iface: str | None = None) -> list[str]:
         return min(times) if times else None
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(ips))) as pool:
         timed = list(zip(ips, pool.map(best, ips)))
-    reachable = sorted((ms, i, ip) for i, (ip, ms) in enumerate(timed) if ms is not None)
-    return [ip for _, _, ip in reachable] + [ip for ip, ms in timed if ms is None]
+    ranked = sorted((ms, i, ip) for i, (ip, ms) in enumerate(timed) if ms is not None)
+    if reachable is not None:
+        reachable.update(ip for _, _, ip in ranked)
+    return [ip for _, _, ip in ranked] + [ip for ip, ms in timed if ms is None]
 
 
 _nextdns_ips_cache: dict[str | None, tuple[float, list[str]]] = {}
+NEXTDNS_ANYCAST = "45.90.28.0"
 
 
 def resolve_nextdns_ips(iface: str | None = None) -> list[str]:
-    """NextDNS's addresses, fastest first (re-measured at most every 5 minutes)."""
+    """NextDNS's addresses: its anycast address first, the rest fastest first (re-measured at most
+    every 5 minutes).
+
+    Anycast leads whenever it answers because it lands on the PoP nearest whichever link carries
+    the lookup, and that link changes live (dns-via flips between Wi-Fi and Proton without a
+    rebuild). The dig answer is a unicast PoP picked for the Wi-Fi resolver: Mumbai is fine on
+    Wi-Fi but through a Japan exit every lookup crossed India -> Osaka -> Mumbai and back (~1.5 s
+    per fresh DoH connection, against ~0.9 s for anycast landing in Tokyo).
+    A measurement where nothing answered (a stalled Proton tunnel) is not cached, so the next
+    build re-measures once the link recovers instead of keeping dig's order for 5 minutes."""
     cached = _nextdns_ips_cache.get(iface)
     if cached and time.monotonic() - cached[0] < 300:
         return cached[1]
@@ -749,11 +786,16 @@ def resolve_nextdns_ips(iface: str | None = None) -> list[str]:
         s = line.strip()
         if re.match(r"^\d+\.\d+\.\d+\.\d+$", s) and s not in ips:
             ips.append(s)
-    for fallback in ("45.90.28.0", "45.90.30.0"):
+    for fallback in (NEXTDNS_ANYCAST, "45.90.30.0"):
         if fallback not in ips:
             ips.append(fallback)
-    ips = fastest_first(ips, iface)
-    _nextdns_ips_cache[iface] = (time.monotonic(), ips)
+    reachable: set[str] = set()
+    ips = fastest_first(ips, iface, reachable=reachable)
+    if NEXTDNS_ANYCAST in reachable or not reachable:
+        ips.remove(NEXTDNS_ANYCAST)
+        ips.insert(0, NEXTDNS_ANYCAST)
+    if reachable:
+        _nextdns_ips_cache[iface] = (time.monotonic(), ips)
     return ips
 
 
@@ -1090,6 +1132,182 @@ def refresh_rulesets(force: bool = False) -> list[str]:
 def enabled_categories(settings: dict) -> list[str]:
     cats = settings.get("categories", {})
     return [c for c in CATEGORY_LABELS if cats.get(c, True)]
+
+
+# Games installed as apps: App Store iPhone/iPad games (AFK Journey, Reverse: 1999) and Mac games.
+# They don't come from Steam or a known launcher, so before 2026-12-17 their traffic fell through to
+# everyday traffic (rule "final"), which goes out over the campus Wi-Fi whenever Proton and WARP are
+# both down. An iPhone app runs from a temporary copy (/private/var/folders/.../d/Wrapper/X.app/X),
+# never from /Applications, so the rule matches the inner app's name wherever it runs. The list is
+# found from the apps' own metadata, so a game installed later needs no settings: the watcher
+# rescans and rewrites game-apps.json, which sing-box reloads by itself.
+GAME_APP_DIRS = [Path("/Applications"), USER_HOME / "Applications"]
+APP_STORE_GAMES_GENRE = 6014
+
+
+_plist_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _plist(path: Path) -> dict:
+    """A plist, or {}. Bridgeplay's game shortcuts aren't well-formed XML, which macOS's own parser
+    (plutil) accepts and plistlib doesn't: those go through plutil, once per change of the file."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {}
+    hit = _plist_cache.get(str(path))
+    if hit and hit[0] == mtime:
+        return hit[1]
+    data: object = None
+    try:
+        data = plistlib.loads(path.read_bytes())
+    except Exception:
+        r = run(["/usr/bin/plutil", "-convert", "json", "-o", "-", str(path)])
+        try:
+            data = json.loads(r.stdout) if r.returncode == 0 else None
+        except ValueError:
+            data = None
+    result = data if isinstance(data, dict) else {}
+    _plist_cache[str(path)] = (mtime, result)
+    return result
+
+
+def _is_game_category(cat: object) -> bool:
+    return isinstance(cat, str) and cat.startswith("public.app-category.") and cat.endswith("games")
+
+
+def find_game_apps(dirs: list[Path] | None = None) -> dict[str, str]:
+    """Games installed as apps, as {name shown to the user: process path regex}. An iPhone app
+    counts when the App Store files it under Games; a Mac app when its Info.plist says a games
+    category. Looks in the Applications folders and one folder down in them."""
+    found: dict[str, str] = {}
+    for top in (GAME_APP_DIRS if dirs is None else dirs):
+        try:
+            apps = sorted(top.glob("*.app")) + sorted(top.glob("*/*.app"))
+        except OSError:
+            continue
+        for app in apps:
+            wrapper = app / "Wrapper"
+            if wrapper.is_dir():
+                meta = _plist(wrapper / "iTunesMetadata.plist")
+                if meta.get("genreId") != APP_STORE_GAMES_GENRE and meta.get("genre") != "Games":
+                    continue
+                for inner in sorted(wrapper.glob("*.app")):
+                    found.setdefault(str(meta.get("itemName") or app.stem),
+                                     r"^.*/Wrapper/" + re.escape(inner.name) + r"/.*")
+                continue
+            info = _plist(app / "Contents" / "Info.plist")
+            if _is_game_category(info.get("LSApplicationCategoryType")):
+                found.setdefault(app.stem, r"^.*/" + re.escape(app.name) + r"/.*")
+    return found
+
+
+def write_game_apps_ruleset(path: Path, games: dict[str, str]) -> bool:
+    """Writes the game apps as a sing-box rule set (only when it changed, so sing-box isn't made to
+    reload for nothing). Returns True when the file changed."""
+    regexes = sorted(set(games.values()))
+    rules = [{"process_path_regex": regexes}] if regexes else [{"domain": ["splitnet-empty.invalid"]}]
+    text = json.dumps({"version": 2, "rules": rules}, indent=1) + "\n"
+    try:
+        if path.read_text() == text:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    tmp.chmod(0o644)
+    os.replace(tmp, path)
+    return True
+
+
+# Many iPhone games (Reverse: 1999 among them) hand their big downloads to macOS's background
+# downloader, nsurlsessiond, which is no game app. So the domains a game app talks to are learned
+# (sl916.com, farlightgames.com), and their download hosts take the downloads' way whichever process
+# fetches them. Kept in game-domains.json (sing-box reloads it by itself).
+GAME_DOMAINS_DB = RUNTIME_DIR / "game-domains-db.json"
+# Big shared platforms a game also talks to (ads, sign-in, analytics): never learned as the game's.
+GAME_DOMAINS_NEVER = (
+    "apple.com", "icloud.com", "mzstatic.com", "google.com", "googleapis.com", "gstatic.com",
+    "googlevideo.com", "youtube.com", "facebook.com", "fbcdn.net", "facebook.net", "instagram.com",
+    "microsoft.com", "live.com", "windows.net", "akamaihd.net", "cloudflare.com", "nextdns.io",
+    "firebaseio.com", "crashlytics.com", "doubleclick.net", "app-measurement.com", "adjust.com",
+    "appsflyer.com", "appsflyersdk.com", "unity3d.com", "applovin.com", "x.com", "twitter.com",
+    "discord.com", "discord.gg", "tiktok.com", "steampowered.com", "steamcontent.com",
+)
+# Cloud storage many companies share (Alibaba, Tencent, Baidu, Volcano, Kingsoft, Huawei clouds):
+# only the exact host a game used is learned, never the whole cloud.
+GAME_SHARED_CLOUDS = (
+    "aliyuncs.com", "alicdn.com", "myqcloud.com", "qcloud.com", "tencent-cloud.net", "bcebos.com",
+    "volces.com", "volccdn.com", "ksyuncs.com", "ks-cdn.com", "myhuaweicloud.com", "hwcdn.net",
+    "qiniucdn.com", "clouddn.com", "wscdns.com", "chinacache.net", "kunlunca.com",
+)
+
+
+def game_domain_key(host: str) -> str | None:
+    """The domain to learn for a host a game app talks to, or None (an IP, a big shared platform)."""
+    host = (host or "").lower().strip(".")
+    if not host or "." not in host or re.fullmatch(r"[0-9.]+|[0-9a-f:]+", host):
+        return None
+    if any(host == d or host.endswith("." + d) for d in GAME_DOMAINS_NEVER + NEVER_LEARN):
+        return None
+    if any(host == d or host.endswith("." + d) for d in GAME_SHARED_CLOUDS):
+        return host if host not in GAME_SHARED_CLOUDS else None
+    return site_key(host)
+
+
+def load_game_domains() -> dict:
+    """The learned game domains, without any that a newer SplitNet no longer learns."""
+    db = _load_json(GAME_DOMAINS_DB)
+    return {d: v for d, v in db.items() if isinstance(v, dict) and game_domain_key(d) == d}
+
+
+def learn_game_domains(conns: list[dict], games: dict[str, str], db: dict, now: float) -> list[str]:
+    """Adds to db the domains that game apps' own connections go to. Returns the new ones."""
+    pats = [(name, re.compile(rx)) for name, rx in games.items()]
+    new: list[str] = []
+    for c in conns:
+        meta = c.get("metadata") or {}
+        path = meta.get("processPath") or ""
+        game = next((name for name, rx in pats if path and rx.match(path)), None)
+        key = game_domain_key(meta.get("host") or "") if game else None
+        if key and key not in db:
+            db[key] = {"game": game, "learned": int(now) + 2}
+            new.append(key)
+    return new
+
+
+def is_game_download(host: str, domains) -> bool:
+    host = (host or "").lower().strip(".")
+    return (any(host == d or host.endswith("." + d) for d in domains)
+            and any(re.search(rx, host) for rx in GAME_APP_DOWNLOAD_HOST_REGEX))
+
+
+def _conn_start(c: dict) -> float | None:
+    import datetime
+    try:
+        return datetime.datetime.fromisoformat(str(c.get("start"))).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def misrouted_game_downloads(conns: list[dict], db: dict) -> list[str]:
+    """Connections to a game's download host that started before its domain was learned (so still on
+    another way): closed, the downloader reconnects (and resumes) the downloads' way. Only those, so a
+    connection some other rule sends elsewhere on purpose is never closed again and again."""
+    out = []
+    for c in conns:
+        host = ((c.get("metadata") or {}).get("host") or "").lower().strip(".")
+        chains = c.get("chains") or []
+        if not c.get("id") or "downloads-via" in chains or "downloads-udp-via" in chains:
+            continue
+        if not is_game_download(host, db):
+            continue
+        learned = max((v.get("learned", 0) for d, v in db.items() if host == d or host.endswith("." + d)), default=0)
+        start = _conn_start(c)
+        if start is not None and start < learned:
+            out.append(c["id"])
+    return out
 
 
 def write_source_ruleset(path: Path, suffixes: list[str]) -> None:
@@ -1435,9 +1653,11 @@ def plan_routes(
     the bare Wi-Fi, and instead of the kill-switch's hold (WARP hides traffic from the campus too).
     WARP's proxy carries TCP only; plan_selectors gives each such route a UDP twin.
     route_via="warp" (menu bar: Route Through > WARP) puts WARP first while it is up: ahead of Proton
-    for everyday traffic, blocked sites, engines and game services, and ahead of the phone for Steam
-    downloads. Only Proton's own app/API keeps its route, so Proton can still connect. Without WARP
-    it falls back to the routes below.
+    for everyday traffic, blocked sites, engines and game services. Big downloads keep the phone
+    (only steam_warp moves Steam's onto WARP). Only Proton's own app/API keeps its route, so Proton
+    can still connect. Without WARP it falls back to the routes below.
+    - Other game/app downloads (GAME_DOWNLOAD_DOMAINS, game apps' download hosts): the phone, then
+      WARP, never the campus Wi-Fi.
     - Steam downloads (and custom cellular rules): strictly the phone's mobile data; without it
       their route is "none" (hold-out), never Proton or campus Wi-Fi.
     - All other game-related services (Steam client/store/community/CM/cloud, Bridgeplay/Xbox Live,
@@ -1458,7 +1678,12 @@ def plan_routes(
     # steam_warp (opt-in, `splitnet steam-via-warp on`): downloads go through WARP while it is up,
     # else the phone as usual. WARP carries TCP only, which is all Steam's CDN downloads use.
     warp_first = bool(w) and route_via == "warp"
-    steam = (w if (steam_warp or warp_first) else None) or phone or "none"
+    # Big downloads stay on the phone even with WARP first (2026-12-17): WARP is for sign-in and
+    # play, the phone's 5G for the gigabytes. Only steam_warp moves Steam's onto WARP.
+    steam = (w if steam_warp else None) or phone or "none"
+    # Other game/app downloads: the phone, then WARP while the phone has no data (they aren't blocked
+    # the way Steam is, so they needn't wait), never the campus Wi-Fi.
+    downloads = phone or w or "none"
     blocked = w if warp_first else ("proton" if proton_dev else (w or phone or ("none" if hold else "wifi")))
     engines = w if warp_first else ("proton" if proton_dev else (w or phone or "wifi"))
     # All non-download game services (Steam login/store/community/market...): Proton priority #1, then
@@ -1475,6 +1700,7 @@ def plan_routes(
     proton_auth = "proton" if proton_dev else (auth_phone or "wifi")
     return {
         "steam": steam,
+        "downloads": downloads,
         "blocked": blocked,
         "engines": engines,
         "games_online": games_online,
@@ -1485,7 +1711,7 @@ def plan_routes(
 
 OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out", "warp": "warp-out"}
 # Selectors that may point at warp-out, and the twin each one's UDP follows (WARP's proxy is TCP only).
-UDP_TWINS = {"steam-via": "steam-udp-via", "general-via": "general-udp-via", "blocked-via": "blocked-udp-via",
+UDP_TWINS = {"steam-via": "steam-udp-via", "downloads-via": "downloads-udp-via", "general-via": "general-udp-via", "blocked-via": "blocked-udp-via",
              "game-via": "game-udp-via", "engines-via": "engines-udp-via"}
 # Kept outside the tunnel and pinned to Wi-Fi, so starting, stopping or reloading SplitNet (or
 # connecting Proton) never cuts their connections: Anthropic (Claude apps, claude.ai, the API).
@@ -1598,6 +1824,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
         "steam-udp-via": ("wifi-out" if bare["steam"] == "wifi"
                           else "cellular-out" if bare["steam"] == "cellular"
                           else "hold-out"),
+        "downloads-via": OUT_FOR.get(routes["downloads"], "hold-out"),
+        "downloads-udp-via": OUT_FOR.get(bare["downloads"], "hold-out"),
         "engines-via": OUT_FOR[routes["engines"]],
         "engines-udp-via": OUT_FOR[bare["engines"]],
         # All other game-related services: Proton first, else cellular, else hold-out (never campus Wi-Fi).
@@ -1649,7 +1877,9 @@ def udp_twin_rules(rules: list[dict]) -> list[dict]:
     out: list[dict] = []
     for r in rules:
         twin = UDP_TWINS.get(r.get("outbound", ""))
-        if twin and "network" not in r and "action" not in r:
+        if twin and r.get("type") == "logical" and r.get("mode") == "and":
+            out.append({**r, "rules": r["rules"] + [{"network": ["udp"]}], "outbound": twin})
+        elif twin and "network" not in r and "action" not in r and "type" not in r:
             out.append({**r, "network": ["udp"], "outbound": twin})
         out.append(r)
     return out
@@ -1769,6 +1999,14 @@ def build_config(
             if cat in game_cats:
                 game_sets.append(tag)
     blocked_sets = [r["tag"] for r in rule_sets if r["tag"] not in game_sets]
+    # Process rules only: kept out of game_sets, whose DNS rule matches domains.
+    if game_cats:
+        write_game_apps_ruleset(rdir / "game-apps.json", find_game_apps())
+        rule_sets.append({"tag": "game-apps", "type": "local", "format": "source",
+                          "path": str(rdir / "game-apps.json")})
+        write_source_ruleset(rdir / "game-domains.json", sorted(load_game_domains()))
+        rule_sets.append({"tag": "game-domains", "type": "local", "format": "source",
+                          "path": str(rdir / "game-domains.json")})
     game_paths = [p for c in game_cats for p in CATEGORY_APP_PATHS.get(c, [])]
     blocked_paths = [p for c in other_cats for p in CATEGORY_APP_PATHS.get(c, [])]
 
@@ -1825,6 +2063,9 @@ def build_config(
         # Steam game downloads & custom cellular rules: phone only, never Proton or campus Wi-Fi.
         selector("steam-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
         selector("steam-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
+        # Other game/app downloads: the phone, then WARP, never the campus Wi-Fi (but its hotspot).
+        selector("downloads-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
+        selector("downloads-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "warp-out", "wifi-out"]),
         selector("engines-udp-via", ["cellular-out", "proton-out", "wifi-out"]),
         # All other game-related services: Proton first, then cellular, then WARP, else hold-out (never bare campus Wi-Fi).
@@ -1879,6 +2120,8 @@ def build_config(
     # High-bandwidth Steam game-download CDNs stay strictly on cellular (even from Windows Steam inside
     # Bridgeplay/Wine), never Proton or campus Wi-Fi.
     route_rules.append({"domain_suffix": STEAM_DOWNLOAD_DOMAINS, "outbound": "steam-via"})
+    if game_cats:
+        route_rules.append({"domain_suffix": GAME_DOWNLOAD_DOMAINS, "outbound": "downloads-via"})
     # Custom user cellular rules (`splitnet add-app` / `splitnet add-domain`): stay on cellular-only.
     if extra_procs:
         route_rules.append({"process_name": extra_procs, "outbound": "steam-via"})
@@ -1937,6 +2180,17 @@ def build_config(
         dns_rules.append({"rule_set": game_sets, "server": "nextdns-blocked"})
     if game_paths:
         route_rules.append({"process_path_regex": game_paths, "outbound": "game-via"})
+    if game_cats:
+        route_rules += [
+            {"type": "logical", "mode": "and",
+             "rules": [{"rule_set": ["game-apps"]}, {"domain_regex": GAME_APP_DOWNLOAD_HOST_REGEX}],
+             "outbound": "downloads-via"},
+            # The same download hosts fetched for a game by another process (nsurlsessiond).
+            {"type": "logical", "mode": "and",
+             "rules": [{"rule_set": ["game-domains"]}, {"domain_regex": GAME_APP_DOWNLOAD_HOST_REGEX}],
+             "outbound": "downloads-via"},
+            {"rule_set": ["game-apps"], "outbound": "game-via"},
+        ]
     if game_sets:
         route_rules.append({"rule_set": game_sets, "outbound": "game-via"})
 
@@ -3725,6 +3979,10 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         return dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev, alt_ok)
 
     learner = None
+    known_games: set[str] | None = None
+    game_regexes: dict[str, str] = {}
+    game_db: dict | None = None
+    games_due = 0.0
     phone_net: str | None = None
     net_seen = 0.0  # when the phone last reported its network (monotonic)
     not_5g = bool(current.get("phone_not_5g"))
@@ -4119,6 +4377,39 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         if dns_path == "cellular" and not cell_up or dns_path == "proton" and not proton_dev:
             dns_path, fallback_vote = choose_fallback(), None
 
+        if "games" in enabled_categories(settings) and time.monotonic() >= games_due:
+            # A game installed (or removed) since the last look starts going the games' way at
+            # once: sing-box reloads game-apps.json by itself, no restart.
+            games_due = time.monotonic() + 20
+            try:
+                games = find_game_apps()
+                changed = write_game_apps_ruleset(rules_dir() / "game-apps.json", games)
+                added = sorted(set(games) - known_games) if known_games is not None else []
+                if changed and added:
+                    append_splitnet_log(f"New game found: {', '.join(added)}; it now goes the games' way")
+                known_games = set(games)
+                game_regexes = games
+            except Exception as e:
+                append_splitnet_log(f"watch: looking for games failed: {e}")
+        if "games" in enabled_categories(settings) and game_regexes:
+            try:
+                conns = (clash_get("/connections") or {}).get("connections") or []
+                if game_db is None:
+                    game_db = load_game_domains()
+                    write_source_ruleset(rules_dir() / "game-domains.json", sorted(game_db))
+                new = learn_game_domains(conns, game_regexes, game_db, time.time())
+                if new:
+                    _save_json(GAME_DOMAINS_DB, game_db)
+                    write_source_ruleset(rules_dir() / "game-domains.json", sorted(game_db))
+                    append_splitnet_log("Game domains learned: " + ", ".join(
+                        f"{d} ({game_db[d]['game']})" for d in new) + "; their downloads go the downloads' way")
+                    time.sleep(1)  # let sing-box pick the file up before old downloads reconnect
+                stale = misrouted_game_downloads(conns, game_db)
+                if stale:
+                    closed = sum(clash_close(cid) for cid in stale)
+                    append_splitnet_log(f"Restarted {closed} game download(s) that were on the wrong way")
+            except Exception as e:
+                append_splitnet_log(f"watch: learning game domains failed: {e}")
         if settings.get("learn_blocked", True):
             try:
                 if learner is None:
@@ -4304,6 +4595,7 @@ def state_record(meta: dict, sig: str) -> dict:
         "warp": bool(meta.get("warp")),
         "dns": meta.get("dns_path", "wifi"),
         "steam": meta["routes"]["steam"],
+        "downloads": meta["routes"].get("downloads"),
         "engines": meta["routes"].get("engines"),
         "games_online": meta["routes"].get("games_online"),
         "general": meta["routes"].get("general"),
@@ -5126,7 +5418,7 @@ def gather_snapshot(run_network_checks: bool = True, steam_wifi_probe: bool = Fa
         "proton_killswitch": settings.get("proton_killswitch", "auto"),
         "pinned_cidrs": active_pins,
         "routes": (
-            {"steam": mode.get("steam"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
+            {"steam": mode.get("steam"), "downloads": mode.get("downloads"), "engines": mode.get("engines"), "blocked": mode.get("blocked"),
              "games_online": mode.get("games_online"), "proton_auth": mode.get("proton_auth"),
              "game_udp": (mode.get("selectors") or {}).get("game-udp-via"),
              "general": mode.get("general", "proton" if (settings.get("proton_scope", "all") == "all" and mode.get("proton")) else "wifi"),
@@ -5213,6 +5505,10 @@ def cmd_status(args: argparse.Namespace) -> int:
                        dict(names, none=c("nothing: the phone isn't on 5G (Steam only on 5G is on)", YELLOW))
                        if r.get("phone_not_5g") else names)
         print(f"  Steam downloads via:   {phone_names.get(r.get('steam'), r.get('steam'))}")
+        if r.get("downloads") and "games" in snap["categories"]:
+            dl = dict(phone_names, none=c("nothing: no phone data or WARP (never the campus Wi-Fi)", YELLOW))
+            print(f"  Other game downloads:  {dl.get(r['downloads'], r['downloads'])}"
+                  + c("  (launchers, App Store, game patches)", DIM))
         if r.get("engines") and "games" in snap["categories"]:
             print(f"  Unity & Godot go via:  {phone_names.get(r['engines'], r['engines'])}")
         if r.get("games_online"):
@@ -5221,6 +5517,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             if r["games_online"] == "warp" and r.get("game_udp") == "wifi-out":
                 print(c("  Game UDP (Forza etc.): Wi-Fi: WARP carries TCP only "
                         "(`splitnet game-udp-wifi off` holds it instead)", CYAN))
+            if "games" in snap["categories"]:
+                found = sorted(find_game_apps())
+                print(f"  Game apps found:       {', '.join(found) if found else 'none'}"
+                      + c("  (found by itself; new ones join within 20 s)", DIM))
         if r.get("proton_auth"):
             auth_names = dict(
                 names,
@@ -5591,7 +5891,7 @@ def cmd_game_udp_wifi(args: argparse.Namespace) -> int:
 
 ROUTE_VIA_SAYS = {
     "auto": "Routing is automatic again: Proton first, Cloudflare WARP standing in while it isn't connected.",
-    "warp": "Cloudflare WARP now comes first for everything it can carry (TCP), Steam downloads included. "
+    "warp": "Cloudflare WARP now comes first for sign-in, play and everyday traffic (TCP); big downloads keep the phone's 5G. "
             "UDP and anything WARP can't carry use SplitNet's own routes.",
     "splitnet": "SplitNet only: nothing goes through Cloudflare WARP now (Steam downloads use the phone).",
 }

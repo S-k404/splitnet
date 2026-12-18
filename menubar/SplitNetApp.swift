@@ -313,6 +313,9 @@ final class SplitNetStore: ObservableObject {
     @Published var protonSlow: Bool = false
     @Published var protonHold: Bool = false
     @Published var steamRoute: String = ""
+    /// Other game/app downloads (launchers, App Store, game patches) and game services/sign-in.
+    @Published var downloadsRoute: String = ""
+    @Published var gamesRoute: String = ""
     @Published var blockedRoute: String = ""
     @Published var generalRoute: String = "wifi"
     @Published var dnsRoute: String = "wifi"
@@ -650,6 +653,9 @@ final class SplitNetStore: ObservableObject {
                     let general = rt["general"] as? String ?? "wifi"
                     let dns = rt["dns"] as? String ?? "wifi"
                     if self.steamRoute != steam { self.steamRoute = steam }
+                    let downloads = rt["downloads"] as? String ?? "", games = rt["games_online"] as? String ?? ""
+                    if self.downloadsRoute != downloads { self.downloadsRoute = downloads }
+                    if self.gamesRoute != games { self.gamesRoute = games }
                     if self.blockedRoute != blocked { self.blockedRoute = blocked }
                     if self.generalRoute != general { self.generalRoute = general }
                     if self.dnsRoute != dns { self.dnsRoute = dns }
@@ -931,6 +937,8 @@ final class SplitNetStore: ObservableObject {
         // was gathered over the last 15-30 s and would put back what has changed since.
         if Date().timeIntervalSince(routesFromModeAt) > 5, let rt = obj["routes"] as? [String: Any] {
             self.steamRoute = rt["steam"] as? String ?? ""
+            self.downloadsRoute = rt["downloads"] as? String ?? ""
+            self.gamesRoute = rt["games_online"] as? String ?? ""
             self.blockedRoute = rt["blocked"] as? String ?? ""
             self.generalRoute = rt["general"] as? String ?? "wifi"
             self.dnsRoute = rt["dns"] as? String ?? "wifi"
@@ -1979,7 +1987,10 @@ struct SplitNetPopoverView: View {
                     dev: store.cellDev,
                     accent: cellCyan,
                     active: store.cellActive && store.cellIP != "-",
-                    ipText: store.cellActive ? "\(store.cellIP) → \(store.cellPublicIP)" : "Hotspot Inactive",
+                    ipText: store.cellActive
+                        ? ((store.phoneNetBadge.map { "\($0) \(store.phoneNetSignal)/4 · " } ?? "")
+                           + (store.phoneNoData ? "Hotspot on, no data" : "\(store.cellIP) → \(store.cellPublicIP)"))
+                        : "Hotspot off",
                     rxBps: store.cellRxBps,
                     txBps: store.cellTxBps,
                     pingMs: store.cellPingMs,
@@ -1988,6 +1999,9 @@ struct SplitNetPopoverView: View {
                 )
                 dnsRouteRow
                 routesRow
+                if store.running && (!store.downloadsRoute.isEmpty || !store.gamesRoute.isEmpty) {
+                    downloadsRow
+                }
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(cardFill))
@@ -2397,10 +2411,13 @@ struct SplitNetPopoverView: View {
 
     private func routeName(_ r: String) -> (String, Color) {
         switch r {
-        case "cellular": return ("Cell", cellCyan)
+        // The phone: its network when it has said (5G/LTE), so a route reads "5G", not just "Cell".
+        case "cellular": return (store.phoneNetBadge ?? "Cell", cellCyan)
         case "proton": return ("Proton", Color(red: 0.62, green: 0.48, blue: 1.0))
         case "wifi": return ("Wi-Fi", .orange)
-        case "warp": return ("WARP", Color(red: 0.96, green: 0.51, blue: 0.13))  // Cloudflare WARP's proxy, Proton's stand-in
+        // Cloudflare WARP's proxy, Proton's stand-in. Its own tunnel to Cloudflare always runs over the
+        // Mac's Wi-Fi (pinned there), so the chip says so: WARP · Wi-Fi vs the phone's 5G.
+        case "warp": return (store.phoneOnWifi ? "WARP · Hotspot" : "WARP · Wi-Fi", Color(red: 0.96, green: 0.51, blue: 0.13))
         case "none": return ("Offline", .orange)  // Steam and games use the phone only, and it's gone
         default: return ("–", .white.opacity(0.4))
         }
@@ -2467,6 +2484,22 @@ struct SplitNetPopoverView: View {
                   ? "Proton VPN (\(store.protonIface)) is connected but traffic isn't getting through"
                   : (store.protonConnected ? "Proton VPN connected on \(store.protonIface)" : "Proton VPN is not connected"))
             .animation(.easeInOut(duration: 0.22), value: store.protonConnected)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    /// Big downloads (phone's 5G) against sign-in and play (WARP over the Wi-Fi), side by side.
+    private var downloadsRow: some View {
+        HStack(spacing: 6) {
+            if !store.downloadsRoute.isEmpty {
+                routeChip("Downloads", store.downloadsRoute)
+                    .help("Big game and app downloads (Epic, GOG, Battle.net, App Store, game patches): the phone's 5G, WARP only while the phone has no data, never the campus Wi-Fi")
+            }
+            if !store.gamesRoute.isEmpty {
+                routeChip("Games & sign-in", store.gamesRoute)
+                    .help("Game services, sign-in and play (Steam login/store, AFK Journey, Reverse: 1999 and other game apps): Proton or WARP first, never the bare campus Wi-Fi")
+            }
+            Spacer(minLength: 2)
         }
         .padding(.horizontal, 2)
     }
@@ -2821,7 +2854,7 @@ struct SplitNetPopoverView: View {
                                 selection: Binding(get: { store.routeVia }, set: { store.setRouteVia($0) })
                             )
                             Text(store.routeVia == "warp"
-                                 ? "Everything WARP can carry (TCP) goes through Cloudflare WARP, Steam downloads included"
+                                 ? "Sign-in, play and everyday traffic (TCP) go through Cloudflare WARP; big game downloads stay on the phone's 5G"
                                  : store.routeVia == "splitnet"
                                  ? "SplitNet's own routes only: Proton, the phone and Wi-Fi, never WARP"
                                  : "Proton first; WARP stands in while Proton isn't connected")

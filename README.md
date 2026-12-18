@@ -327,8 +327,7 @@ and `splitnet ethernet-hotspot off` turns this off.
   bare Wi-Fi or the phone, and so do game services (Steam's sign-in, store, community and market;
   the phone only when WARP isn't there). WARP also replaces
   Proton's kill-switch hold, so the internet keeps working while Proton reconnects. Steam downloads
-  stay on the phone unless you send them through WARP (`splitnet steam-via-warp on`, or Route Through
-  below). WARP's proxy carries TCP only: UDP (QUIC, voice, game traffic) takes the route it
+  stay on the phone unless you send them through WARP (`splitnet steam-via-warp on`). WARP's proxy carries TCP only: UDP (QUIC, voice, game traffic) takes the route it
   would have without WARP, and blocked sites' UDP is refused rather than sent over the campus Wi-Fi,
   so browsers fall back to TCP through WARP. Don't use WARP's other modes (WARP, DNS only, Tunnel
   only) with SplitNet: they load a firewall that blocks everything not going through WARP, and that
@@ -340,12 +339,26 @@ and `splitnet ethernet-hotspot off` turns this off.
   measured about 320 ms and called the connection unstable; straight out, about 40 ms.
 - **Route Through (menu bar, right-click > Route Through, or `splitnet route-via`):** *Automatic*
   is everything above. *Cloudflare WARP* puts WARP first for everything it can carry, ahead of Proton
-  and the phone: everyday traffic, blocked sites, engines, game services and Steam downloads. Choosing
-  it also connects WARP in Local proxy mode. Proton's own app still connects as before, UDP takes the
+  and the phone: everyday traffic, blocked sites, engines and game services (sign-in and play). Big
+  downloads keep the phone's 5G (see [Game downloads and game apps](#game-downloads-and-game-apps)).
+  Choosing it also connects WARP in Local proxy mode. Proton's own app still connects as before, UDP takes the
   route it would have without WARP (Steam's UDP stays on the phone), and if WARP stops getting
   through, SplitNet's own routes carry everything until it does. *SplitNet only* never sends
   traffic through WARP (it is still kept out of its tunnel modes, unlike `"warp": "off"`). Changes
   apply within a few seconds and cut the connections they move.
+- <a id="game-downloads-and-game-apps"></a>**Game downloads and game apps:** big downloads go over the
+  phone's 5G, and sign-in and play over Proton or WARP. Besides Steam's, that covers other
+  launchers' download servers (Epic, GOG, Battle.net, EA, Ubisoft, Riot) and the App Store's app files
+  (`GAME_DOWNLOAD_DOMAINS`). Those use the phone first, then WARP while the phone has no data, and never
+  the campus Wi-Fi. Games installed as apps are found by themselves: iPhone/iPad games from the App
+  Store (filed under Games) and Mac apps whose category is games, in `/Applications` and
+  `~/Applications`. Their traffic goes the game-services way. An iPhone game runs from a temporary
+  copy, not from `/Applications`, so the rule matches the app inside its `Wrapper`. Patch and asset
+  servers (host names with `cdn`, `hotupdate`, `patch`, `download`, `res`, `assets` and so on) go the
+  downloads way. A game installed later is picked up within 20 seconds without a restart: the
+  watcher rewrites `game-apps.json` and sing-box reloads it. `splitnet status` lists the games found
+  (*Game apps found*), and the menu bar shows *Downloads* and *Games & sign-in* with the link each
+  uses (*5G* or *WARP · Wi-Fi*).
 - **Proton and WARP together (speed failover):** Proton always comes first. While both are
   connected, SplitNet times how long each takes to open a connection (to `8.8.8.8` and `9.9.9.9`,
   every 15 seconds or so). When Proton is over 3 times slower than WARP and at least 250 ms slower,
@@ -461,7 +474,7 @@ commands, or after editing the settings file by hand, run `splitnet restart` to 
 | `proton` | `"auto"` | `"off"` ignores Proton VPN. |
 | `warp` | `"auto"` | Use Cloudflare WARP's local proxy while Proton isn't connected, and move WARP out of its tunnel modes. `"off"` leaves WARP alone and never routes through it. |
 | `route_via` | `"auto"` | `"warp"` puts Cloudflare WARP first for everything it can carry; `"splitnet"` never routes traffic through WARP (see Route Through above). |
-| `steam_via_warp` | `false` | Steam downloads go through WARP while it is up (the phone otherwise). `route_via: "warp"` does this too. |
+| `steam_via_warp` | `false` | Steam downloads go through WARP while it is up (the phone otherwise). `route_via: "warp"` does not: big downloads keep the phone. |
 | `warp_port` | `40000` | The port of WARP's local proxy (`warp-cli proxy port`). |
 | `ethernet_hotspot` | `"auto"` | A 4G/5G router on Ethernet used like the phone: `"auto"` finds one, `"off"` never, or an adapter name (`"en8"`). |
 | `proton_scope` | `"blocked"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected. |
