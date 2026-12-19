@@ -107,11 +107,20 @@ STEAM_DOWNLOAD_DOMAINS = [
     "steamcontent.com",
     "steampipe.akamaized.net",
     "steamcdn-a.akamaihd.net",
+    # Workshop/UGC files and Steam client updates are downloads too: the phone, never WARP, which is
+    # only for Steam's sign-in, store and community (asked for on 2026-12-19). These names sit under
+    # steamusercontent.com/steampowered.com/steamstatic.com, which otherwise go the game-services way.
+    "steamusercontent.com",
+    "steamusercontent-a.akamaihd.net",
+    "ugc.steampowered.com",
+    "client-update.steamstatic.com",
+    "client-update.akamai.steamstatic.com",
 ]
 
 # Big game and app downloads other than Steam's: other launchers' download servers and the App
 # Store's app files (iPhone/iPad games on the Mac update from it). They go over the phone's 5G
-# (downloads-via), with WARP standing in while the phone has no data, never the campus Wi-Fi:
+# (downloads-via) and wait while the phone has no data, never WARP or the campus Wi-Fi (WARP stood
+# in for the phone until 2026-12-19: "all downloads go through the cell phone"):
 # asked for on 2026-12-17 ("massive game downloads or update downloads through 5G, authentication
 # and latency through WARP").
 GAME_DOWNLOAD_DOMAINS = [
@@ -1673,8 +1682,8 @@ def plan_routes(
     for everyday traffic (unless Everyday is set to Wi-Fi), blocked sites, engines and game services. Big downloads keep the phone
     (only steam_warp moves Steam's onto WARP). Only Proton's own app/API keeps its route, so Proton
     can still connect. Without WARP it falls back to the routes below.
-    - Other game/app downloads (GAME_DOWNLOAD_DOMAINS, game apps' download hosts): the phone, then
-      WARP, never the campus Wi-Fi.
+    - Other game/app downloads (GAME_DOWNLOAD_DOMAINS, game apps' download hosts): the phone only;
+      without it they wait (hold-out), never WARP or the campus Wi-Fi.
     - Steam downloads (and custom cellular rules): strictly the phone's mobile data; without it
       their route is "none" (hold-out), never Proton or campus Wi-Fi.
     - All other game-related services (Steam client/store/community/CM/cloud, Bridgeplay/Xbox Live,
@@ -1698,9 +1707,9 @@ def plan_routes(
     # Big downloads stay on the phone even with WARP first (2026-12-17): WARP is for sign-in and
     # play, the phone's 5G for the gigabytes. Only steam_warp moves Steam's onto WARP.
     steam = (w if steam_warp else None) or phone or "none"
-    # Other game/app downloads: the phone, then WARP while the phone has no data (they aren't blocked
-    # the way Steam is, so they needn't wait), never the campus Wi-Fi.
-    downloads = phone or w or "none"
+    # Other game/app downloads: the phone only, like Steam's; without it they wait. WARP is for sign-in
+    # and play, never the gigabytes (asked for on 2026-12-19), and never the campus Wi-Fi.
+    downloads = phone or "none"
     blocked = w if warp_first else ("proton" if proton_dev else (w or phone or ("none" if hold else "wifi")))
     engines = w if warp_first else ("proton" if proton_dev else (w or phone or "wifi"))
     # All non-download game services (Steam login/store/community/market...): Proton priority #1, then
@@ -2084,7 +2093,7 @@ def build_config(
         # Steam game downloads & custom cellular rules: phone only, never Proton or campus Wi-Fi.
         selector("steam-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
         selector("steam-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
-        # Other game/app downloads: the phone, then WARP, never the campus Wi-Fi (but its hotspot).
+        # Other game/app downloads: the phone only, never WARP or the campus Wi-Fi (but its hotspot).
         selector("downloads-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
         selector("downloads-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
         selector("engines-via", ["cellular-out", "proton-out", "warp-out", "wifi-out"]),

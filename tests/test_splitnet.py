@@ -259,7 +259,7 @@ class RoutePlan(unittest.TestCase):
                     # set to Wi-Fi, web traffic stays on the Wi-Fi (2026-12-19: WARP is for games).
                     self.assertEqual(r["general"], "warp" if scope == "all" else "wifi", (cell, proton, scope))
                     self.assertEqual(r["steam"], "cellular" if cell else "none")
-                    self.assertEqual(r["downloads"], "cellular" if cell else "warp")
+                    self.assertEqual(r["downloads"], "cellular" if cell else "none")
                     # Proton's own app keeps its route, so Proton can still connect.
                     self.assertEqual(r["proton_auth"], "proton" if proton else ("cellular" if cell else "wifi"))
 
@@ -907,7 +907,33 @@ class BuildConfig(Sandbox):
         self.assertFalse(sn.write_game_apps_ruleset(path, sn.find_game_apps()))
         self.assertIn("Reverse1999", path.read_text())
 
-    def test_big_game_downloads_use_the_phone_then_warp_never_the_wifi(self):
+    def test_steam_downloads_take_the_phone_and_only_sign_in_takes_warp(self):
+        # 2026-12-19: "Do not let Steam download anything through Warp. Only let Steam authenticate
+        # via Warp on Wi-Fi. All downloads go through the cell phone."
+        cfg, meta = self.build(True, False, route_via="warp")
+        rules = main_rules(cfg)
+
+        def first(host):
+            for r in rules:
+                if any(host == d or host.endswith("." + d) for d in r.get("domain_suffix", [])):
+                    return r["outbound"]
+            return None
+
+        for host in ("cache1-bom2.steamcontent.com", "steampipe.akamaized.net", "ugc.steampowered.com",
+                     "cloud-3.steamusercontent.com", "steamusercontent-a.akamaihd.net",
+                     "client-update.akamai.steamstatic.com", "client-update.steamstatic.com"):
+            self.assertEqual(first(host), "steam-via", host)
+        for host in ("login.steampowered.com", "store.steampowered.com", "steamcommunity.com",
+                     "ext1-bom2.steamserver.net", "api.steampowered.com", "community.steamstatic.com"):
+            self.assertEqual(first(host), "game-via", host)
+        for cell in (True, False):
+            for via in ("auto", "warp"):
+                sel = sn.plan_selectors(settings(route_via=via), cell, None, "wifi", warp=True)
+                self.assertEqual(sel["game-via"], "warp-out", (cell, via))
+                self.assertEqual(sel["steam-via"], "cellular-out" if cell else "hold-out", (cell, via))
+                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "hold-out", (cell, via))
+
+    def test_big_game_downloads_use_only_the_phone_never_warp_or_the_wifi(self):
         self.make_app("AFKJourney.app", ios_genre=6014, inner="AFKJourney.app")
         cfg, meta = self.build(True, False, route_via="warp")
         rules = main_rules(cfg)
@@ -927,7 +953,7 @@ class BuildConfig(Sandbox):
         self.assertEqual(store["outbound"], "downloads-via")
         outs = {o["tag"]: o for o in cfg["outbounds"]}
         self.assertNotIn("warp-out", outs["downloads-udp-via"]["outbounds"])
-        for cell, warp, want in ((True, True, "cellular-out"), (False, True, "warp-out"), (False, False, "hold-out")):
+        for cell, warp, want in ((True, True, "cellular-out"), (False, True, "hold-out"), (False, False, "hold-out")):
             sel = sn.plan_selectors(settings(route_via="warp"), cell, None, "wifi", warp=warp)
             self.assertEqual(sel["downloads-via"], want, (cell, warp))
             self.assertNotEqual(sel["downloads-udp-via"], "wifi-out")
@@ -4568,7 +4594,7 @@ class Warp(Sandbox):
                 for tcp in ("engines-via", "game-via", "blocked-via", "general-via"):
                     self.assertEqual(sel[tcp], "warp-out", (cell, proton, tcp))
                 self.assertEqual(sel["steam-via"], "cellular-out" if cell else "hold-out")
-                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "warp-out")
+                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "hold-out")
                 # WARP's proxy can't carry UDP: Steam's takes the phone (or waits), never WARP or the bare Wi-Fi.
                 self.assertEqual(sel["steam-udp-via"], "cellular-out" if cell else "hold-out")
                 # Everyday UDP: Proton, else refused (never the bare Wi-Fi while its TCP hides in WARP).
