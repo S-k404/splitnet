@@ -1427,6 +1427,23 @@ def detect_warp(settings: dict | None = None) -> bool:
     return warp_socks_answers(int(settings.get("warp_port", WARP_DEFAULT_PORT)))
 
 
+def wait_for_warp(settings: dict, attempts: int = 8, pause: float = 0.5) -> bool:
+    """detect_warp for `start`. WARP restarts its local proxy whenever the network changes, and
+    stopping SplitNet (a restart) is such a change, so its port is often shut for a second or two
+    right then. A single 0.5 s probe that hit that gap started SplitNet without WARP: with Proton off
+    and the kill-switch on, everyday traffic, downloads and game services were all held ("Offline" in
+    the menu bar) for ~25 s until the watcher found WARP (2026-12-19 18:35). Waits out the gap, up to
+    ~4 s, and only when WARP is installed and allowed, so a Mac without it starts as fast as before."""
+    if not warp_routing_allowed(settings) or not warp_cli():
+        return detect_warp(settings)
+    for i in range(attempts):
+        if detect_warp(settings):
+            return True
+        if i + 1 < attempts:
+            time.sleep(pause)
+    return False
+
+
 def warp_through(port: int, timeout: float = 6.0) -> tuple[bool, str]:
     """Does traffic actually leave through WARP? Cloudflare's trace page says warp=on (or plus) when
     the request arrived over WARP. Returns (ok, the exit IP or why not)."""
@@ -1653,7 +1670,7 @@ def plan_routes(
     the bare Wi-Fi, and instead of the kill-switch's hold (WARP hides traffic from the campus too).
     WARP's proxy carries TCP only; plan_selectors gives each such route a UDP twin.
     route_via="warp" (menu bar: Route Through > WARP) puts WARP first while it is up: ahead of Proton
-    for everyday traffic, blocked sites, engines and game services. Big downloads keep the phone
+    for everyday traffic (unless Everyday is set to Wi-Fi), blocked sites, engines and game services. Big downloads keep the phone
     (only steam_warp moves Steam's onto WARP). Only Proton's own app/API keeps its route, so Proton
     can still connect. Without WARP it falls back to the routes below.
     - Other game/app downloads (GAME_DOWNLOAD_DOMAINS, game apps' download hosts): the phone, then
@@ -1692,8 +1709,12 @@ def plan_routes(
     games_online = w if warp_first else ("proton" if proton_dev else (w or phone or "none"))
     # Everyday / other traffic: Proton when proton_scope == "all" and Proton is healthy, else WARP;
     # without either, held on hold-out when kill-switch holds (stall/reconnect/"on"), else Wi-Fi.
-    general = w if warp_first else (
-        ("proton" if proton_dev else (w or ("none" if hold else "wifi"))) if proton_scope == "all" else "wifi")
+    # "Everyday: Wi-Fi" (proton_scope "blocked") wins even with Route Through: WARP, which is for games
+    # and blocked sites: web traffic stays on the Wi-Fi with NextDNS lookups (asked for on 2026-12-19).
+    if proton_scope != "all":
+        general = "wifi"
+    else:
+        general = w if warp_first else ("proton" if proton_dev else (w or ("none" if hold else "wifi")))
     # Proton VPN app & API: use Proton's own tunnel while it's up and passing traffic so status/API
     # checks never fail on a dropping/congested phone; when Proton is disconnected or stalled, use
     # cellular (even on LTE) so login and reconnects bypass campus Wi-Fi resets.
@@ -4628,7 +4649,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if note:
         append_splitnet_log(note)
         print(c(note, YELLOW))
-    ok, msg, meta = write_and_check_config(settings)
+    ok, msg, meta = write_and_check_config(settings, warp=wait_for_warp(settings))
     if not ok:
         print(c(f"Config check failed: {msg}", RED))
         return 1
@@ -4687,7 +4708,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     )
     warp_start = bool(meta.get("warp"))
     if warp_start:
-        warp_ok, warp_detail = warp_through(int(meta.get("warp_port", WARP_DEFAULT_PORT)), timeout=5)
+        # Retried once: the proxy can still be settling after the network change (see wait_for_warp).
+        warp_ok, warp_detail = retry_once(lambda p: warp_through(p, timeout=5),
+                                          int(meta.get("warp_port", WARP_DEFAULT_PORT)), passed=lambda r: r[0])
         if not warp_ok:
             warp_start = False
             print(c(f"Cloudflare WARP's proxy isn't getting through ({warp_detail}); not using it for now.", YELLOW))
@@ -5891,7 +5914,8 @@ def cmd_game_udp_wifi(args: argparse.Namespace) -> int:
 
 ROUTE_VIA_SAYS = {
     "auto": "Routing is automatic again: Proton first, Cloudflare WARP standing in while it isn't connected.",
-    "warp": "Cloudflare WARP now comes first for sign-in, play and everyday traffic (TCP); big downloads keep the phone's 5G. "
+    "warp": "Cloudflare WARP now comes first for sign-in, play and everyday traffic (TCP; with Everyday set to Wi-Fi, "
+            "web traffic stays on the Wi-Fi); big downloads keep the phone's 5G. "
             "UDP and anything WARP can't carry use SplitNet's own routes.",
     "splitnet": "SplitNet only: nothing goes through Cloudflare WARP now (Steam downloads use the phone).",
 }

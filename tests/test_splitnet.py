@@ -252,13 +252,26 @@ class RoutePlan(unittest.TestCase):
             for proton in (None, "utun5"):
                 for scope in ("all", "blocked"):
                     r = sn.plan_routes(cell, proton, proton_scope=scope, warp=True, route_via="warp")
-                    self.assertEqual({k: v for k, v in r.items() if k not in ("proton_auth", "steam", "downloads")},
-                                     {k: "warp" for k in ("blocked", "engines", "games_online", "general")},
+                    self.assertEqual({k: v for k, v in r.items() if k not in ("proton_auth", "steam", "downloads", "general")},
+                                     {k: "warp" for k in ("blocked", "engines", "games_online")},
                                      (cell, proton, scope))
+                    # Everyday traffic follows WARP only with Everyday set to Proton ("all"); with it
+                    # set to Wi-Fi, web traffic stays on the Wi-Fi (2026-12-19: WARP is for games).
+                    self.assertEqual(r["general"], "warp" if scope == "all" else "wifi", (cell, proton, scope))
                     self.assertEqual(r["steam"], "cellular" if cell else "none")
                     self.assertEqual(r["downloads"], "cellular" if cell else "warp")
                     # Proton's own app keeps its route, so Proton can still connect.
                     self.assertEqual(r["proton_auth"], "proton" if proton else ("cellular" if cell else "wifi"))
+
+    def test_everyday_on_wifi_is_never_moved_onto_warp(self):
+        for via in ("auto", "warp"):
+            for hold in (False, True):
+                r = sn.plan_routes(False, None, proton_scope="blocked", warp=True, route_via=via, proton_hold=hold)
+                self.assertEqual(r["general"], "wifi", (via, hold))
+                self.assertEqual(r["games_online"], "warp", (via, hold))
+        sel = sn.plan_selectors(settings(proton_scope="blocked", route_via="warp"), False, None, "wifi", warp=True)
+        self.assertEqual(sel["general-via"], "wifi-out")
+        self.assertEqual(sel["game-via"], "warp-out")
 
     def test_route_through_warp_falls_back_to_the_normal_routes_while_warp_is_down(self):
         for cell in (True, False):
@@ -3325,7 +3338,7 @@ class StartPreflight(unittest.TestCase):
         results = [(False, "a"), (False, "b"), (False, "c")]
         self.assertEqual(self.preflight(results), ((False, "c"), 3, 2))
 
-    def start(self, curl_results, proxies=(), euid=501):
+    def start(self, curl_results, proxies=(), euid=501, write=None):
         class Handover(Exception):
             pass
 
@@ -3335,7 +3348,7 @@ class StartPreflight(unittest.TestCase):
         meta = {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
         fakes = {
             "load_settings": lambda: settings(),
-            "write_and_check_config": lambda s, **k: (True, "", meta),
+            "write_and_check_config": write or (lambda s, **k: (True, "", meta)),
             "iface_info": lambda dev: {"exists": True, "active": True, "ipv4": "192.0.2.5", "ipv6": []},
             "has_ifscope_default": lambda dev: True,
             "curl_check": mock.Mock(side_effect=curl_results),
@@ -3351,6 +3364,38 @@ class StartPreflight(unittest.TestCase):
             except Handover:
                 code = "handed to root"
         return code, out.getvalue()
+
+    def test_start_waits_out_warps_proxy_restarting(self):
+        # 2026-12-19 18:35: a restart caught WARP's proxy restarting (the network had just changed),
+        # one 0.5 s probe missed it, and everything was held ("Offline") until the watcher found WARP.
+        answers = iter([False, False, False, True])
+        detect = mock.Mock(side_effect=lambda s=None: next(answers))
+        with mock.patch.object(sn, "detect_warp", detect), mock.patch.object(sn, "warp_cli", return_value="/bin/warp-cli"), \
+                mock.patch.object(sn.time, "sleep") as nap:
+            self.assertTrue(sn.wait_for_warp(settings()))
+        self.assertEqual((detect.call_count, nap.call_count), (4, 3))
+        passed = {}
+
+        def write(s, **k):
+            passed.update(k)
+            return True, "", {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
+
+        with mock.patch.object(sn, "wait_for_warp", return_value=True):
+            self.start([(True, "203.0.113.9"), (True, "198.51.100.7")], write=write)
+        self.assertIs(passed.get("warp"), True)
+
+    def test_start_gives_up_on_warp_after_a_few_seconds_and_skips_the_wait_without_it(self):
+        detect = mock.Mock(return_value=False)
+        with mock.patch.object(sn, "detect_warp", detect), mock.patch.object(sn, "warp_cli", return_value="/bin/warp-cli"), \
+                mock.patch.object(sn.time, "sleep") as nap:
+            self.assertFalse(sn.wait_for_warp(settings()))
+        self.assertEqual((detect.call_count, nap.call_count), (8, 7))
+        for s, cli in ((settings(), None), (settings(warp="off"), "/bin/warp-cli"), (settings(route_via="splitnet"), "/bin/warp-cli")):
+            detect = mock.Mock(return_value=False)
+            with mock.patch.object(sn, "detect_warp", detect), mock.patch.object(sn, "warp_cli", return_value=cli), \
+                    mock.patch.object(sn.time, "sleep") as nap:
+                self.assertFalse(sn.wait_for_warp(s))
+            self.assertEqual((detect.call_count, nap.call_count), (1, 0), (s.get("warp"), s.get("route_via"), cli))
 
     def test_start_survives_a_slow_first_lookup(self):
         code, out = self.start([(False, "curl: (28) Resolving timed out"), (True, "203.0.113.9"), (True, "198.51.100.7")])
