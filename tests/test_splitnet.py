@@ -1343,6 +1343,96 @@ class TetherSharing(Sandbox):
         finally:
             sn.NAT_PLIST, sn.hardware_ports = saved
 
+    def test_stopped_splitnet_shares_the_wifi_to_the_phones_cable_port(self):
+        # 2026-12-19: the phone can't join the campus Wi-Fi, so with SplitNet off the Mac gives it its
+        # Wi-Fi over the cable. Other shared ports stay; Bluetooth and the Wi-Fi itself are never added.
+        plist, prefs = self.tmp / "nat.plist", self.tmp / "prefs.plist"
+        with open(plist, "wb") as f:
+            plistlib.dump({"NAT": {"Enabled": 0, "SharingDevices": ["en8"], "AirPort": {"Enabled": 0}}}, f)
+        with open(prefs, "wb") as f:
+            plistlib.dump({"NetworkServices": {"AAA": {"Interface": {"DeviceName": "en8"}},
+                                               "WIFI-ID": {"Interface": {"DeviceName": "en0"}}}}, f)
+        ran = []
+        ports = [("Wi-Fi", "en0"), ("iPhone USB", "en7"), ("Bluetooth PAN", "en9"), ("USB 10/100/1G/2.5G LAN", "en8")]
+        with mock.patch.multiple(sn, NAT_PLIST=plist, PREFS_PLIST=prefs, hardware_ports=lambda: ports,
+                                 run=lambda cmd, **k: ran.append(cmd), append_splitnet_log=lambda m: None), \
+                mock.patch.object(sn.os, "geteuid", return_value=0), mock.patch.object(sn.os, "chown"):
+            self.assertEqual(sn.share_wifi_to_phone("en0"), ["en7"])
+        with open(plist, "rb") as f:
+            nat = plistlib.load(f)["NAT"]
+        self.assertEqual(nat["Enabled"], 1)
+        self.assertEqual(nat["SharingDevices"], ["en8", "en7"])
+        self.assertEqual((nat["PrimaryInterface"]["Device"], nat["PrimaryService"]), ("en0", "WIFI-ID"))
+        self.assertEqual(nat["AirPort"], {"Enabled": 0})
+        self.assertEqual(ran, [["/bin/launchctl", "kickstart", "-k", "system/com.apple.NetworkSharing"]])
+        with mock.patch.object(sn.os, "geteuid", return_value=501):
+            self.assertEqual(sn.share_wifi_to_phone("en0"), [])  # only root touches Internet Sharing
+
+    def test_sharing_to_spots_the_phone_in_internet_sharings_bridge(self):
+        out = ("bridge0: flags=8863<UP>\n\tmember: en1 flags=3<LEARNING>\n"
+               "bridge100: flags=8863<UP>\n\tmember: en7 flags=3<LEARNING>\nen7: flags=8863<UP>\n")
+        with mock.patch.object(sn, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, out, "")):
+            self.assertTrue(sn.sharing_to(["en7"], attempts=1))
+            self.assertFalse(sn.sharing_to(["en1"], attempts=1))  # bridge0 is Thunderbolt, not sharing
+            self.assertFalse(sn.sharing_to(["en70"], attempts=1))
+
+    def stop(self, share_on, shares=("en7",)):
+        share = mock.Mock(return_value=list(shares))
+        out = io.StringIO()
+        with mock.patch.multiple(sn, singbox_pid=lambda: 4242, require_sudo=lambda a: None, AS_ROOT=True,
+                                 _stop_internal=lambda: True, curl_check=lambda *a, **k: (True, "203.0.113.9"),
+                                 load_settings=lambda: settings(share_to_phone_when_stopped=share_on),
+                                 share_wifi_to_phone=share, sharing_to=lambda devs: True), \
+                mock.patch.object(sn.time, "sleep"), contextlib.redirect_stdout(out):
+            self.assertEqual(sn.cmd_stop(mock.Mock()), 0)
+        return share, out.getvalue()
+
+    def test_stop_shares_the_wifi_to_the_phone_only_when_asked(self):
+        share, out = self.stop(True)
+        share.assert_called_once_with("en0")
+        self.assertIn("gives the Wi-Fi to the phone (en7)", out)
+        share, out = self.stop(False)
+        share.assert_not_called()
+        self.assertNotIn("phone", out)
+
+    def test_start_takes_the_phone_back_and_reawakens_its_link(self):
+        # Starting SplitNet pulls the phone out of Internet Sharing (fix_tether_sharing) and turns its
+        # service off and on, so the Mac asks the phone's hotspot for an address again.
+        class Stop(Exception):
+            pass
+
+        def rulesets():
+            raise Stop
+
+        bounce = mock.Mock(return_value="iPhone USB")
+        singbox = self.tmp / "sing-box"
+        singbox.write_text("")
+        meta = {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
+        fakes = {
+            "load_settings": lambda: settings(),
+            "fix_warp_mode": lambda s: None,
+            "wait_for_warp": lambda s: False,
+            "write_and_check_config": lambda s, **k: (True, "", meta),
+            "iface_info": lambda dev: {"exists": True, "active": dev == "en0",
+                                       "ipv4": "192.0.2.5" if dev == "en0" else None, "ipv6": []},
+            "has_ifscope_default": lambda dev: False,
+            "curl_check": lambda *a, **k: (True, "203.0.113.9"),
+            "singbox_pid": lambda: None,
+            "dns_capturing_proxies": lambda: [],
+            "require_sudo": lambda a: None,
+            "HELPER_SINGBOX_PATH": singbox,
+            "HELPER_STATE_DIR": self.tmp / "state",
+            "secure_state_dir": lambda: None,
+            "fix_tether_sharing": lambda: ["en7"],
+            "bounce_phone_service": bounce,
+            "refresh_rulesets": rulesets,
+        }
+        with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"), \
+                mock.patch.object(sn.os, "geteuid", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(Stop):
+                sn.cmd_start(mock.Mock())
+        bounce.assert_called_once_with("en7")
+
     def test_phone_port_names(self):
         for name in ("iPhone USB", "SAMSUNG_Android", "Pixel 8", "Bluetooth PAN", "OnePlus 12"):
             self.assertTrue(sn.PHONE_PORT_RE.search(name), name)

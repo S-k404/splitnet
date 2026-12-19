@@ -409,6 +409,9 @@ def load_settings() -> dict:
         "learn_blocked": bool(raw.get("learn_blocked", True)),
         "steam_5g_only": bool(raw.get("steam_5g_only", False)),
         "steam_via_warp": bool(raw.get("steam_via_warp", False)),
+        # `splitnet share-to-phone on`: once SplitNet is stopped, Internet Sharing gives the Mac's Wi-Fi
+        # to the phone over the cable; starting SplitNet takes it back so the phone's hotspot serves the Mac.
+        "share_to_phone_when_stopped": bool(raw.get("share_to_phone_when_stopped", False)),
         # Games online (Forza via Bridgeplay, Steam services) while WARP carries their TCP and there is
         # no Proton or phone: their UDP, which WARP's proxy can't carry, goes out over the Wi-Fi instead
         # of being dropped (see plan_selectors). `splitnet game-udp-wifi off` drops it again.
@@ -3398,6 +3401,82 @@ def fix_tether_sharing() -> list[str]:
     return bad
 
 
+# With share_to_phone_when_stopped on (`splitnet share-to-phone on`), the two run the other way round:
+# while SplitNet runs the phone's hotspot gives the Mac its cellular (above), and once SplitNet is
+# stopped the Mac gives the phone its Wi-Fi through Internet Sharing over the cable (asked for on
+# 2026-12-19: the phone can't join the campus Wi-Fi itself). Wi-Fi isn't offered: macOS can't share
+# the Wi-Fi back out over the same card, and a phone's Bluetooth link isn't one iOS takes internet on.
+
+PREFS_PLIST = Path("/Library/Preferences/SystemConfiguration/preferences.plist")
+
+
+def phone_cable_devices() -> list[str]:
+    return [dev for name, dev in hardware_ports() if PHONE_PORT_RE.search(name) and "bluetooth" not in name.lower()]
+
+
+def service_id_for(dev: str) -> str | None:
+    """The SystemConfiguration service ID of the network service on `dev` (Internet Sharing names its
+    source by it)."""
+    try:
+        with open(PREFS_PLIST, "rb") as f:
+            services = plistlib.load(f).get("NetworkServices", {})
+    except Exception:
+        return None
+    for sid, svc in services.items():
+        if (svc.get("Interface") or {}).get("DeviceName") == dev:
+            return sid
+    return None
+
+
+def share_wifi_to_phone(wifi_dev: str) -> list[str]:
+    """Root only. Turns Internet Sharing on from the Wi-Fi to the phone's cable port(s), keeping any
+    other shared ports. Returns the phone ports now shared ([] if none, or not root)."""
+    if os.geteuid() != 0:
+        return []
+    phones = phone_cable_devices()
+    if not phones:
+        return []
+    try:
+        with open(NAT_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+    except Exception:
+        pl = {}
+    nat = pl.setdefault("NAT", {})
+    prim = nat.get("PrimaryInterface") or {}
+    if prim.get("Device") != wifi_dev:
+        nat["PrimaryInterface"] = {"Device": wifi_dev, "Enabled": 0, "HardwareKey": "",
+                                   "PrimaryUserReadable": "Wi-Fi"}
+        sid = service_id_for(wifi_dev)
+        if sid:
+            nat["PrimaryService"] = sid
+        else:
+            nat.pop("PrimaryService", None)
+    shared = [d for d in (nat.get("SharingDevices") or []) if d != wifi_dev]
+    nat["SharingDevices"] = shared + [d for d in phones if d not in shared]
+    nat["Enabled"] = 1
+    tmp = NAT_PLIST.with_name(".com.apple.nat.plist.splitnet")
+    with open(tmp, "wb") as f:
+        plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
+    os.chown(tmp, 0, 0)
+    tmp.chmod(0o644)
+    os.replace(tmp, NAT_PLIST)
+    run(["/bin/launchctl", "kickstart", "-k", "system/com.apple.NetworkSharing"], timeout=10)
+    append_splitnet_log(f"SplitNet is off: Internet Sharing now gives the Wi-Fi ({wifi_dev}) to the phone on {phones}")
+    return phones
+
+
+def sharing_to(devs: list[str], attempts: int = 10, pause: float = 0.5) -> bool:
+    """Whether Internet Sharing has bridged any of `devs` (it takes a moment after it starts)."""
+    for i in range(attempts):
+        out = run(["/sbin/ifconfig", "-a"]).stdout
+        for block in re.split(r"\n(?=\S)", out):
+            if block.startswith("bridge1") and any(re.search(rf"member: {re.escape(d)}\b", block) for d in devs):
+                return True
+        if i + 1 < attempts:
+            time.sleep(pause)
+    return False
+
+
 # ---------------------------------------------------------------------------------------------
 # Learning what Sophos blocks
 #
@@ -4768,6 +4847,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         fixed = fix_tether_sharing()
         if fixed:
             print(c(f"Took {', '.join(fixed)} out of Internet Sharing so the phone keeps its own internet.", YELLOW))
+            # The phone's port was the Mac's (shared to it while SplitNet was off): turn its service off
+            # and on so the Mac asks the phone's hotspot for an address again. The watcher adds the
+            # phone's route once it has one.
+            for dev in fixed:
+                bounce_phone_service(dev)
     except Exception as e:
         append_splitnet_log(f"Internet Sharing check failed: {e}")
     updated_rules = refresh_rulesets()
@@ -5068,6 +5152,21 @@ def cmd_stop(args: argparse.Namespace) -> int:
     time.sleep(0.5)
     ok, ip = curl_check(IP_URL, timeout=5)
     print(c("SplitNet stopped.", YELLOW) + (f" Normal Wi-Fi active ({ip})." if ok else f" Check Wi-Fi: {ip}"))
+    settings = load_settings()
+    if settings.get("share_to_phone_when_stopped") and AS_ROOT:
+        wifi_dev = detect_interfaces(settings)[0]
+        try:
+            phones = share_wifi_to_phone(wifi_dev)
+        except Exception as e:
+            phones = []
+            append_splitnet_log(f"Sharing the Wi-Fi to the phone failed: {e}")
+        if not phones:
+            print(c("No phone cable port to share the Wi-Fi to.", YELLOW))
+        elif sharing_to(phones):
+            print(c(f"Internet Sharing now gives the Wi-Fi to the phone ({', '.join(phones)}).", GREEN))
+        else:
+            print(c(f"Asked Internet Sharing to share the Wi-Fi to the phone ({', '.join(phones)}), but it hasn't "
+                    "started. Turn it on once in System Settings → General → Sharing → Internet Sharing.", YELLOW))
     return 0
 
 
@@ -5907,6 +6006,19 @@ def cmd_steam_via_warp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_share_to_phone(args: argparse.Namespace) -> int:
+    s = load_settings()
+    if args.state is None:
+        print("on" if s["share_to_phone_when_stopped"] else "off")
+        return 0
+    s["share_to_phone_when_stopped"] = args.state == "on"
+    save_settings(s)
+    print(c("When SplitNet is stopped, the Mac shares its Wi-Fi to the phone over the cable; starting SplitNet "
+            "switches back to the phone's hotspot." if s["share_to_phone_when_stopped"]
+            else "Stopping SplitNet no longer shares the Wi-Fi to the phone.", GREEN))
+    return 0
+
+
 def cmd_game_udp_wifi(args: argparse.Namespace) -> int:
     s = load_settings()
     if args.state is None:
@@ -6682,6 +6794,9 @@ def main() -> int:
     p_rv.add_argument("mode", nargs="?", choices=list(ROUTE_VIA_CHOICES), help="Leave out to print the current setting")
     p_sw = sub.add_parser("steam-via-warp", help="Send Steam downloads through Cloudflare WARP while it is up (on/off)")
     p_sw.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
+    p_sp = sub.add_parser("share-to-phone",
+                          help="Share the Mac's Wi-Fi to the phone over the cable while SplitNet is stopped (on/off)")
+    p_sp.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
     p_gu = sub.add_parser("game-udp-wifi",
                           help="Games' UDP (Forza's matchmaking) over the Wi-Fi while WARP is the only link (on/off)")
     p_gu.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
@@ -6772,6 +6887,8 @@ def main() -> int:
         return cmd_steam_via_warp(args)
     if cmd == "game-udp-wifi":
         return cmd_game_udp_wifi(args)
+    if cmd == "share-to-phone":
+        return cmd_share_to_phone(args)
     if cmd == "route-via":
         return cmd_route_via(args)
     if cmd == "steam-5g-only":
