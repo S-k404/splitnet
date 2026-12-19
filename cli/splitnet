@@ -5140,10 +5140,36 @@ def _stop_internal(keep_pins: bool = False) -> bool:
     return stopped
 
 
+def share_after_stop(settings: dict) -> None:
+    """Root only: with share_to_phone_when_stopped on, Internet Sharing gives the Wi-Fi to the phone."""
+    wifi_dev = detect_interfaces(settings)[0]
+    try:
+        phones = share_wifi_to_phone(wifi_dev)
+    except Exception as e:
+        phones = []
+        append_splitnet_log(f"Sharing the Wi-Fi to the phone failed: {e}")
+    if not phones:
+        print(c("No phone cable port to share the Wi-Fi to.", YELLOW))
+    elif sharing_to(phones):
+        print(c(f"Internet Sharing now gives the Wi-Fi to the phone ({', '.join(phones)}).", GREEN))
+    else:
+        print(c(f"Asked Internet Sharing to share the Wi-Fi to the phone ({', '.join(phones)}), but it hasn't "
+                "started. Turn it on once in System Settings → General → Sharing → Internet Sharing.", YELLOW))
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    share = bool(settings.get("share_to_phone_when_stopped"))
     pid = singbox_pid()
     if pid is None and not any(p.exists() for p in active_restore_paths()):
         print("SplitNet is already stopped.")
+        # Stopped some other way (before an update, a crash, a restart of the Mac): the phone still
+        # gets the Wi-Fi, unless Internet Sharing is already giving it.
+        phones = phone_cable_devices() if share else []
+        if phones and not sharing_to(phones, attempts=1):
+            if not AS_ROOT:
+                require_sudo(["stop"])
+            share_after_stop(settings)
         return 0
     if pid is not None or not AS_ROOT:
         require_sudo(["stop"])
@@ -5152,21 +5178,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
     time.sleep(0.5)
     ok, ip = curl_check(IP_URL, timeout=5)
     print(c("SplitNet stopped.", YELLOW) + (f" Normal Wi-Fi active ({ip})." if ok else f" Check Wi-Fi: {ip}"))
-    settings = load_settings()
-    if settings.get("share_to_phone_when_stopped") and AS_ROOT:
-        wifi_dev = detect_interfaces(settings)[0]
-        try:
-            phones = share_wifi_to_phone(wifi_dev)
-        except Exception as e:
-            phones = []
-            append_splitnet_log(f"Sharing the Wi-Fi to the phone failed: {e}")
-        if not phones:
-            print(c("No phone cable port to share the Wi-Fi to.", YELLOW))
-        elif sharing_to(phones):
-            print(c(f"Internet Sharing now gives the Wi-Fi to the phone ({', '.join(phones)}).", GREEN))
-        else:
-            print(c(f"Asked Internet Sharing to share the Wi-Fi to the phone ({', '.join(phones)}), but it hasn't "
-                    "started. Turn it on once in System Settings → General → Sharing → Internet Sharing.", YELLOW))
+    if share and AS_ROOT:
+        share_after_stop(settings)
     return 0
 
 

@@ -1395,6 +1395,25 @@ class TetherSharing(Sandbox):
         share.assert_not_called()
         self.assertNotIn("phone", out)
 
+    def test_stop_when_already_stopped_still_gives_the_phone_the_wifi(self):
+        # 2026-12-19 19:18: SplitNet was stopped by the version before this, so `stop` said "already
+        # stopped" and the phone never got the Wi-Fi. Now it shares it then, unless it already is.
+        def run(already_sharing, share_on=True):
+            after = mock.Mock()
+            out = io.StringIO()
+            with mock.patch.multiple(sn, singbox_pid=lambda: None, active_restore_paths=lambda: [],
+                                     AS_ROOT=True, require_sudo=mock.Mock(side_effect=AssertionError),
+                                     load_settings=lambda: settings(share_to_phone_when_stopped=share_on),
+                                     phone_cable_devices=lambda: ["en7"],
+                                     sharing_to=lambda devs, attempts=10: already_sharing,
+                                     share_after_stop=after), contextlib.redirect_stdout(out):
+                self.assertEqual(sn.cmd_stop(mock.Mock()), 0)
+            self.assertIn("already stopped", out.getvalue())
+            return after.call_count
+        self.assertEqual(run(already_sharing=False), 1)
+        self.assertEqual(run(already_sharing=True), 0)
+        self.assertEqual(run(already_sharing=False, share_on=False), 0)
+
     def test_start_takes_the_phone_back_and_reawakens_its_link(self):
         # Starting SplitNet pulls the phone out of Internet Sharing (fix_tether_sharing) and turns its
         # service off and on, so the Mac asks the phone's hotspot for an address again.
