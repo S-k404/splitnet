@@ -3,6 +3,7 @@
 Run with:  make test   (or: python3 -m unittest discover -s tests -v)
 """
 
+import atexit
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -48,6 +49,47 @@ def load_cli_as_root():
 
 rsn, ROOT_PATH = load_cli_as_root()
 
+# Whatever a test forgets to patch, it must never reach this Mac's real SplitNet: the user's settings
+# folder (~/.config/sing-box), root's runtime folder (/var/db/splitnet), the installed root helper, the
+# sudoers rule, the system's NAT plist. Every such path constant of both copies of the CLI points into
+# one throwaway folder for the whole run (a test that needs a folder of its own patches it as before),
+# so no test can write the live rule sets, restart the live router through the real helper, or create
+# files in the user's home. test_nothing_real_is_reachable_by_default checks it.
+SAFE_ROOT = Path(tempfile.mkdtemp(prefix="splitnet-tests-")).resolve()
+atexit.register(shutil.rmtree, SAFE_ROOT, ignore_errors=True)
+
+
+def isolate_paths(mod, base):
+    """Points the module's path constants into `base`. Returns what they were."""
+    real = {}
+    roots = {mod.HELPER_STATE_DIR: base / "state", mod.CONFIG_DIR: base / "config"}
+    for name, val in list(vars(mod).items()):
+        if (not name.isupper() or not isinstance(val, Path) or not val.is_absolute()
+                or name in ("USER_HOME", "ROOT_PYTHON", "_SCRIPT_PATH")):
+            continue
+        real[name] = val
+        for root, new_root in roots.items():
+            if val == root or root in val.parents:
+                setattr(mod, name, new_root / val.relative_to(root))
+                break
+        else:
+            setattr(mod, name, base / "system" / name)
+    return real
+
+
+REAL_SN_PATHS = isolate_paths(sn, SAFE_ROOT / "cli")
+REAL_RSN_PATHS = isolate_paths(rsn, SAFE_ROOT / "root-cli")
+
+
+def with_real_root_paths(test):
+    """For the few tests of what the root copy's real locations are (and that only compare strings with
+    exec faked)."""
+    def wrapper(self):
+        with mock.patch.multiple(rsn, **REAL_RSN_PATHS):
+            return test(self)
+    wrapper.__name__, wrapper.__doc__ = test.__name__, test.__doc__
+    return wrapper
+
 # This Mac may run Cloudflare WARP: no test may reach it. Tests of these use the REAL_ copies.
 REAL_DETECT_WARP, REAL_WARP_THROUGH, REAL_FIX_WARP_MODE = sn.detect_warp, sn.warp_through, sn.fix_warp_mode
 for _m in (sn, rsn):
@@ -82,6 +124,20 @@ def settings(**over):
     return base
 
 
+class TestsStayAwayFromTheRealMac(unittest.TestCase):
+    def test_every_state_and_system_path_points_into_the_throwaway_folder_by_default(self):
+        for mod in (sn, rsn):
+            for name in ("CONFIG_DIR", "RUNTIME_DIR", "HELPER_STATE_DIR", "CONFIG_PATH", "SECRET_PATH",
+                         "CUSTOM_APPS_PATH", "GAME_DOMAINS_DB", "LEARNED_DB", "HELPER_CTL_PATH",
+                         "HELPER_DNS_PATH", "HELPER_SINGBOX_PATH", "NAT_PLIST", "SUDOERS_PATH",
+                         "CACHE_BY_SPLITNET", "CACHE_LIMIT_SAVED", "USER_BIN"):
+                self.assertIn(SAFE_ROOT, getattr(mod, name).parents, (mod.__name__, name))
+            self.assertIn(SAFE_ROOT, mod.rules_dir().parents)
+        for name in ("CONFIG_DIR", "HELPER_STATE_DIR", "HELPER_CTL_PATH", "NAT_PLIST"):
+            self.assertNotIn(SAFE_ROOT, REAL_SN_PATHS[name].parents)  # (the real ones were noted, not used)
+        self.assertFalse(sn.HELPER_CTL_PATH.exists())  # so nothing a test starts can hand over to the real helper
+
+
 class Sandbox(unittest.TestCase):
     """Points the CLI at a temp dir and fakes everything that would touch the real machine."""
 
@@ -103,6 +159,7 @@ class Sandbox(unittest.TestCase):
             "get_secret": lambda: "test-secret",
             "append_splitnet_log": lambda m: None,
             "detect_warp": lambda settings=None: False,
+            "apple_phone_usb_ports": lambda: [],
             "GAME_APP_DIRS": [self.tmp / "Applications"],
             "GAME_DOMAINS_DB": self.tmp / "game-domains-db.json",
         }
@@ -130,12 +187,24 @@ class RoutePlan(unittest.TestCase):
             r = sn.plan_routes(cell, "utun5" if proton else None)
             self.assertEqual((r["steam"], r["blocked"]), (steam, blocked), (cell, proton))
 
-    def test_game_engines_use_proton_then_the_phone_and_never_go_offline(self):
+    def test_game_engines_use_proton_then_warp_then_the_phone_and_never_the_campus_wifi(self):
         # Asked for on 2026-12-07: apps other than Steam use Proton while it's connected, leaving the
-        # phone to Steam, and the phone again when Proton stops. Without either, the Wi-Fi.
-        expect = {(True, True): "proton", (True, False): "cellular", (False, True): "proton", (False, False): "wifi"}
+        # phone to Steam, and the phone again when Proton stops. On 2026-12-19: engines are game
+        # traffic, so without Proton, WARP or the phone they wait instead of taking the campus Wi-Fi.
+        expect = {(True, True): "proton", (True, False): "cellular", (False, True): "proton", (False, False): "none"}
         for (cell, proton), engines in expect.items():
-            self.assertEqual(sn.plan_routes(cell, "utun5" if proton else None)["engines"], engines, (cell, proton))
+            p = "utun5" if proton else None
+            self.assertEqual(sn.plan_routes(cell, p)["engines"], engines, (cell, proton))
+            sel = sn.plan_selectors(settings(), cell, p, "wifi")
+            self.assertNotIn("wifi-out", (sel["engines-via"], sel["engines-udp-via"]), (cell, proton))
+        sel = sn.plan_selectors(settings(), False, None, "wifi")
+        self.assertEqual((sel["engines-via"], sel["engines-udp-via"]), ("hold-out", "hold-out"))
+        # WARP stands in for their TCP; their UDP (WARP carries TCP only) waits, never the Wi-Fi.
+        self.assertEqual(sn.plan_routes(False, None, warp=True)["engines"], "warp")
+        sel = sn.plan_selectors(settings(), False, None, "wifi", warp=True)
+        self.assertEqual((sel["engines-via"], sel["engines-udp-via"]), ("warp-out", "hold-out"))
+        # The Mac's Wi-Fi joined to the phone's hotspot is the phone, so engines may use it.
+        self.assertEqual(sn.plan_routes(False, None, wifi_phone=True)["engines"], "wifi")
 
 
     def test_games_online_use_proton_then_the_phone_and_never_the_campus_wifi(self):
@@ -252,13 +321,26 @@ class RoutePlan(unittest.TestCase):
             for proton in (None, "utun5"):
                 for scope in ("all", "blocked"):
                     r = sn.plan_routes(cell, proton, proton_scope=scope, warp=True, route_via="warp")
-                    self.assertEqual({k: v for k, v in r.items() if k not in ("proton_auth", "steam", "downloads")},
-                                     {k: "warp" for k in ("blocked", "engines", "games_online", "general")},
+                    self.assertEqual({k: v for k, v in r.items() if k not in ("proton_auth", "steam", "downloads", "general")},
+                                     {k: "warp" for k in ("blocked", "engines", "games_online")},
                                      (cell, proton, scope))
+                    # Everyday traffic follows WARP only with Everyday set to Proton ("all"); with it
+                    # set to Wi-Fi, web traffic stays on the Wi-Fi (2026-12-19: WARP is for games).
+                    self.assertEqual(r["general"], "warp" if scope == "all" else "wifi", (cell, proton, scope))
                     self.assertEqual(r["steam"], "cellular" if cell else "none")
-                    self.assertEqual(r["downloads"], "cellular" if cell else "warp")
+                    self.assertEqual(r["downloads"], "cellular" if cell else "none")
                     # Proton's own app keeps its route, so Proton can still connect.
                     self.assertEqual(r["proton_auth"], "proton" if proton else ("cellular" if cell else "wifi"))
+
+    def test_everyday_on_wifi_is_never_moved_onto_warp(self):
+        for via in ("auto", "warp"):
+            for hold in (False, True):
+                r = sn.plan_routes(False, None, proton_scope="blocked", warp=True, route_via=via, proton_hold=hold)
+                self.assertEqual(r["general"], "wifi", (via, hold))
+                self.assertEqual(r["games_online"], "warp", (via, hold))
+        sel = sn.plan_selectors(settings(proton_scope="blocked", route_via="warp"), False, None, "wifi", warp=True)
+        self.assertEqual(sel["general-via"], "wifi-out")
+        self.assertEqual(sel["game-via"], "warp-out")
 
     def test_route_through_warp_falls_back_to_the_normal_routes_while_warp_is_down(self):
         for cell in (True, False):
@@ -279,8 +361,9 @@ class RoutePlan(unittest.TestCase):
         self.assertEqual(sn.route_sig({"route_via": "splitnet", "steam_via_warp": True}), " via=splitnet steam=warp")
         self.assertEqual(sn.link_sig("en7", None, "wifi", warp=True, prefs=sn.route_sig({"route_via": "warp"})),
                          "cell=en7 proton=- dns=wifi warp=on via=warp")
+        # The retired game-udp-wifi setting, still in older settings files, changes nothing.
         self.assertEqual(sn.route_sig({"game_udp_wifi": True}), "")
-        self.assertEqual(sn.route_sig({"game_udp_wifi": False}), " game-udp=off")
+        self.assertEqual(sn.route_sig({"game_udp_wifi": False}), "")
         # A routing choice must never look like WARP being in use.
         for t in sn.ROUTE_SIG_TOKENS:
             self.assertNotIn("warp=on", t)
@@ -894,11 +977,38 @@ class BuildConfig(Sandbox):
         self.assertFalse(sn.write_game_apps_ruleset(path, sn.find_game_apps()))
         self.assertIn("Reverse1999", path.read_text())
 
-    def test_big_game_downloads_use_the_phone_then_warp_never_the_wifi(self):
+    def test_steam_downloads_take_the_phone_and_only_sign_in_takes_warp(self):
+        # 2026-12-19: "Do not let Steam download anything through Warp. Only let Steam authenticate
+        # via Warp on Wi-Fi. All downloads go through the cell phone."
+        cfg, meta = self.build(True, False, route_via="warp")
+        rules = main_rules(cfg)
+
+        def first(host):
+            for r in rules:
+                if any(host == d or host.endswith("." + d) for d in r.get("domain_suffix", [])):
+                    return r["outbound"]
+            return None
+
+        for host in ("cache1-bom2.steamcontent.com", "steampipe.akamaized.net", "ugc.steampowered.com",
+                     "cloud-3.steamusercontent.com", "steamusercontent-a.akamaihd.net",
+                     "client-update.akamai.steamstatic.com", "client-update.steamstatic.com"):
+            self.assertEqual(first(host), "steam-via", host)
+        for host in ("login.steampowered.com", "store.steampowered.com", "steamcommunity.com",
+                     "ext1-bom2.steamserver.net", "api.steampowered.com", "community.steamstatic.com"):
+            self.assertEqual(first(host), "game-via", host)
+        for cell in (True, False):
+            for via in ("auto", "warp"):
+                sel = sn.plan_selectors(settings(route_via=via), cell, None, "wifi", warp=True)
+                self.assertEqual(sel["game-via"], "warp-out", (cell, via))
+                self.assertEqual(sel["steam-via"], "cellular-out" if cell else "hold-out", (cell, via))
+                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "hold-out", (cell, via))
+
+    def test_big_game_downloads_use_only_the_phone_never_warp_or_the_wifi(self):
         self.make_app("AFKJourney.app", ios_genre=6014, inner="AFKJourney.app")
         cfg, meta = self.build(True, False, route_via="warp")
         rules = main_rules(cfg)
-        dl = next(i for i, r in enumerate(rules) if r.get("type") == "logical")
+        dl = next(i for i, r in enumerate(rules) if r.get("type") == "logical"
+                  and any("domain_regex" in x for x in r["rules"]))
         self.assertEqual(rules[dl]["outbound"], "downloads-via")
         self.assertEqual(rules[dl + 1]["rules"][0], {"rule_set": ["game-domains"]})
         self.assertEqual(rules[dl + 1]["outbound"], "downloads-via")
@@ -914,7 +1024,7 @@ class BuildConfig(Sandbox):
         self.assertEqual(store["outbound"], "downloads-via")
         outs = {o["tag"]: o for o in cfg["outbounds"]}
         self.assertNotIn("warp-out", outs["downloads-udp-via"]["outbounds"])
-        for cell, warp, want in ((True, True, "cellular-out"), (False, True, "warp-out"), (False, False, "hold-out")):
+        for cell, warp, want in ((True, True, "cellular-out"), (False, True, "hold-out"), (False, False, "hold-out")):
             sel = sn.plan_selectors(settings(route_via="warp"), cell, None, "wifi", warp=warp)
             self.assertEqual(sel["downloads-via"], want, (cell, warp))
             self.assertNotEqual(sel["downloads-udp-via"], "wifi-out")
@@ -1005,8 +1115,9 @@ class BuildConfig(Sandbox):
         for tag in ("geo-games", "geo-game-downloads"):
             (self.tmp / "rules").mkdir(exist_ok=True)
             (self.tmp / "rules" / f"{tag}.srs").write_bytes(b"x" * 32)
+        # Without Proton or the phone they wait (hold-out): never the campus Wi-Fi (2026-12-19).
         for (cell, proton), want in {(True, True): "proton-out", (True, False): "cellular-out",
-                                     (False, True): "proton-out", (False, False): "wifi-out"}.items():
+                                     (False, True): "proton-out", (False, False): "hold-out"}.items():
             cfg, _ = self.build(cell, proton)
             rules, doms, apps = self.engine_rules(cfg)
             for i in (doms, apps):
@@ -1291,6 +1402,70 @@ class PinnedRoutes(unittest.TestCase):
         self.assertEqual(self.pin(state), [])
 
 
+class FakeContentCache:
+    """Content Caching and Tethered Caching as the commands behind share_wifi_to_phone and
+    unshare_wifi_from_phone see them: a dict for the cache's preferences (`defaults export/write/delete`),
+    whether the cache and tethering are on, and what `settings` reports, which is what the running cache
+    loaded from the preferences when it was activated or told to reload them. With loads_limits=False the
+    cache never takes the limits up (what Apple's docs say happens when LocalSubnetsOnly stays true)."""
+
+    def __init__(self, prefs=None, active=False, tethering=False, loads_limits=True, readable=True, tether_text=None):
+        self.prefs = dict({"Activated": active, "AllowTetheredCaching": True} if prefs is None else prefs)
+        self.active, self.tethering, self.loads_limits, self.readable = active, tethering, loads_limits, readable
+        self.tether_text = tether_text or ("Tetherator status:\n    Active: true\n    Device Roster: (1)\n"
+                                           "        iPhone, serial number X1, location 0x1, paired, bridged, "
+                                           "checked in (1 attempts, not pending)\n")
+        self.ran = []
+        self.loaded = self.effective()
+
+    def effective(self):
+        return {"LocalSubnetsOnly": self.prefs.get("LocalSubnetsOnly", True),
+                "ListenRangesOnly": self.prefs.get("ListenRangesOnly", False)}
+
+    def reload(self):
+        if self.loads_limits:
+            self.loaded = self.effective()
+
+    def limit_prefs(self):
+        return {k: self.prefs.get(k) for k in sn.CACHE_LIMIT_KEYS}
+
+    def run(self, cmd, **kw):
+        self.ran.append(list(cmd))
+        done = lambda out="", err="", rc=0: subprocess.CompletedProcess(cmd, rc, out, err)
+        if cmd[0] == "/usr/bin/defaults":
+            op = cmd[1]
+            if op == "export":
+                return done(plistlib.dumps(self.prefs).decode(), rc=0 if self.readable else 1)
+            if op == "delete":
+                self.prefs.pop(cmd[3], None)
+            elif op == "write" and cmd[4] == "-bool":
+                self.prefs[cmd[3]] = cmd[5] == "true"
+            elif op == "write" and cmd[4] == "-array":
+                self.prefs[cmd[3]] = [dict(re.findall(r'(\w+)="([^"]*)"', lit)) for lit in cmd[5:]]
+            return done()
+        if cmd[0] == sn.CACHE_UTIL:
+            if cmd[1] == "status":  # these print on stderr
+                return done(err=f"Content caching status:\n    Activated: {'true' if self.active else 'false'}\n")
+            if cmd[1] == "settings":
+                out = "".join(f"    {k}: {'true' if v else 'false'}\n" for k, v in sorted(self.loaded.items()))
+                return done(err="Content caching settings:\n    AllowTetheredCaching: true\n" + out)
+            if cmd[1] == "activate":
+                self.active = True
+                self.reload()
+            elif cmd[1] == "deactivate":
+                self.active = False
+            elif cmd[1] == "reloadSettings":
+                self.reload()
+            return done()
+        if cmd[0] == sn.TETHER_UTIL:
+            if cmd[1] == "status":
+                return done(err=self.tether_text if self.tethering else
+                            "Tetherator status:\n    Active: false\n    Device Roster: (none)\n")
+            self.tethering = cmd[1] == "enable"
+            return done()
+        return done()
+
+
 class TetherSharing(Sandbox):
     def test_phone_in_internet_sharing_is_reported(self):
         plist = self.tmp / "nat.plist"
@@ -1303,6 +1478,276 @@ class TetherSharing(Sandbox):
             self.assertEqual(sn.tether_conflicts(), ["en7"])
         finally:
             sn.NAT_PLIST, sn.hardware_ports = saved
+
+    TETHER_STATUS = ("Tetherator status:\n    Active: true\n    Standalone: false\n    Device Roster: (2)\n"
+                     "        Test iPhone, serial number TESTSERIAL1, location 0x2100000, paired, bridged, checked in "
+                     "(4 attempts, not pending)\n"
+                     "        iPad, serial number X1, location 0x1100000, paired, not bridged, not checked in "
+                     "(0 attempts, not pending)\n"
+                     "    Primary Interface: Wi-Fi (en0), 192.0.2.99, 516 Mbps, wireless\n")
+
+    def test_tether_status_reads_stderr(self):
+        # AssetCacheTetheratorUtil prints its status on stderr (2026-12-19); stdout is empty.
+        res = subprocess.CompletedProcess([], 0, "", self.TETHER_STATUS)
+        with mock.patch.object(sn, "run", return_value=res):
+            self.assertEqual(sn.tether_status(), {"active": True, "devices": [("Test iPhone", True), ("iPad", False)]})
+        off = subprocess.CompletedProcess([], 0, "", "Tetherator status:\n    Active: false\n    Device Roster: (none)\n")
+        with mock.patch.object(sn, "run", return_value=off):
+            self.assertEqual(sn.tether_status(), {"active": False, "devices": []})
+
+    def test_iphone_cable_ports_come_from_the_io_registry(self):
+        # With Personal Hotspot off the phone's NCM port (en10) is hidden from networksetup, but
+        # Internet Sharing still offers it; it has to count as a phone port.
+        out = ('+-o iPhone@02100000\n  | "kUSBSerialNumberString" = "\xc8\xff"\n'
+               '  |   "BSD Name" = "en10"\n  |   "BSD Name" = "anri0"\n').encode("latin-1")
+        def fake(cmd, **k):
+            return subprocess.CompletedProcess(cmd, 0, out if "iPhone" in cmd else b"", b"")
+        with mock.patch.object(sn.subprocess, "run", side_effect=fake), \
+                mock.patch.object(sn, "apple_phone_usb_ports", self.saved_apple_ports):
+            self.assertEqual(sn.apple_phone_usb_ports(), ["en10"])
+
+    def setUp(self):
+        self.saved_apple_ports = sn.apple_phone_usb_ports
+        super().setUp()
+
+    OWNER_PREFS = {"Activated": True, "AllowTetheredCaching": True, "LocalSubnetsOnly": True,
+                   "PeerLocalSubnetsOnly": True}  # a Content Caching the Mac's owner already runs
+    TETHER_RANGES = [{"first": "192.168.234.1", "last": "192.168.234.254", "type": "IPv4"}]
+
+    @contextlib.contextmanager
+    def as_root(self, cache, nat=None):
+        """share/unshare as root, with the system's files and commands faked. Yields the NAT plist."""
+        plist = self.tmp / "nat.plist"
+        with open(plist, "wb") as f:
+            plistlib.dump({"NAT": nat or {}}, f)
+        for left_over in ("content-cache-by-splitnet", "content-cache-limits.json"):
+            (self.tmp / left_over).unlink(missing_ok=True)
+        with mock.patch.multiple(sn, NAT_PLIST=plist, run=cache.run,
+                                 CACHE_BY_SPLITNET=self.tmp / "content-cache-by-splitnet",
+                                 CACHE_LIMIT_SAVED=self.tmp / "content-cache-limits.json",
+                                 hardware_ports=lambda: [("Wi-Fi", "en0"), ("iPhone USB", "en7")],
+                                 apple_phone_usb_ports=lambda: ["en10"]), \
+                mock.patch.object(sn.os, "geteuid", return_value=0), mock.patch.object(sn.os, "chown"), \
+                mock.patch.object(sn.time, "sleep"):
+            yield plist
+
+    def share(self, cache, nat):
+        with self.as_root(cache, nat) as plist:
+            on = sn.share_wifi_to_phone("en0")
+            marker = sn.CACHE_BY_SPLITNET.exists()
+        with open(plist, "rb") as f:
+            return on, plistlib.load(f)["NAT"], marker
+
+    def test_stopped_splitnet_tethers_the_phone_and_takes_it_out_of_internet_sharing(self):
+        # 2026-12-19: Internet Sharing can't give the phone the Wi-Fi ("ineligible interface (Hotspot)");
+        # Tethered Caching can, but only once Internet Sharing no longer lists the phone's ports.
+        cache = FakeContentCache()
+        on, nat, marker = self.share(cache, {"Enabled": 1, "SharingDevices": ["en4", "en7", "en10"]})
+        self.assertTrue(on)
+        self.assertEqual((nat["Enabled"], nat["SharingDevices"]), (1, ["en4"]))  # other ports stay shared
+        self.assertIn([sn.CACHE_UTIL, "activate"], cache.ran)
+        self.assertIn([sn.TETHER_UTIL, "enable"], cache.ran)
+        self.assertTrue(marker)  # SplitNet turned the cache on, so it may turn it off again
+        cache = FakeContentCache(self.OWNER_PREFS, active=True)
+        on, nat, marker = self.share(cache, {"Enabled": 1, "SharingDevices": ["en10"]})
+        self.assertTrue(on)
+        self.assertEqual((nat["Enabled"], nat["SharingDevices"]), (0, []))
+        self.assertNotIn([sn.CACHE_UTIL, "activate"], cache.ran)
+        self.assertIn([sn.CACHE_UTIL, "reloadSettings"], cache.ran)
+        self.assertFalse(marker)  # the user's own cache is left on
+
+    def test_content_caching_is_limited_to_the_tethered_subnet_before_tethering_starts(self):
+        # Apple: "If LocalSubnetsOnly is true, the system ignores ListenRanges". The default is true, so
+        # ListenRangesOnly alone left the cache serving the whole campus Wi-Fi (checked 2026-12-20 against
+        # AssetCacheManagerUtil settings: LocalSubnetsOnly true, ListenRangesOnly false). All three are set.
+        cache = FakeContentCache(self.OWNER_PREFS, active=True)
+        on, _, _ = self.share(cache, {})
+        self.assertTrue(on)
+        self.assertEqual(cache.limit_prefs(), {"LocalSubnetsOnly": False, "ListenRangesOnly": True,
+                                               "ListenRanges": self.TETHER_RANGES})
+        self.assertEqual(cache.loaded, {"LocalSubnetsOnly": False, "ListenRangesOnly": True})
+        first_write = next(i for i, c in enumerate(cache.ran) if c[:2] == ["/usr/bin/defaults", "write"])
+        reload_at = cache.ran.index([sn.CACHE_UTIL, "reloadSettings"])
+        enable_at = cache.ran.index([sn.TETHER_UTIL, "enable"])
+        self.assertLess(first_write, reload_at)
+        self.assertLess(reload_at, enable_at)  # nobody is served before the limit is in force
+
+    def test_an_ignored_limit_keeps_tethering_off_and_leaves_the_cache_as_it_was(self):
+        # If the cache doesn't confirm the limit, nothing is tethered: fail closed, and undo everything.
+        for prefs, active in ((self.OWNER_PREFS, True), ({"AllowTetheredCaching": True}, False)):
+            cache = FakeContentCache(prefs, active=active, loads_limits=False)
+            before = cache.limit_prefs()
+            on, _, marker = self.share(cache, {})
+            self.assertFalse(on)
+            self.assertNotIn([sn.TETHER_UTIL, "enable"], cache.ran)
+            self.assertEqual(cache.limit_prefs(), before)
+            self.assertEqual((cache.active, marker, (self.tmp / "content-cache-limits.json").exists()),
+                             (active, False, False))
+
+    def test_unreadable_content_caching_settings_keep_tethering_off(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=True, readable=False)
+        on, _, _ = self.share(cache, {})
+        self.assertFalse(on)
+        self.assertFalse([c for c in cache.ran if c[:2] in (["/usr/bin/defaults", "write"], [sn.TETHER_UTIL, "enable"])])
+
+    def test_start_puts_content_caching_back_as_it_was(self):
+        for prefs in (self.OWNER_PREFS,
+                      {**self.OWNER_PREFS, "LocalSubnetsOnly": False, "ListenRangesOnly": True,
+                       "ListenRanges": [{"first": "192.0.2.1", "last": "192.0.2.9", "type": "IPv4"}]}):
+            cache = FakeContentCache(prefs, active=True)
+            before = cache.limit_prefs()
+            with self.as_root(cache):
+                self.assertTrue(sn.share_wifi_to_phone("en0"))
+                self.assertNotEqual(cache.limit_prefs(), before)
+                self.assertTrue(sn.CACHE_LIMIT_SAVED.exists())
+                self.assertTrue(sn.unshare_wifi_from_phone())
+            self.assertEqual(cache.limit_prefs(), before)
+            self.assertFalse((self.tmp / "content-cache-limits.json").exists())
+            self.assertFalse(cache.tethering)
+            self.assertTrue(cache.active)  # it was the owner's
+            self.assertEqual(cache.loaded, cache.effective())  # the running cache reloaded them
+            self.assertNotIn([sn.CACHE_UTIL, "deactivate"], cache.ran)
+
+    def test_a_cache_splitnet_turned_on_is_turned_off_with_its_limits_gone(self):
+        cache = FakeContentCache(active=False)
+        with self.as_root(cache):
+            self.assertTrue(sn.share_wifi_to_phone("en0"))
+            self.assertTrue(sn.unshare_wifi_from_phone())
+            self.assertFalse(sn.unshare_wifi_from_phone())  # nothing left to undo
+        self.assertEqual((cache.active, cache.tethering), (False, False))
+        self.assertEqual(cache.limit_prefs(), {k: None for k in sn.CACHE_LIMIT_KEYS})
+
+    def test_sharing_twice_keeps_the_settings_the_owner_had(self):
+        # SplitNet crashed or was stopped again before `start`: the second share must not take its own
+        # limits for the owner's settings.
+        cache = FakeContentCache(self.OWNER_PREFS, active=True)
+        with self.as_root(cache):
+            sn.share_wifi_to_phone("en0")
+            sn.share_wifi_to_phone("en0")
+            sn.unshare_wifi_from_phone()
+        self.assertEqual(cache.limit_prefs(), {"LocalSubnetsOnly": True, "ListenRangesOnly": None, "ListenRanges": None})
+
+    def test_saved_settings_are_checked_before_root_writes_them_back(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=True)
+        hostile = {"LocalSubnetsOnly": True, "ListenRangesOnly": "yes",
+                   "ListenRanges": [{"first": '1.1.1.1";x="', "last": "2.2.2.2"}]}
+        with self.as_root(cache):
+            sn.CACHE_LIMIT_SAVED.write_text(json.dumps(hostile))
+            self.assertTrue(sn.restore_content_cache_limits())
+            writes = [c for c in cache.ran if c[:2] == ["/usr/bin/defaults", "write"]]
+            self.assertEqual(writes, [["/usr/bin/defaults", "write", sn.CACHE_PREFS, "LocalSubnetsOnly", "-bool", "true"]])
+            self.assertFalse(sn.CACHE_LIMIT_SAVED.exists())
+            cache.ran.clear()
+            sn.CACHE_LIMIT_SAVED.write_text("not json")
+            self.assertFalse(sn.restore_content_cache_limits())
+            self.assertFalse(sn.CACHE_LIMIT_SAVED.exists())  # unreadable: dropped, not retried at every start
+            self.assertFalse([c for c in cache.ran if c[:2] == ["/usr/bin/defaults", "write"]])
+
+    def test_only_root_tethers(self):
+        with mock.patch.object(sn.os, "geteuid", return_value=501), \
+                mock.patch.object(sn, "run", side_effect=AssertionError):
+            self.assertFalse(sn.share_wifi_to_phone("en0"))
+            self.assertFalse(sn.unshare_wifi_from_phone())
+            self.assertFalse(sn.limit_content_cache())
+            self.assertFalse(sn.restore_content_cache_limits())
+
+    def test_start_turns_tethering_off_and_the_cache_only_if_splitnet_turned_it_on(self):
+        for by_splitnet in (True, False):
+            marker = self.tmp / "content-cache-by-splitnet"
+            if by_splitnet:
+                marker.touch()
+            ran = []
+            with mock.patch.multiple(sn, CACHE_BY_SPLITNET=marker, CACHE_LIMIT_SAVED=self.tmp / "none.json",
+                                     tether_status=lambda: {"active": True, "devices": []},
+                                     run=lambda cmd, **k: ran.append(cmd)), \
+                    mock.patch.object(sn.os, "geteuid", return_value=0):
+                self.assertTrue(sn.unshare_wifi_from_phone())
+            self.assertEqual(ran[0], [sn.TETHER_UTIL, "disable"])
+            self.assertEqual([sn.CACHE_UTIL, "deactivate"] in ran, by_splitnet)
+            self.assertFalse(marker.exists())
+        with mock.patch.multiple(sn, tether_status=lambda: {"active": False, "devices": []},
+                                 CACHE_LIMIT_SAVED=self.tmp / "none.json",
+                                 run=mock.Mock(side_effect=AssertionError)), \
+                mock.patch.object(sn.os, "geteuid", return_value=0):
+            self.assertFalse(sn.unshare_wifi_from_phone())
+
+    def stop(self, share_on):
+        share = mock.Mock(return_value=True)
+        out = io.StringIO()
+        with mock.patch.multiple(sn, singbox_pid=lambda: 4242, require_sudo=lambda a: None, AS_ROOT=True,
+                                 _stop_internal=lambda: True, curl_check=lambda *a, **k: (True, "203.0.113.9"),
+                                 load_settings=lambda: settings(share_to_phone_when_stopped=share_on),
+                                 share_wifi_to_phone=share, phone_tethered=lambda: True), \
+                mock.patch.object(sn.time, "sleep"), contextlib.redirect_stdout(out):
+            self.assertEqual(sn.cmd_stop(mock.Mock()), 0)
+        return share, out.getvalue()
+
+    def test_stop_shares_the_wifi_to_the_phone_only_when_asked(self):
+        share, out = self.stop(True)
+        share.assert_called_once_with("en0")
+        self.assertIn("phone now gets the Mac's Wi-Fi over the cable", out)
+        share, out = self.stop(False)
+        share.assert_not_called()
+        self.assertNotIn("phone", out)
+
+    def test_stop_when_already_stopped_still_gives_the_phone_the_wifi(self):
+        # 2026-12-19 19:18: SplitNet was stopped by the version before this, so `stop` said "already
+        # stopped" and the phone never got the Wi-Fi. Now it shares it then, unless it already is.
+        def run(already_sharing, share_on=True):
+            after = mock.Mock()
+            out = io.StringIO()
+            with mock.patch.multiple(sn, singbox_pid=lambda: None, active_restore_paths=lambda: [],
+                                     AS_ROOT=True, require_sudo=mock.Mock(side_effect=AssertionError),
+                                     load_settings=lambda: settings(share_to_phone_when_stopped=share_on),
+                                     tether_status=lambda: {"active": already_sharing, "devices": []},
+                                     share_after_stop=after), contextlib.redirect_stdout(out):
+                self.assertEqual(sn.cmd_stop(mock.Mock()), 0)
+            self.assertIn("already stopped", out.getvalue())
+            return after.call_count
+        self.assertEqual(run(already_sharing=False), 1)
+        self.assertEqual(run(already_sharing=True), 0)
+        self.assertEqual(run(already_sharing=False, share_on=False), 0)
+
+    def test_start_takes_the_phone_back_and_reawakens_its_link(self):
+        # Starting SplitNet pulls the phone out of Internet Sharing (fix_tether_sharing) and turns its
+        # service off and on, so the Mac asks the phone's hotspot for an address again.
+        class Stop(Exception):
+            pass
+
+        def rulesets():
+            raise Stop
+
+        bounce = mock.Mock(return_value="iPhone USB")
+        unshare = mock.Mock(return_value=True)
+        singbox = self.tmp / "sing-box"
+        singbox.write_text("")
+        meta = {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
+        fakes = {
+            "load_settings": lambda: settings(),
+            "fix_warp_mode": lambda s: None,
+            "wait_for_warp": lambda s: False,
+            "write_and_check_config": lambda s, **k: (True, "", meta),
+            "iface_info": lambda dev: {"exists": True, "active": dev == "en0",
+                                       "ipv4": "192.0.2.5" if dev == "en0" else None, "ipv6": []},
+            "has_ifscope_default": lambda dev: False,
+            "curl_check": lambda *a, **k: (True, "203.0.113.9"),
+            "singbox_pid": lambda: None,
+            "dns_capturing_proxies": lambda: [],
+            "require_sudo": lambda a: None,
+            "HELPER_SINGBOX_PATH": singbox,
+            "HELPER_STATE_DIR": self.tmp / "state",
+            "secure_state_dir": lambda: None,
+            "fix_tether_sharing": lambda: ["en7"],
+            "unshare_wifi_from_phone": unshare,
+            "bounce_phone_service": bounce,
+            "refresh_rulesets": rulesets,
+        }
+        with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"), \
+                mock.patch.object(sn.os, "geteuid", return_value=0), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(Stop):
+                sn.cmd_start(mock.Mock())
+        bounce.assert_called_once_with("en7")
+        unshare.assert_called_once_with()  # Tethered Caching off, so the phone's hotspot serves the Mac
 
     def test_phone_port_names(self):
         for name in ("iPhone USB", "SAMSUNG_Android", "Pixel 8", "Bluetooth PAN", "OnePlus 12"):
@@ -2428,22 +2873,21 @@ class PinnedCidrSettings(unittest.TestCase):
             self.assertEqual(sn.cmd_route_via(mock.Mock(mode="auto")), 0)
         self.assertEqual(sn.load_settings()["route_via"], "auto")
 
-    def test_game_udp_on_the_wifi_is_on_by_default_and_saved_without_touching_other_settings(self):
-        self.write({"nextdns_id": "abc123"})
-        self.assertIs(sn.load_settings()["game_udp_wifi"], True)
-        for given, want in ((False, False), (True, True), (0, False), (None, False)):
-            self.write({"nextdns_id": "abc123", "game_udp_wifi": given})
-            self.assertIs(sn.load_settings()["game_udp_wifi"], want, given)
-        self.write({"nextdns_id": "abc123", "a_future_key": 1})
-        with mock.patch.object(sn, "singbox_pid", return_value=None), contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(sn.cmd_game_udp_wifi(mock.Mock(state="off")), 0)
-            self.assertEqual(sn.cmd_game_udp_wifi(mock.Mock(state=None)), 0)
-        self.assertEqual(json.loads(sn.CUSTOM_APPS_PATH.read_text()),
-                         {"nextdns_id": "abc123", "a_future_key": 1, "game_udp_wifi": False})
-        self.assertTrue(out.getvalue().rstrip().endswith("off"))
-        with mock.patch.object(sn, "singbox_pid", return_value=None), contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(sn.cmd_game_udp_wifi(mock.Mock(state="on")), 0)
-        self.assertIs(sn.load_settings()["game_udp_wifi"], True)
+    def test_retired_game_udp_wifi_setting_is_ignored_and_kept_in_the_file(self):
+        # 2026-12-19: game traffic never takes the campus Wi-Fi, so `game-udp-wifi` is gone. A settings
+        # file that still says "on" must not bring it back, and saving leaves the old key alone.
+        self.write({"nextdns_id": "abc123", "game_udp_wifi": True})
+        s = sn.load_settings()
+        self.assertNotIn("game_udp_wifi", s)
+        sel = sn.plan_selectors({**s, "game_udp_wifi": True}, False, None, "wifi", warp=True)
+        self.assertEqual(sel["game-udp-via"], "hold-out")
+        sn.save_settings(s)
+        self.assertIs(json.loads(sn.CUSTOM_APPS_PATH.read_text())["game_udp_wifi"], True)
+        with mock.patch("sys.argv", ["splitnet", "game-udp-wifi", "on"]), \
+                mock.patch.object(sn.os, "execv", side_effect=AssertionError("exec in a test")), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ex:
+            sn.main()
+        self.assertEqual(ex.exception.code, 2)  # argparse: no such command any more
 
     def test_route_through_warp_gets_warp_connected_in_proxy_mode(self):
         self.write({"nextdns_id": "abc123"})
@@ -3325,7 +3769,7 @@ class StartPreflight(unittest.TestCase):
         results = [(False, "a"), (False, "b"), (False, "c")]
         self.assertEqual(self.preflight(results), ((False, "c"), 3, 2))
 
-    def start(self, curl_results, proxies=(), euid=501):
+    def start(self, curl_results, proxies=(), euid=501, write=None):
         class Handover(Exception):
             pass
 
@@ -3335,7 +3779,7 @@ class StartPreflight(unittest.TestCase):
         meta = {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
         fakes = {
             "load_settings": lambda: settings(),
-            "write_and_check_config": lambda s, **k: (True, "", meta),
+            "write_and_check_config": write or (lambda s, **k: (True, "", meta)),
             "iface_info": lambda dev: {"exists": True, "active": True, "ipv4": "192.0.2.5", "ipv6": []},
             "has_ifscope_default": lambda dev: True,
             "curl_check": mock.Mock(side_effect=curl_results),
@@ -3351,6 +3795,38 @@ class StartPreflight(unittest.TestCase):
             except Handover:
                 code = "handed to root"
         return code, out.getvalue()
+
+    def test_start_waits_out_warps_proxy_restarting(self):
+        # 2026-12-19 18:35: a restart caught WARP's proxy restarting (the network had just changed),
+        # one 0.5 s probe missed it, and everything was held ("Offline") until the watcher found WARP.
+        answers = iter([False, False, False, True])
+        detect = mock.Mock(side_effect=lambda s=None: next(answers))
+        with mock.patch.object(sn, "detect_warp", detect), mock.patch.object(sn, "warp_cli", return_value="/bin/warp-cli"), \
+                mock.patch.object(sn.time, "sleep") as nap:
+            self.assertTrue(sn.wait_for_warp(settings()))
+        self.assertEqual((detect.call_count, nap.call_count), (4, 3))
+        passed = {}
+
+        def write(s, **k):
+            passed.update(k)
+            return True, "", {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB"}
+
+        with mock.patch.object(sn, "wait_for_warp", return_value=True):
+            self.start([(True, "203.0.113.9"), (True, "198.51.100.7")], write=write)
+        self.assertIs(passed.get("warp"), True)
+
+    def test_start_gives_up_on_warp_after_a_few_seconds_and_skips_the_wait_without_it(self):
+        detect = mock.Mock(return_value=False)
+        with mock.patch.object(sn, "detect_warp", detect), mock.patch.object(sn, "warp_cli", return_value="/bin/warp-cli"), \
+                mock.patch.object(sn.time, "sleep") as nap:
+            self.assertFalse(sn.wait_for_warp(settings()))
+        self.assertEqual((detect.call_count, nap.call_count), (8, 7))
+        for s, cli in ((settings(), None), (settings(warp="off"), "/bin/warp-cli"), (settings(route_via="splitnet"), "/bin/warp-cli")):
+            detect = mock.Mock(return_value=False)
+            with mock.patch.object(sn, "detect_warp", detect), mock.patch.object(sn, "warp_cli", return_value=cli), \
+                    mock.patch.object(sn.time, "sleep") as nap:
+                self.assertFalse(sn.wait_for_warp(s))
+            self.assertEqual((detect.call_count, nap.call_count), (1, 0), (s.get("warp"), s.get("route_via"), cli))
 
     def test_start_survives_a_slow_first_lookup(self):
         code, out = self.start([(False, "curl: (28) Resolving timed out"), (True, "203.0.113.9"), (True, "198.51.100.7")])
@@ -3682,6 +4158,7 @@ class RootHardening(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    @with_real_root_paths
     def test_root_uses_only_system_folders_and_its_own_files(self):
         self.assertEqual(ROOT_PATH, "/usr/bin:/bin:/usr/sbin:/sbin")
         self.assertTrue(rsn.AS_ROOT)
@@ -3704,6 +4181,7 @@ class RootHardening(unittest.TestCase):
             self.assertIsNone(rsn.read_owner_file(f))  # someone else's file
         self.assertIsNone(rsn.read_owner_file(self.tmp))
 
+    @with_real_root_paths
     def test_process_identity(self):
         cfg = "/var/db/splitnet/config.json"
         cases = [
@@ -3762,6 +4240,7 @@ class RootHardening(unittest.TestCase):
         self.assertTrue((user_dir / "cell-watch.pid").exists())
         self.assertEqual(sorted(p.name for p in root_dir.iterdir()), [])
 
+    @with_real_root_paths
     def test_root_start_goes_through_the_helper(self):
         out = io.StringIO()
         with mock.patch.object(rsn, "helper_is_current", return_value=False), \
@@ -4339,20 +4818,17 @@ class Warp(Sandbox):
         # Lookups never go to WARP (the DNS selectors have no WARP option).
         self.assertNotIn("warp-out", (sel["dns-via"], sel["blocked-dns-via"], sel["steam-dns-via"]))
 
-    def test_game_udp_takes_the_wifi_when_warp_is_the_only_link(self):
-        # 2026-12-14, Forza Horizon 5: "Unable to join session ... Quality of connection: Measurement
-        # Failed (0x80600001, 0 locations)". Its matchmaking measures latency with UDP beacons to Azure
-        # (port 3075); with WARP carrying the TCP and neither Proton nor the phone, those went to
-        # hold-out and none was ever answered.
-        sel = sn.plan_selectors(settings(proton_scope="all"), False, None, "wifi", warp=True)
-        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "wifi-out"))
-        # Only game services' UDP: Steam downloads stay held, blocked sites' UDP stays refused.
+    def test_game_udp_never_takes_the_wifi_even_when_warp_is_the_only_link(self):
+        # 2026-12-14 sent it to the Wi-Fi for Forza's matchmaking beacons; on 2026-12-19 game traffic,
+        # UDP included, was limited to WARP or the phone (and Proton). WARP carries TCP only, so with
+        # WARP as the only link game UDP waits for the phone.
+        for extra in ({}, {"game_udp_wifi": True}):
+            sel = sn.plan_selectors(settings(proton_scope="all", **extra), False, None, "wifi", warp=True)
+            self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "hold-out"), extra)
+        # Steam downloads stay held, blocked sites' UDP stays refused.
         self.assertEqual((sel["steam-via"], sel["steam-udp-via"]), ("hold-out", "hold-out"))
         self.assertEqual(sel["blocked-udp-via"], "hold-out")
-        # Opted out (`splitnet game-udp-wifi off`): held as before.
-        sel = sn.plan_selectors(settings(proton_scope="all", game_udp_wifi=False), False, None, "wifi", warp=True)
-        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "hold-out"))
-        # Proton or the phone keep the UDP, WARP or not, so the Wi-Fi is only the last resort.
+        # Proton or the phone keep the UDP, WARP or not.
         sel = sn.plan_selectors(settings(proton_scope="all"), True, None, "wifi", warp=True)
         self.assertEqual(sel["game-udp-via"], "cellular-out")
         sel = sn.plan_selectors(settings(proton_scope="all"), False, "utun5", "wifi", warp=True)
@@ -4362,11 +4838,23 @@ class Warp(Sandbox):
         self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("hold-out", "hold-out"))
         # WARP first (Route Through > WARP) with no phone: same, the UDP can't go through WARP.
         sel = sn.plan_selectors(settings(proton_scope="all", route_via="warp"), False, None, "wifi", warp=True)
-        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "wifi-out"))
+        self.assertEqual((sel["game-via"], sel["game-udp-via"]), ("warp-out", "hold-out"))
+        # No combination of links and settings sends game, engine or download traffic to the bare Wi-Fi.
+        for cell in (True, False):
+            for proton in (None, "utun5"):
+                for warp in (True, False):
+                    for hold in (True, False):
+                        for s in (settings(proton_scope="all"), settings(proton_scope="blocked"),
+                                  settings(route_via="warp"), settings(route_via="splitnet"),
+                                  settings(steam_via_warp=True), settings(game_udp_wifi=True)):
+                            sel = sn.plan_selectors(s, cell, proton, "wifi", warp=warp, proton_hold=hold)
+                            for tag in ("game-via", "game-udp-via", "engines-via", "engines-udp-via",
+                                        "steam-via", "steam-udp-via", "downloads-via", "downloads-udp-via"):
+                                self.assertNotEqual(sel[tag], "wifi-out", (tag, cell, proton, warp, hold, s))
 
-    def test_game_udp_rule_in_the_config_follows_the_wifi_selector(self):
+    def test_game_udp_rule_in_the_config_follows_the_game_udp_selector(self):
         cfg, meta = sn.build_config(settings(proton_scope="all"), cell_up=False, proton_dev=None, warp=True)
-        self.assertEqual(meta["selectors"]["game-udp-via"], "wifi-out")
+        self.assertEqual(meta["selectors"]["game-udp-via"], "hold-out")
         rules = cfg["route"]["rules"]
         i = next(n for n, r in enumerate(rules) if r.get("outbound") == "game-udp-via"
                  and r.get("process_path_regex") == sn.GAME_ONLINE_APP_PATHS)
@@ -4523,7 +5011,7 @@ class Warp(Sandbox):
                 for tcp in ("engines-via", "game-via", "blocked-via", "general-via"):
                     self.assertEqual(sel[tcp], "warp-out", (cell, proton, tcp))
                 self.assertEqual(sel["steam-via"], "cellular-out" if cell else "hold-out")
-                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "warp-out")
+                self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "hold-out")
                 # WARP's proxy can't carry UDP: Steam's takes the phone (or waits), never WARP or the bare Wi-Fi.
                 self.assertEqual(sel["steam-udp-via"], "cellular-out" if cell else "hold-out")
                 # Everyday UDP: Proton, else refused (never the bare Wi-Fi while its TCP hides in WARP).
@@ -4832,6 +5320,187 @@ class EthernetHotspot(unittest.TestCase):
         with mock.patch.object(sn, "run", run):
             self.assertIsNone(sn.keep_wifi_ahead("en7", "en0"))  # Wi-Fi is already ahead of en7
         self.assertEqual([c for c in calls if "-ordernetworkservices" in c], [])
+
+
+
+class GamesNeverTakeTheCampusWifi(unittest.TestCase):
+    """2026-12-19: game servers, games and their sign-in go through WARP or the phone (or Proton), never
+    the bare campus Wi-Fi; game downloads only through the phone."""
+
+    MB = 1 << 20
+
+    def conn(self, cid, down, up=0, chains=("cellular-out", "game-via"), host=""):
+        meta = {"network": "tcp"}
+        if host:
+            meta["host"] = host
+        return {"id": cid, "download": down, "upload": up, "chains": list(chains), "metadata": meta}
+
+    def test_a_quiet_game_session_over_the_phone_is_not_closed_as_a_stalled_download(self):
+        # A game that loaded 5 MB through its session connection and then went quiet is playing, not
+        # stuck; the same idle socket on Steam's download route is a stalled download.
+        w = sn.StallWatch()
+        for t in (0, 20, 40, 60, 120):
+            closed = w.step([self.conn("game", 5 * self.MB, 40_000),
+                             self.conn("engine", 3 * self.MB, chains=("cellular-out", "engines-via")),
+                             self.conn("dl", 9 * self.MB, chains=("cellular-out", "steam-via")),
+                             self.conn("patch", 2 * self.MB, chains=("cellular-out", "downloads-via"))], t)
+            self.assertNotIn("game", closed, t)
+            self.assertNotIn("engine", closed, t)
+        w = sn.StallWatch()
+        w.step([self.conn("dl", 9 * self.MB, chains=("cellular-out", "steam-via"))], 0)
+        self.assertEqual(w.step([self.conn("dl", 9 * self.MB, chains=("cellular-out", "steam-via"))], 31), ["dl"])
+
+    def test_a_game_connection_that_gets_no_reply_is_still_closed(self):
+        # The phone's data dropped under it: requests go out, nothing comes back. Closing it lets the
+        # game reconnect at once instead of waiting for its own timeout.
+        w = sn.StallWatch()
+        w.step([self.conn("g", 0, 600)], 0)
+        self.assertEqual(w.step([self.conn("g", 0, 600)], sn.STALL_HANDSHAKE_SECS + 1), ["g"])
+        w = sn.StallWatch()
+        w.step([self.conn("g", 2 * self.MB, 1000)], 0)
+        w.step([self.conn("g", 2 * self.MB, 1000 + 400)], 1)
+        self.assertEqual(w.step([self.conn("g", 2 * self.MB, 1000 + 400)], 1 + sn.STALL_SECS + 1), ["g"])
+
+
+class GamesGithubDownloads(Sandbox):
+    """2026-12-19: GitHub fetched by a game, its launcher or an engine is a game download. (A Sandbox:
+    building the config looks up the Wi-Fi's DNS and writes the rule sets, which must stay fake.)"""
+
+    def test_github_fetched_by_games_is_a_download_on_the_phone(self):
+        with mock.patch.object(sn, "find_game_apps", return_value={"Prism Launcher": r"^/Applications/Prism.*"}), \
+                mock.patch.object(sn, "load_game_domains", return_value=set()):
+            cfg, meta = sn.build_config(settings(), cell_up=False, proton_dev=None, warp=True)
+        rules = cfg["route"]["rules"]
+        gh = {"domain_suffix": sn.UPDATE_DOMAINS}
+        game = [r for r in rules if r.get("type") == "logical" and gh in r.get("rules", [])
+                and {"network": ["udp"]} not in r["rules"]]
+        procs = [next(x for x in r["rules"] if x != gh) for r in game]
+        self.assertIn({"process_name": sn.DEFAULT_STEAM_PROCESSES}, procs)
+        self.assertIn({"rule_set": ["game-apps"]}, procs)
+        paths = next(x["process_path_regex"] for x in procs if "process_path_regex" in x)
+        for want in sn.DEFAULT_STEAM_PATH_REGEX + sn.GAME_ONLINE_APP_PATHS + sn.ENGINE_APP_PATHS:
+            self.assertIn(want, paths)
+        self.assertEqual({r["outbound"] for r in game}, {"downloads-via"})
+        # Ahead of the everyday GitHub rule (other apps' updates), which keeps general-via.
+        everyday = next(i for i, r in enumerate(rules) if r.get("domain_suffix") == sn.UPDATE_DOMAINS
+                        and "network" not in r)
+        self.assertEqual(rules[everyday]["outbound"], "general-via")
+        self.assertLess(max(rules.index(r) for r in game), everyday)
+        # Phone gone: they wait, never WARP or the Wi-Fi.
+        self.assertEqual((meta["selectors"]["downloads-via"], meta["selectors"]["downloads-udp-via"]),
+                         ("hold-out", "hold-out"))
+
+
+class RestartKeepsRouting(unittest.TestCase):
+    """`splitnet restart` keeps the running SplitNet routing through start's checks and swaps it out just
+    before the new sing-box runs: stopping first left ~20 s with nothing routing, and Steam and games
+    reconnecting then went straight out over the campus Wi-Fi (2026-12-19)."""
+
+    def test_old_instance_is_stopped_after_the_checks_and_right_before_the_new_one(self):
+        events = []
+        running = {"pid": 4242}
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            singbox_bin = td / "sing-box"
+            singbox_bin.write_text("#!/bin/sh\n")
+            meta = {"wifi_dev": "en0", "cell_dev": "en7", "cell_label": "iPhone USB", "cell_up": False,
+                    "proton_dev": None, "wifi_phone": False,
+                    "routes": {"steam": "none", "engines": "none", "games_online": "none",
+                               "proton_auth": "wifi", "blocked": "wifi", "general": "wifi"}}
+
+            def write_cfg(s, **kw):
+                events.append("config")
+                return True, "", meta
+
+            def stop(keep_pins=False):
+                events.append(("stop", keep_pins))
+                running["pid"] = None
+                return True
+
+            class FakeProc:
+                pid = 41001
+
+                def poll(self):
+                    return None
+
+            def fake_popen(cmd, **kw):
+                if str(cmd[0]) == str(singbox_bin):
+                    events.append("sing-box")
+                return FakeProc()
+
+            fakes = {
+                "load_settings": lambda: settings(proton_scope="blocked"),
+                "write_and_check_config": write_cfg,
+                "wait_for_warp": lambda s: False,
+                "fix_warp_mode": lambda s: None,
+                "wifi_preflight": lambda dev: (events.append("preflight") or (True, "203.0.113.9")),
+                "iface_info": lambda dev: ({"exists": True, "active": True, "ipv4": "192.0.2.5", "ipv6": []}
+                                           if dev == "en0" else {"exists": True, "active": False, "ipv4": None, "ipv6": []}),
+                "has_ifscope_default": lambda dev: False,
+                "signal_ours": lambda path, kind: events.append(("signal", kind)),
+                "_stop_internal": stop,
+                "singbox_pid": lambda: running["pid"],
+                "require_sudo": lambda a: None,
+                "HELPER_SINGBOX_PATH": singbox_bin,
+                "SING_BOX_BIN": str(singbox_bin),
+                "HELPER_STATE_DIR": td,
+                "CONFIG_PATH": td / "config.json",
+                "LOG_PATH": td / "splitnet.log",
+                "PID_PATH": td / "sing-box.pid",
+                "DNS_KEEPER_BIN": td / "missing-dns-keeper",
+                "DNS_PID_PATH": td / "dns-keeper.pid",
+                "WATCH_PID_PATH": td / "cell-watch.pid",
+                "secure_state_dir": lambda: None,
+                "fix_tether_sharing": lambda: [],
+                "refresh_rulesets": lambda: [],
+                "nextdns_app_status": lambda: "Connected",
+                "rotate_log_if_big": lambda **kw: None,
+                "clash_get": lambda path, **kw: {"version": "1.14.8"},
+                "pin_wifi_routes": lambda s, d: None,
+                "dns_through_tunnel_ok": lambda timeout=4.0: True,
+                "flush_system_dns": lambda: None,
+                "write_mode": lambda rec: None,
+                "self_command": lambda: ["/usr/local/libexec/splitnet-ctl"],
+                "append_splitnet_log": lambda msg: None,
+                "run": lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+                "curl_check": mock.Mock(return_value=(True, "203.0.113.9")),
+                "test_nextdns_live": lambda timeout=5: {"ok": True, "data": {"protocol": "DOH", "server": "test"}},
+            }
+            with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"), \
+                    mock.patch.object(sn.os, "geteuid", return_value=0), \
+                    mock.patch.object(sn.os, "execv", side_effect=AssertionError("exec in a test")), \
+                    mock.patch.object(sn.subprocess, "Popen", side_effect=fake_popen), \
+                    mock.patch.object(sn.subprocess, "run",
+                                      side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", "")), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                code = sn.cmd_start(mock.Mock(), replace=True)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertNotIn("already running", out.getvalue())
+        # The old watcher first (it can't restart sing-box under us), the old sing-box only after every
+        # check, and the new one right after it.
+        self.assertEqual(events[0], ("signal", "cell-watch"))
+        stop_at = events.index(("stop", True))
+        self.assertLess(events.index("preflight"), stop_at)
+        self.assertLess(max(i for i, e in enumerate(events) if e == "config"), stop_at)
+        self.assertEqual(events[stop_at + 1], "sing-box")
+
+    def test_restart_swaps_a_running_splitnet_and_stops_it_if_the_new_one_fails(self):
+        for code_from_start, want_stop in ((0, False), (1, True)):
+            calls = []
+            # As the root helper itself, so root_guard doesn't hand the command to the real installed
+            # helper (that exec restarted the live SplitNet once); any exec at all fails the test.
+            with mock.patch.object(sn, "AS_ROOT", True), mock.patch.object(sn, "IS_ROOT_HELPER", True), \
+                    mock.patch.object(sn, "HELPER_CTL_PATH", Path("/nonexistent/splitnet-ctl")), \
+                    mock.patch.object(sn.os, "execv", side_effect=AssertionError("exec in a test")), \
+                    mock.patch.object(sn.subprocess, "call", side_effect=AssertionError("subprocess in a test")), \
+                    mock.patch.object(sn, "singbox_pid", return_value=4242), \
+                    mock.patch.object(sn, "append_splitnet_log"), \
+                    mock.patch.object(sn, "cmd_start",
+                                      side_effect=lambda a, replace=False: calls.append(("start", replace)) or code_from_start), \
+                    mock.patch.object(sn, "_stop_internal", side_effect=lambda **kw: calls.append("stop")), \
+                    mock.patch("sys.argv", ["splitnet", "restart"]):
+                self.assertEqual(sn.main(), code_from_start)
+            self.assertEqual(calls, [("start", True)] + (["stop"] if want_stop else []), code_from_start)
 
 
 if __name__ == "__main__":

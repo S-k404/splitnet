@@ -107,11 +107,20 @@ STEAM_DOWNLOAD_DOMAINS = [
     "steamcontent.com",
     "steampipe.akamaized.net",
     "steamcdn-a.akamaihd.net",
+    # Workshop/UGC files and Steam client updates are downloads too: the phone, never WARP, which is
+    # only for Steam's sign-in, store and community (asked for on 2026-12-19). These names sit under
+    # steamusercontent.com/steampowered.com/steamstatic.com, which otherwise go the game-services way.
+    "steamusercontent.com",
+    "steamusercontent-a.akamaihd.net",
+    "ugc.steampowered.com",
+    "client-update.steamstatic.com",
+    "client-update.akamai.steamstatic.com",
 ]
 
 # Big game and app downloads other than Steam's: other launchers' download servers and the App
 # Store's app files (iPhone/iPad games on the Mac update from it). They go over the phone's 5G
-# (downloads-via), with WARP standing in while the phone has no data, never the campus Wi-Fi:
+# (downloads-via) and wait while the phone has no data, never WARP or the campus Wi-Fi (WARP stood
+# in for the phone until 2026-12-19: "all downloads go through the cell phone"):
 # asked for on 2026-12-17 ("massive game downloads or update downloads through 5G, authentication
 # and latency through WARP").
 GAME_DOWNLOAD_DOMAINS = [
@@ -400,10 +409,9 @@ def load_settings() -> dict:
         "learn_blocked": bool(raw.get("learn_blocked", True)),
         "steam_5g_only": bool(raw.get("steam_5g_only", False)),
         "steam_via_warp": bool(raw.get("steam_via_warp", False)),
-        # Games online (Forza via Bridgeplay, Steam services) while WARP carries their TCP and there is
-        # no Proton or phone: their UDP, which WARP's proxy can't carry, goes out over the Wi-Fi instead
-        # of being dropped (see plan_selectors). `splitnet game-udp-wifi off` drops it again.
-        "game_udp_wifi": bool(raw.get("game_udp_wifi", True)),
+        # `splitnet share-to-phone on`: once SplitNet is stopped, Internet Sharing gives the Mac's Wi-Fi
+        # to the phone over the cable; starting SplitNet takes it back so the phone's hotspot serves the Mac.
+        "share_to_phone_when_stopped": bool(raw.get("share_to_phone_when_stopped", False)),
         # Which links carry traffic (menu bar: Route Through): "auto" is Proton first with Cloudflare
         # WARP standing in while Proton isn't connected; "warp" puts WARP ahead of Proton and the
         # phone for everything it can carry (TCP) but big downloads (phone's 5G); "splitnet" never uses
@@ -1427,6 +1435,23 @@ def detect_warp(settings: dict | None = None) -> bool:
     return warp_socks_answers(int(settings.get("warp_port", WARP_DEFAULT_PORT)))
 
 
+def wait_for_warp(settings: dict, attempts: int = 8, pause: float = 0.5) -> bool:
+    """detect_warp for `start`. WARP restarts its local proxy whenever the network changes, and
+    stopping SplitNet (a restart) is such a change, so its port is often shut for a second or two
+    right then. A single 0.5 s probe that hit that gap started SplitNet without WARP: with Proton off
+    and the kill-switch on, everyday traffic, downloads and game services were all held ("Offline" in
+    the menu bar) for ~25 s until the watcher found WARP (2026-12-19 18:35). Waits out the gap, up to
+    ~4 s, and only when WARP is installed and allowed, so a Mac without it starts as fast as before."""
+    if not warp_routing_allowed(settings) or not warp_cli():
+        return detect_warp(settings)
+    for i in range(attempts):
+        if detect_warp(settings):
+            return True
+        if i + 1 < attempts:
+            time.sleep(pause)
+    return False
+
+
 def warp_through(port: int, timeout: float = 6.0) -> tuple[bool, str]:
     """Does traffic actually leave through WARP? Cloudflare's trace page says warp=on (or plus) when
     the request arrived over WARP. Returns (ok, the exit IP or why not)."""
@@ -1653,16 +1678,16 @@ def plan_routes(
     the bare Wi-Fi, and instead of the kill-switch's hold (WARP hides traffic from the campus too).
     WARP's proxy carries TCP only; plan_selectors gives each such route a UDP twin.
     route_via="warp" (menu bar: Route Through > WARP) puts WARP first while it is up: ahead of Proton
-    for everyday traffic, blocked sites, engines and game services. Big downloads keep the phone
+    for everyday traffic (unless Everyday is set to Wi-Fi), blocked sites, engines and game services. Big downloads keep the phone
     (only steam_warp moves Steam's onto WARP). Only Proton's own app/API keeps its route, so Proton
     can still connect. Without WARP it falls back to the routes below.
-    - Other game/app downloads (GAME_DOWNLOAD_DOMAINS, game apps' download hosts): the phone, then
-      WARP, never the campus Wi-Fi.
+    - Other game/app downloads (GAME_DOWNLOAD_DOMAINS, game apps' download hosts): the phone only;
+      without it they wait (hold-out), never WARP or the campus Wi-Fi.
     - Steam downloads (and custom cellular rules): strictly the phone's mobile data; without it
       their route is "none" (hold-out), never Proton or campus Wi-Fi.
     - All other game-related services (Steam client/store/community/CM/cloud, Bridgeplay/Xbox Live,
       game stores/launchers/sites): Proton priority #1, then WARP, then cellular, never campus Wi-Fi.
-    - Game engines (Unity, Godot): Proton -> cellular -> Wi-Fi.
+    - Game engines (Unity, Godot): Proton -> WARP -> cellular, never campus Wi-Fi (else hold-out).
     - Blocked sites/apps (gambling, streaming, torrents, learned): Proton -> cellular -> Wi-Fi (or
       hold-out when proton_hold is active so blocked traffic never leaks during a Proton drop).
     - Everyday traffic ("general"): with proton_scope="all" (default), Proton while connected,
@@ -1681,19 +1706,25 @@ def plan_routes(
     # Big downloads stay on the phone even with WARP first (2026-12-17): WARP is for sign-in and
     # play, the phone's 5G for the gigabytes. Only steam_warp moves Steam's onto WARP.
     steam = (w if steam_warp else None) or phone or "none"
-    # Other game/app downloads: the phone, then WARP while the phone has no data (they aren't blocked
-    # the way Steam is, so they needn't wait), never the campus Wi-Fi.
-    downloads = phone or w or "none"
+    # Other game/app downloads: the phone only, like Steam's; without it they wait. WARP is for sign-in
+    # and play, never the gigabytes (asked for on 2026-12-19), and never the campus Wi-Fi.
+    downloads = phone or "none"
     blocked = w if warp_first else ("proton" if proton_dev else (w or phone or ("none" if hold else "wifi")))
-    engines = w if warp_first else ("proton" if proton_dev else (w or phone or "wifi"))
+    # Game engines (Unity, Godot) are game traffic too: Proton, WARP or the phone, never the bare campus
+    # Wi-Fi; without any of them they wait (asked for on 2026-12-19).
+    engines = w if warp_first else ("proton" if proton_dev else (w or phone or "none"))
     # All non-download game services (Steam login/store/community/market...): Proton priority #1, then
     # WARP, then the phone's data, never bare campus Wi-Fi (asked for on 2026-12-14). Their UDP has no
     # WARP: its twin keeps the phone.
     games_online = w if warp_first else ("proton" if proton_dev else (w or phone or "none"))
     # Everyday / other traffic: Proton when proton_scope == "all" and Proton is healthy, else WARP;
     # without either, held on hold-out when kill-switch holds (stall/reconnect/"on"), else Wi-Fi.
-    general = w if warp_first else (
-        ("proton" if proton_dev else (w or ("none" if hold else "wifi"))) if proton_scope == "all" else "wifi")
+    # "Everyday: Wi-Fi" (proton_scope "blocked") wins even with Route Through: WARP, which is for games
+    # and blocked sites: web traffic stays on the Wi-Fi with NextDNS lookups (asked for on 2026-12-19).
+    if proton_scope != "all":
+        general = "wifi"
+    else:
+        general = w if warp_first else ("proton" if proton_dev else (w or ("none" if hold else "wifi")))
     # Proton VPN app & API: use Proton's own tunnel while it's up and passing traffic so status/API
     # checks never fail on a dropping/congested phone; when Proton is disconnected or stalled, use
     # cellular (even on LTE) so login and reconnects bypass campus Wi-Fi resets.
@@ -1804,15 +1835,10 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                        proton_hold=proton_hold) if warp else routes
     dns_link = {"cellular": "cellular", "proton": "proton"}.get(dns_path, "wifi")
     # Game services' UDP: Proton or the phone, as without WARP. With WARP as the only link (no Proton,
-    # no phone) the game's TCP is online through WARP, but its UDP has nowhere to go and was dropped:
-    # Forza Horizon 5 measures latency to Azure with UDP beacons (port 3075) before it joins a session,
-    # got no answer from any of them and failed with "Quality of connection: Measurement Failed
-    # (0x80600001, 0 locations)" (2026-12-14). Only that UDP takes the Wi-Fi: no domains, no TLS, none
-    # of the TCP the campus firewall resets. `splitnet game-udp-wifi off` keeps it held instead.
+    # no phone) it is held: WARP's proxy carries TCP only, and game traffic never takes the bare campus
+    # Wi-Fi (asked for on 2026-12-19; that retired `game-udp-wifi`, which sent it there for Forza's
+    # matchmaking beacons). Online play that needs UDP waits for the phone then.
     game_udp = OUT_FOR.get(bare["games_online"], "hold-out")
-    if (warp and routes["games_online"] == "warp" and bare["games_online"] == "none"
-            and settings.get("game_udp_wifi", True)):
-        game_udp = "wifi-out"
     sel = {
         # Steam downloads (and custom cellular rules): phone only, never Proton or campus Wi-Fi
         # (unless Steam is sent through WARP, see steam_via_warp and Route Through).
@@ -1826,8 +1852,8 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                           else "hold-out"),
         "downloads-via": OUT_FOR.get(routes["downloads"], "hold-out"),
         "downloads-udp-via": OUT_FOR.get(bare["downloads"], "hold-out"),
-        "engines-via": OUT_FOR[routes["engines"]],
-        "engines-udp-via": OUT_FOR[bare["engines"]],
+        "engines-via": OUT_FOR.get(routes["engines"], "hold-out"),
+        "engines-udp-via": OUT_FOR.get(bare["engines"], "hold-out"),
         # All other game-related services: Proton first, else cellular, else hold-out (never campus Wi-Fi).
         "game-via": OUT_FOR.get(routes["games_online"], "hold-out"),
         "game-udp-via": game_udp,
@@ -2063,11 +2089,11 @@ def build_config(
         # Steam game downloads & custom cellular rules: phone only, never Proton or campus Wi-Fi.
         selector("steam-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
         selector("steam-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
-        # Other game/app downloads: the phone, then WARP, never the campus Wi-Fi (but its hotspot).
+        # Other game/app downloads: the phone only, never WARP or the campus Wi-Fi (but its hotspot).
         selector("downloads-via", ["cellular-out", "wifi-out", "warp-out", "hold-out"]),
         selector("downloads-udp-via", ["cellular-out", "wifi-out", "hold-out"]),
-        selector("engines-via", ["cellular-out", "proton-out", "warp-out", "wifi-out"]),
-        selector("engines-udp-via", ["cellular-out", "proton-out", "wifi-out"]),
+        selector("engines-via", ["cellular-out", "proton-out", "warp-out", "wifi-out", "hold-out"]),
+        selector("engines-udp-via", ["cellular-out", "proton-out", "wifi-out", "hold-out"]),
         # All other game-related services: Proton first, then cellular, then WARP, else hold-out (never bare campus Wi-Fi).
         selector("game-via", ["proton-out", "warp-out", "cellular-out", "wifi-out", "hold-out"]),
         selector("game-udp-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
@@ -2115,7 +2141,19 @@ def build_config(
     ]
 
     final_out = "general-via"
-    # Ahead of Steam/Bridgeplay/game rules, so app updates from GitHub always follow everyday traffic.
+    # GitHub fetched by a game, its launcher or an engine (mods, Java runtimes, Godot's export
+    # templates, a Wine runner's release) is a game download: the phone only, like every other one,
+    # never the campus Wi-Fi (asked for on 2026-12-19). One rule per kind of process match, because
+    # sing-box ANDs process_name with process_path_regex inside a single rule.
+    game_proc_paths = list(dict.fromkeys(
+        DEFAULT_STEAM_PATH_REGEX + ((GAME_ONLINE_APP_PATHS + ENGINE_APP_PATHS + game_paths) if game_cats else [])))
+    game_procs = [{"process_name": DEFAULT_STEAM_PROCESSES}, {"process_path_regex": game_proc_paths}]
+    if game_cats:
+        game_procs.append({"rule_set": ["game-apps"]})
+    route_rules += [{"type": "logical", "mode": "and", "rules": [{"domain_suffix": UPDATE_DOMAINS}, p],
+                     "outbound": "downloads-via"} for p in game_procs]
+    # Then, ahead of Steam/Bridgeplay/game rules, so other apps' updates from GitHub (Bridgeplay's own,
+    # SplitNet's) always follow everyday traffic.
     route_rules.append({"domain_suffix": UPDATE_DOMAINS, "outbound": final_out})
     # High-bandwidth Steam game-download CDNs stay strictly on cellular (even from Windows Steam inside
     # Bridgeplay/Wine), never Proton or campus Wi-Fi.
@@ -2579,6 +2617,7 @@ STALL_HANDSHAKE_SECS = 15        # when nothing moved for STALL_MOVING_GRACE, a 
 STALL_PARTIAL_HANDSHAKE_SECS = 30  # while other transfers saturate the phone, slow TLS handshakes get longer
 STALL_MOVING_GRACE = 15          # 5-14 s 5G radio jitter or Steam disk-staging pauses are not a full stall
 STALL_MIN_BYTES = 1 << 20        # 1 MB: any download or upload this big counts as a transfer
+STALL_BULK_SELECTORS = ("steam-via", "downloads-via")  # routes whose idle big sockets are stalled downloads
 STALL_UNREPLIED_MIN_UP = 128     # ignore tiny HTTP/2 WINDOW_UPDATE/SETTINGS ACK or TLS close_notify frames
 STALL_UNREPLIED_MAX_UP = 16 << 10  # 16 KB: small unreplied RPCs/heartbeats (never an active bulk upload)
 STALL_GAP = 60                   # full-stall closes at most this often, so a dead phone isn't hammered
@@ -2628,7 +2667,13 @@ class StallWatch:
             up = int(c.get("upload") or 0)
             host = meta.get("host") or ""
             host_xfer = is_transfer_host(host)
-            host_ctrl = _host_matches(host, STEAM_CONTROL_HOSTS)
+            # A game's own session (game services, engines, blocked sites over the phone) is closed only
+            # when it gets no reply, never for going quiet after a big load: an idle >= 1 MB game socket
+            # isn't a stalled download, and closing it dropped the game (2026-12-19). Only connections
+            # on the download routes (STALL_BULK_SELECTORS) count as transfers by size.
+            chains = c.get("chains") or ()
+            interactive = bool(chains) and not any(s in chains for s in STALL_BULK_SELECTORS)
+            host_ctrl = _host_matches(host, STEAM_CONTROL_HOSTS) or interactive
             old = self.seen.get(cid)
             if old is None:
                 up_at_down = 0 if down == 0 else up
@@ -3319,8 +3364,28 @@ PHONE_PORT_RE = re.compile(
 )
 
 
+APPLE_PHONE_USB_NAMES = ("iPhone", "iPad")
+
+
+def apple_phone_usb_ports() -> list[str]:
+    """Network ports an iPhone/iPad brings over USB, from the I/O registry. With Personal Hotspot off its
+    cable link (an NCM port, en10 on 2026-12-19) is hidden from `networksetup`, yet macOS still offers it
+    to Internet Sharing; shared to while the hotspot is back on, the phone could send the Mac's own
+    traffic (Steam's included) back out over the campus Wi-Fi."""
+    devs: list[str] = []
+    for name in APPLE_PHONE_USB_NAMES:
+        try:  # its property dumps hold raw bytes that aren't UTF-8
+            out = subprocess.run(["/usr/sbin/ioreg", "-r", "-n", name, "-l"], capture_output=True,
+                                 timeout=5).stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        devs += [d for d in re.findall(r'"BSD Name" = "(en\d+)"', out) if d not in devs]
+    return devs
+
+
 def phone_devices() -> list[str]:
     devs = [dev for name, dev in hardware_ports() if PHONE_PORT_RE.search(name)]
+    devs += [d for d in apple_phone_usb_ports() if d not in devs]
     try:  # a hotspot router named in the settings is kept out of Internet Sharing like a phone
         eth = load_settings().get("ethernet_hotspot", "auto")
     except Exception:
@@ -3366,6 +3431,227 @@ def fix_tether_sharing() -> list[str]:
         run(["/bin/launchctl", "kickstart", "-k", "system/com.apple.NetworkSharing"], timeout=10)
     append_splitnet_log(f"Internet Sharing no longer shares to phone interfaces {bad} (they are the phone's hotspot)")
     return bad
+
+
+# With share_to_phone_when_stopped on (`splitnet share-to-phone on`), the two run the other way round:
+# while SplitNet runs the phone's hotspot gives the Mac its cellular (above), and once SplitNet is
+# stopped the Mac gives the phone its Wi-Fi over the cable (asked for on 2026-12-19: the phone can't
+# join the campus Wi-Fi itself). Wi-Fi isn't offered: macOS can't share the Wi-Fi back out over the
+# same card, and a phone's Bluetooth link isn't one iOS takes internet on.
+#
+# Internet Sharing can't do it: macOS rejects the phone's port as "ineligible interface (Hotspot)"
+# while Personal Hotspot is on, and iOS takes no internet from it otherwise (2026-12-19 21:22). What
+# works is Tethered Caching (Content Caching → Share Internet connection): it bridges the phone's
+# cable link (its NCM port, not the hotspot's en7) and serves it DHCP and NAT from the Wi-Fi, with
+# the phone's Personal Hotspot off. Tested 2026-12-19 21:35, with the Wi-Fi as its uplink although
+# Apple documents Ethernet. It needs Content Caching on, and Internet Sharing must not also list the
+# phone: the two fought over the bridge (configd "sharing service failed over", InternetSharing
+# "resource busy") and the phone's link kept dropping until it was taken out.
+
+TETHER_UTIL = "/usr/bin/AssetCacheTetheratorUtil"
+CACHE_UTIL = "/usr/bin/AssetCacheManagerUtil"
+CACHE_PREFS = "/Library/Preferences/com.apple.AssetCache.plist"
+TETHER_RANGE = ("192.168.234.1", "192.168.234.254")  # the subnet Tethered Caching hands its devices
+CACHE_BY_SPLITNET = HELPER_STATE_DIR / "content-cache-by-splitnet"  # SplitNet turned the cache on
+# Content Caching's own "who may use me" settings. By default (LocalSubnetsOnly) it serves every device on
+# the Mac's own network, i.e. the campus Wi-Fi. Apple: "If LocalSubnetsOnly is true, the system ignores
+# ListenRanges", so ListenRangesOnly alone changes nothing: all three have to be set.
+CACHE_LIMIT_KEYS = ("LocalSubnetsOnly", "ListenRangesOnly", "ListenRanges")
+CACHE_LIMIT_SAVED = HELPER_STATE_DIR / "content-cache-limits.json"  # their values before SplitNet set them
+_RANGE_ADDR_RE = re.compile(r"[0-9A-Fa-f:.]{1,45}")
+
+def tether_status() -> dict:
+    """Tethered Caching as `AssetCacheTetheratorUtil status` reports it: whether it is active and the
+    devices on its roster with whether each is bridged (i.e. gets the Mac's internet)."""
+    r = run([TETHER_UTIL, "status"])
+    out = r.stdout + r.stderr  # it prints its status on stderr
+    m = re.search(r"^\s*Active:\s*(\w+)", out, re.M)
+    devices = [(name.strip(), " bridged" in rest and "not bridged" not in rest)
+               for name, rest in re.findall(r"^\s{8}(.+?), serial number [^,]*,(.*)$", out, re.M)]
+    return {"active": bool(m and m.group(1) == "true"), "devices": devices}
+
+
+def content_cache_active() -> bool:
+    r = run([CACHE_UTIL, "status"], timeout=10)
+    return bool(re.search(r"^\s*Activated:\s*true", r.stdout + r.stderr, re.M))  # status goes to stderr
+
+
+def unshare_phone_ports() -> list[str]:
+    """Root only. Takes every phone port out of Internet Sharing, and turns Internet Sharing off when
+    nothing else is left in it (it fights Tethered Caching over the phone's link otherwise)."""
+    if os.geteuid() != 0:
+        return []
+    try:
+        with open(NAT_PLIST, "rb") as f:
+            pl = plistlib.load(f)
+    except Exception:
+        return []
+    nat = pl.get("NAT") or {}
+    phones = set(phone_devices())
+    shared = list(nat.get("SharingDevices") or [])
+    removed = [d for d in shared if d in phones]
+    if not removed:
+        return []
+    nat["SharingDevices"] = [d for d in shared if d not in phones]
+    if not nat["SharingDevices"]:
+        nat["Enabled"] = 0
+    tmp = NAT_PLIST.with_name(".com.apple.nat.plist.splitnet")
+    with open(tmp, "wb") as f:
+        plistlib.dump(pl, f, fmt=plistlib.FMT_BINARY)
+    os.chown(tmp, 0, 0)
+    tmp.chmod(0o644)
+    os.replace(tmp, NAT_PLIST)
+    return removed
+
+
+def cache_limit_values() -> dict | None:
+    """The three CACHE_LIMIT_KEYS as the Content Caching preferences hold them now (a key that isn't
+    set is left out), or None when the preferences can't be read."""
+    r = run(["/usr/bin/defaults", "export", CACHE_PREFS, "-"], timeout=10)
+    if r.returncode != 0:
+        return None
+    try:
+        prefs = plistlib.loads(r.stdout.encode())
+    except Exception:
+        return None
+    return {k: prefs[k] for k in CACHE_LIMIT_KEYS if k in prefs}
+
+
+def _valid_ranges(v) -> bool:
+    return (isinstance(v, list) and len(v) <= 16 and all(
+        isinstance(r, dict) and set(r) <= {"first", "last", "type"}
+        and all(isinstance(r.get(k), str) and _RANGE_ADDR_RE.fullmatch(r[k]) for k in ("first", "last"))
+        and r.get("type", "IPv4") in ("IPv4", "IPv6") for r in v))
+
+
+def _write_cache_limit(key: str, value) -> None:
+    if value is None:
+        run(["/usr/bin/defaults", "delete", CACHE_PREFS, key])
+    elif isinstance(value, bool):
+        run(["/usr/bin/defaults", "write", CACHE_PREFS, key, "-bool", "true" if value else "false"])
+    else:  # a validated list of address ranges (_valid_ranges): nothing in it can break out of its quotes
+        literals = [f'{{first="{r["first"]}";last="{r["last"]}";type="{r.get("type", "IPv4")}";}}' for r in value]
+        run(["/usr/bin/defaults", "write", CACHE_PREFS, key, "-array", *literals])
+
+
+def limit_content_cache() -> bool:
+    """Root only. Makes Content Caching serve nothing but the tethered subnet (TETHER_RANGE), so devices
+    on the campus Wi-Fi can't pull Apple downloads through this Mac. What the three settings were is kept
+    in CACHE_LIMIT_SAVED (the first time only, so a crash can't lose the originals) for
+    restore_content_cache_limits. Returns False when the preferences can't be read."""
+    if os.geteuid() != 0:
+        return False
+    now = cache_limit_values()
+    if now is None:
+        return False
+    if not CACHE_LIMIT_SAVED.exists():
+        _save_json(CACHE_LIMIT_SAVED, {k: now.get(k) for k in CACHE_LIMIT_KEYS}, mode=0o600)
+    _write_cache_limit("LocalSubnetsOnly", False)
+    _write_cache_limit("ListenRangesOnly", True)
+    _write_cache_limit("ListenRanges", [{"first": TETHER_RANGE[0], "last": TETHER_RANGE[1], "type": "IPv4"}])
+    return True
+
+
+def content_cache_limited(attempts: int = 8, pause: float = 1.0) -> bool:
+    """Whether the running Content Caching reports that it serves only listen ranges (`settings` shows
+    what it loaded, which takes a moment after activate or reloadSettings)."""
+    for i in range(attempts):
+        r = run([CACHE_UTIL, "settings"], timeout=10)
+        out = r.stdout + r.stderr
+        if (re.search(r"^\s*LocalSubnetsOnly:\s*false\s*$", out, re.M)
+                and re.search(r"^\s*ListenRangesOnly:\s*true\s*$", out, re.M)):
+            return True
+        if i + 1 < attempts:
+            time.sleep(pause)
+    return False
+
+
+def restore_content_cache_limits() -> bool:
+    """Root only. Puts the three settings back to what they were before limit_content_cache (a key that
+    wasn't set is deleted) and makes a running cache reload them. Returns whether there was anything to
+    put back."""
+    if os.geteuid() != 0 or not CACHE_LIMIT_SAVED.exists():
+        return False
+    try:
+        saved = json.loads(CACHE_LIMIT_SAVED.read_text())
+    except (OSError, ValueError):
+        saved = None
+    if not isinstance(saved, dict):  # not ours to guess at: leave the settings, and stop trying
+        append_splitnet_log("Content Caching's earlier settings could not be read; leaving them as they are")
+        CACHE_LIMIT_SAVED.unlink(missing_ok=True)
+        return False
+    for key in CACHE_LIMIT_KEYS:
+        v = saved.get(key)
+        if v is None or (_valid_ranges(v) if key == "ListenRanges" else isinstance(v, bool)):
+            _write_cache_limit(key, v)
+    CACHE_LIMIT_SAVED.unlink(missing_ok=True)
+    if content_cache_active():
+        run([CACHE_UTIL, "reloadSettings"], timeout=30)
+    return True
+
+
+def share_wifi_to_phone(wifi_dev: str) -> bool:
+    """Root only. Gives the phone the Mac's internet over the cable with Tethered Caching. Content
+    Caching (which it needs) is limited to the tethered subnet first, and tethering stays off if the
+    cache doesn't confirm the limit: other devices on the campus Wi-Fi must not pull Apple downloads
+    through this Mac. Returns whether tethering is on."""
+    if os.geteuid() != 0:
+        return False
+    unshare_phone_ports()
+    limited = limit_content_cache()
+    if limited:
+        if not content_cache_active():
+            run([CACHE_UTIL, "activate"], timeout=30)
+            try:
+                CACHE_BY_SPLITNET.touch()
+            except OSError:
+                pass
+        else:
+            run([CACHE_UTIL, "reloadSettings"], timeout=30)
+        limited = content_cache_limited()
+    if not limited:
+        restore_content_cache_limits()
+        if CACHE_BY_SPLITNET.exists():
+            run([CACHE_UTIL, "deactivate"], timeout=30)
+            CACHE_BY_SPLITNET.unlink(missing_ok=True)
+        append_splitnet_log("SplitNet is off: Content Caching could not be limited to the phone's subnet, "
+                            "so Tethered Caching was not turned on (it would serve the campus Wi-Fi)")
+        return False
+    run([TETHER_UTIL, "enable"], timeout=30)
+    on = tether_status()["active"]
+    append_splitnet_log(f"SplitNet is off: Tethered Caching {'now gives' if on else 'did not start giving'} "
+                        f"the Wi-Fi ({wifi_dev}) to the phone over the cable")
+    return on
+
+
+def unshare_wifi_from_phone() -> bool:
+    """Root only. Turns Tethered Caching off, puts Content Caching's settings back and turns it off if
+    SplitNet turned it on, so the phone's own hotspot can serve the Mac again. Returns whether tethering
+    was on."""
+    if os.geteuid() != 0:
+        return False
+    was_on = tether_status()["active"]
+    if was_on:
+        run([TETHER_UTIL, "disable"], timeout=30)
+    restored = restore_content_cache_limits()
+    if CACHE_BY_SPLITNET.exists():
+        run([CACHE_UTIL, "deactivate"], timeout=30)
+        CACHE_BY_SPLITNET.unlink(missing_ok=True)
+    if was_on:
+        append_splitnet_log("Tethered Caching off: the phone's hotspot serves the Mac again")
+    elif restored:
+        append_splitnet_log("Content Caching's settings are back as they were")
+    return was_on
+
+
+def phone_tethered(attempts: int = 10, pause: float = 1.0) -> bool:
+    """Whether Tethered Caching has bridged a phone (it takes some seconds after a phone is plugged in)."""
+    for i in range(attempts):
+        if any(bridged for _, bridged in tether_status()["devices"]):
+            return True
+        if i + 1 < attempts:
+            time.sleep(pause)
+    return False
 
 
 # ---------------------------------------------------------------------------------------------
@@ -3888,16 +4174,14 @@ def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_p
             + prefs)
 
 
-ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp", " game-udp=off")
+ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp")
 
 
 def route_sig(settings: dict) -> str:
-    """Route Through, Steam-via-WARP and game UDP on the Wi-Fi, as tokens for link_sig (nothing at all
-    for the defaults)."""
+    """Route Through and Steam-via-WARP, as tokens for link_sig (nothing at all for the defaults)."""
     via = settings.get("route_via", "auto")
     return ((f" via={via}" if via in ("warp", "splitnet") else "")
-            + (" steam=warp" if settings.get("steam_via_warp") else "")
-            + (" game-udp=off" if not settings.get("game_udp_wifi", True) else ""))
+            + (" steam=warp" if settings.get("steam_via_warp") else ""))
 
 
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
@@ -4621,14 +4905,21 @@ def wifi_preflight(wifi_dev: str, attempts: int = 3, pause: float = 1.5) -> tupl
     return ok, detail
 
 
-def cmd_start(args: argparse.Namespace) -> int:
+def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
+    """replace (root, from `restart`): a running SplitNet keeps routing until the new one is ready to
+    launch, so the gap with no routing is only the swap itself (about a second), not the checks."""
+    if replace:
+        # Its watcher goes first, so it can't rewrite the config or restart sing-box itself while this
+        # start is checking the links; the old sing-box keeps routing meanwhile.
+        for d in state_dirs():
+            signal_ours(d / "cell-watch.pid", "cell-watch")
     settings = load_settings()
     # WARP in a tunnel mode blocks everything else (even the Wi-Fi check below): move it first.
     note = fix_warp_mode(settings)
     if note:
         append_splitnet_log(note)
         print(c(note, YELLOW))
-    ok, msg, meta = write_and_check_config(settings)
+    ok, msg, meta = write_and_check_config(settings, warp=wait_for_warp(settings))
     if not ok:
         print(c(f"Config check failed: {msg}", RED))
         return 1
@@ -4687,7 +4978,9 @@ def cmd_start(args: argparse.Namespace) -> int:
     )
     warp_start = bool(meta.get("warp"))
     if warp_start:
-        warp_ok, warp_detail = warp_through(int(meta.get("warp_port", WARP_DEFAULT_PORT)), timeout=5)
+        # Retried once: the proxy can still be settling after the network change (see wait_for_warp).
+        warp_ok, warp_detail = retry_once(lambda p: warp_through(p, timeout=5),
+                                          int(meta.get("warp_port", WARP_DEFAULT_PORT)), passed=lambda r: r[0])
         if not warp_ok:
             warp_start = False
             print(c(f"Cloudflare WARP's proxy isn't getting through ({warp_detail}); not using it for now.", YELLOW))
@@ -4713,7 +5006,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             print(c(f"Config check failed: {msg}", RED))
             return 1
 
-    if singbox_pid() is not None:
+    if singbox_pid() is not None and not replace:
         print(c("SplitNet is already running.", YELLOW))
         return 0
 
@@ -4733,9 +5026,21 @@ def cmd_start(args: argparse.Namespace) -> int:
         append_splitnet_log(problem)
         print(c(problem, YELLOW))
     try:
+        # Shared to while SplitNet was off: tethering stops so the phone's hotspot serves the Mac again.
+        if unshare_wifi_from_phone():
+            print(c("Stopped giving the phone the Mac's Wi-Fi. Turn Personal Hotspot back on on the phone.",
+                    YELLOW))
+    except Exception as e:
+        append_splitnet_log(f"Turning Tethered Caching off failed: {e}")
+    try:
         fixed = fix_tether_sharing()
         if fixed:
             print(c(f"Took {', '.join(fixed)} out of Internet Sharing so the phone keeps its own internet.", YELLOW))
+            # The phone's port was the Mac's (shared to it while SplitNet was off): turn its service off
+            # and on so the Mac asks the phone's hotspot for an address again. The watcher adds the
+            # phone's route once it has one.
+            for dev in fixed:
+                bounce_phone_service(dev)
     except Exception as e:
         append_splitnet_log(f"Internet Sharing check failed: {e}")
     updated_rules = refresh_rulesets()
@@ -4770,6 +5075,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             if nextdns_app_status() == "Connected":
                 break
             time.sleep(0.25)
+
+    if replace:
+        # Everything slow is done: swap the old instance out now. The pinned Wi-Fi routes stay (they
+        # are re-checked below); the 0.4 s lets macOS free utun19 for the new sing-box.
+        _stop_internal(keep_pins=True)
+        time.sleep(0.4)
 
     # Trim the log past 5 MB, keeping its last part in splitnet.log.1: deleting it lost the lines just
     # written about why SplitNet stopped or restarted (2026-12-07 19:44).
@@ -5024,10 +5335,36 @@ def _stop_internal(keep_pins: bool = False) -> bool:
     return stopped
 
 
+def share_after_stop(settings: dict) -> None:
+    """Root only: with share_to_phone_when_stopped on, Tethered Caching gives the Wi-Fi to the phone."""
+    wifi_dev = detect_interfaces(settings)[0]
+    try:
+        on = share_wifi_to_phone(wifi_dev)
+    except Exception as e:
+        on = False
+        append_splitnet_log(f"Sharing the Wi-Fi to the phone failed: {e}")
+    if not on:
+        print(c("Tethered Caching didn't start, so the phone gets no Wi-Fi over the cable. Turn it on once in "
+                "System Settings → General → Sharing → Content Caching → Share Internet connection.", YELLOW))
+    elif phone_tethered():
+        print(c("The phone now gets the Mac's Wi-Fi over the cable (Tethered Caching).", GREEN))
+    else:
+        print(c("Tethered Caching is on. On the phone, turn Personal Hotspot off and replug the cable to get the "
+                "Mac's Wi-Fi.", YELLOW))
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    share = bool(settings.get("share_to_phone_when_stopped"))
     pid = singbox_pid()
     if pid is None and not any(p.exists() for p in active_restore_paths()):
         print("SplitNet is already stopped.")
+        # Stopped some other way (before an update, a crash, a restart of the Mac): the phone still
+        # gets the Wi-Fi, unless Tethered Caching is already giving it.
+        if share and not tether_status()["active"]:
+            if not AS_ROOT:
+                require_sudo(["stop"])
+            share_after_stop(settings)
         return 0
     if pid is not None or not AS_ROOT:
         require_sudo(["stop"])
@@ -5036,6 +5373,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
     time.sleep(0.5)
     ok, ip = curl_check(IP_URL, timeout=5)
     print(c("SplitNet stopped.", YELLOW) + (f" Normal Wi-Fi active ({ip})." if ok else f" Check Wi-Fi: {ip}"))
+    if share and AS_ROOT:
+        share_after_stop(settings)
     return 0
 
 
@@ -5506,17 +5845,18 @@ def cmd_status(args: argparse.Namespace) -> int:
                        if r.get("phone_not_5g") else names)
         print(f"  Steam downloads via:   {phone_names.get(r.get('steam'), r.get('steam'))}")
         if r.get("downloads") and "games" in snap["categories"]:
-            dl = dict(phone_names, none=c("nothing: no phone data or WARP (never the campus Wi-Fi)", YELLOW))
+            dl = dict(phone_names, none=c("nothing: waiting for the phone's data (never WARP or the campus Wi-Fi)", YELLOW))
             print(f"  Other game downloads:  {dl.get(r['downloads'], r['downloads'])}"
                   + c("  (launchers, App Store, game patches)", DIM))
         if r.get("engines") and "games" in snap["categories"]:
-            print(f"  Unity & Godot go via:  {phone_names.get(r['engines'], r['engines'])}")
+            eng = dict(phone_names, none=c("nothing: no Proton, WARP or phone data (never the campus Wi-Fi)", YELLOW))
+            print(f"  Unity & Godot go via:  {eng.get(r['engines'], r['engines'])}")
         if r.get("games_online"):
-            online = dict(phone_names, none=c("nothing: no Proton or phone data (never the campus Wi-Fi)", YELLOW))
+            online = dict(phone_names, none=c("nothing: no Proton, WARP or phone data (never the campus Wi-Fi)", YELLOW))
             print(f"  Game services via:     {online.get(r['games_online'], r['games_online'])}")
-            if r["games_online"] == "warp" and r.get("game_udp") == "wifi-out":
-                print(c("  Game UDP (Forza etc.): Wi-Fi: WARP carries TCP only "
-                        "(`splitnet game-udp-wifi off` holds it instead)", CYAN))
+            if r["games_online"] == "warp" and r.get("game_udp") == "hold-out":
+                print(c("  Game UDP (voice, matchmaking): waits for the phone: WARP carries TCP only, "
+                        "and games never use the campus Wi-Fi", YELLOW))
             if "games" in snap["categories"]:
                 found = sorted(find_game_apps())
                 print(f"  Game apps found:       {', '.join(found) if found else 'none'}"
@@ -5875,23 +6215,24 @@ def cmd_steam_via_warp(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_game_udp_wifi(args: argparse.Namespace) -> int:
+def cmd_share_to_phone(args: argparse.Namespace) -> int:
     s = load_settings()
     if args.state is None:
-        print("on" if s["game_udp_wifi"] else "off")
+        print("on" if s["share_to_phone_when_stopped"] else "off")
         return 0
-    s["game_udp_wifi"] = args.state == "on"
+    s["share_to_phone_when_stopped"] = args.state == "on"
     save_settings(s)
-    print(c("Games' UDP (Forza's matchmaking) uses the Wi-Fi while Cloudflare WARP carries their TCP and there is "
-            "no Proton or phone." if s["game_udp_wifi"]
-            else "Games' UDP is held again without Proton or the phone (online play in Forza won't work then).", GREEN)
-          + (" Takes effect within about 15 seconds." if singbox_pid() else ""))
+    print(c("When SplitNet is stopped, the Mac shares its Wi-Fi to the phone over the cable (Tethered Caching; "
+            "turn the phone's Personal Hotspot off); starting SplitNet switches back to the phone's hotspot."
+            if s["share_to_phone_when_stopped"]
+            else "Stopping SplitNet no longer shares the Wi-Fi to the phone.", GREEN))
     return 0
 
 
 ROUTE_VIA_SAYS = {
     "auto": "Routing is automatic again: Proton first, Cloudflare WARP standing in while it isn't connected.",
-    "warp": "Cloudflare WARP now comes first for sign-in, play and everyday traffic (TCP); big downloads keep the phone's 5G. "
+    "warp": "Cloudflare WARP now comes first for sign-in, play and everyday traffic (TCP; with Everyday set to Wi-Fi, "
+            "web traffic stays on the Wi-Fi); big downloads keep the phone's 5G. "
             "UDP and anything WARP can't carry use SplitNet's own routes.",
     "splitnet": "SplitNet only: nothing goes through Cloudflare WARP now (Steam downloads use the phone).",
 }
@@ -6649,9 +6990,9 @@ def main() -> int:
     p_rv.add_argument("mode", nargs="?", choices=list(ROUTE_VIA_CHOICES), help="Leave out to print the current setting")
     p_sw = sub.add_parser("steam-via-warp", help="Send Steam downloads through Cloudflare WARP while it is up (on/off)")
     p_sw.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
-    p_gu = sub.add_parser("game-udp-wifi",
-                          help="Games' UDP (Forza's matchmaking) over the Wi-Fi while WARP is the only link (on/off)")
-    p_gu.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
+    p_sp = sub.add_parser("share-to-phone",
+                          help="Share the Mac's Wi-Fi to the phone over the cable while SplitNet is stopped (on/off)")
+    p_sp.add_argument("state", nargs="?", choices=["on", "off"], help="Leave out to print the current setting")
     p_eth = sub.add_parser("ethernet-hotspot",
                            help="A 4G/5G router on Ethernet for Steam downloads: auto (default), off, or enN")
     p_eth.add_argument("state", nargs="?", help="auto, off or a device (en8); leave out to print it")
@@ -6688,6 +7029,14 @@ def main() -> int:
             require_sudo(["restart"])
         if singbox_pid() is not None:  # the watcher's own restarts log why (supervise_restart)
             append_splitnet_log("Restarting (asked from the menu bar or `splitnet restart`)")
+            # The old routing stays up through start's checks of the phone, Proton and WARP (up to
+            # ~20 s on a struggling phone) and is swapped out just before the new sing-box runs.
+            # Stopping first left nothing routing for that long, and games and Steam reconnecting
+            # meanwhile went straight out over the campus Wi-Fi (2026-12-19).
+            rc = cmd_start(args, replace=True)
+            if rc != 0:
+                _stop_internal()  # failed before the swap: stopped, as a failed restart always left it
+            return rc
         _stop_internal()
         time.sleep(0.4)
         return cmd_start(args)
@@ -6737,8 +7086,8 @@ def main() -> int:
         return cmd_keep_on_wifi(args)
     if cmd == "steam-via-warp":
         return cmd_steam_via_warp(args)
-    if cmd == "game-udp-wifi":
-        return cmd_game_udp_wifi(args)
+    if cmd == "share-to-phone":
+        return cmd_share_to_phone(args)
     if cmd == "route-via":
         return cmd_route_via(args)
     if cmd == "steam-5g-only":
