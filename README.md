@@ -139,14 +139,16 @@ On the Mac, by default (each column is which links are up; the first one that is
 |---|---|---|
 | Steam's game downloads (its content servers), Wine/CrossOver games, and your custom apps | phone or hotspot router only | offline |
 | The rest of Steam and the other game stores and launchers (sign-in, store, community, market, Epic, GOG, itch.io, Battle.net, EA, Ubisoft, Riot, Roblox, Minecraft…) | Proton → WARP → phone | offline |
-| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | Proton → WARP → phone | Wi-Fi |
+| Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | Proton → WARP → phone | offline |
 | Other sites and apps the Wi-Fi blocks | Proton → WARP → phone | Wi-Fi |
-| Everything else, plus LAN, printers, the captive portal, Microsoft's download servers, and GitHub (app updates such as Bridgeplay's) | Wi-Fi | Wi-Fi |
+| GitHub when a game, launcher, Wine runner or engine fetches it (mods, runtimes, export templates) | phone or hotspot router only | offline |
+| Everything else, plus LAN, printers, the captive portal, Microsoft's download servers, and GitHub for other apps (app updates such as Bridgeplay's) | Wi-Fi | Wi-Fi |
 
 With `"proton_scope": "all"` (`splitnet set general proton`), everything else goes Proton → WARP →
 Wi-Fi as well. Lookups always go to NextDNS, encrypted, whatever link the traffic takes. WARP is
 used only in its *Local proxy* mode, and only for TCP: UDP takes the route it would have without
-WARP. If WARP stops getting through (or the network blocks it), SplitNet notices within about 20
+WARP. Game traffic of any kind (servers, sign-in, voice, matchmaking, engines, downloads) never
+takes the bare campus Wi-Fi: with WARP as the only link, games' UDP waits for the phone. If WARP stops getting through (or the network blocks it), SplitNet notices within about 20
 seconds and goes on to the next link. Windows and Linux have no WARP, and keep all of Steam and
 the game stores on the phone (see [What each version can do](#what-each-version-can-do)).
 
@@ -159,10 +161,18 @@ config, and then SplitNet restarts, which drops open connections once.
 A phone plugged in while a Steam download fills it is still counted as working: SplitNet checks that
 connections open through it, not just that a page loads in a few seconds. SplitNet checks this every
 15 seconds or so. When two checks in a row fail, the phone's mobile data has really stopped (no
-signal, or the plan's limit): `splitnet status` and the menu bar say so, blocked sites and engines
-move to Proton or the Wi-Fi, and Steam stays on the phone and waits. Two good checks bring the
+signal, or the plan's limit): `splitnet status` and the menu bar say so, blocked sites move to
+Proton, WARP or the Wi-Fi, engines to Proton or WARP (else they wait), and Steam stays on the phone
+and waits. Two good checks bring the
 rest back, and Steam's download carries on: SplitNet closes the connections Steam had left hanging
-on the dead link, so it reconnects by itself instead of needing a restart.
+on the dead link, so it reconnects by itself instead of needing a restart. Only downloads are closed
+for going quiet; a game's own connection over the phone is closed only when it gets no reply at all,
+so a game that has loaded and sits idle isn't dropped.
+
+`splitnet restart` (and Restart in the menu bar) keeps the running SplitNet routing while the new one
+checks the phone, Proton and WARP, and swaps it out only once those checks are done, so there is
+about a second with nothing routing rather than up to 20. Stopping SplitNet (`splitnet stop`) puts
+everything, games included, back on the plain Wi-Fi.
 
 Some addresses always stay on Wi-Fi, outside the tunnel, so they survive SplitNet starting, stopping
 and switching: Anthropic's API (`160.79.104.0/23`, so Claude sessions don't drop), plus anything you
@@ -219,6 +229,36 @@ starts, and checks again every 10 seconds. `splitnet fix-tether` does the same b
 Sharing to other devices (for example a Raspberry Pi over Ethernet) is left alone. macOS forwards
 their traffic itself, outside SplitNet's tunnel, so it always leaves over the Mac's Wi-Fi and never
 uses the phone or Proton.
+
+### The Mac's Wi-Fi for the phone while SplitNet is off
+
+With `splitnet share-to-phone on`, `splitnet stop` gives the phone the Mac's Wi-Fi over the cable,
+and `splitnet start` takes it back so the phone's hotspot serves the Mac again. On the phone, turn
+**Personal Hotspot off** after stopping and back **on** after starting. SplitNet can't switch it.
+
+This uses **Tethered Caching** (System Settings → General → Sharing → Content Caching → Share
+Internet connection), not Internet Sharing. Fixed on 2026-12-19, when Internet Sharing failed and the
+phone got nothing:
+
+- With Personal Hotspot on, macOS rejects the phone's port as *ineligible interface (Hotspot)*.
+  With the hotspot off, the phone's cable link is a different, hidden port (an NCM port, en10 here,
+  not the hotspot's en7).
+- Tethered Caching bridges that port and serves the phone DHCP and NAT from the Wi-Fi. Apple
+  documents Ethernet as the uplink, but the Wi-Fi works.
+- It needs Content Caching on. SplitNet turns it on if it was off. Before tethering starts it limits
+  Content Caching to the tethered subnet (`LocalSubnetsOnly` off, `ListenRangesOnly` on, `ListenRanges`
+  192.168.234.1–254; Apple ignores `ListenRanges` while `LocalSubnetsOnly` is on, so all three are
+  needed), so devices on the campus Wi-Fi can't pull Apple downloads through the Mac. If
+  `AssetCacheManagerUtil settings` doesn't show the limit, tethering stays off. At `splitnet start`
+  those three settings go back to what they were, and Content Caching is turned off only if SplitNet
+  turned it on.
+- Internet Sharing must not list the phone's ports at the same time. The two fought over the bridge
+  (*sharing service failed over*, *resource busy*) and the phone's link kept dropping. SplitNet takes
+  every phone port out of Internet Sharing first, including the hidden one, which it finds in the I/O
+  registry under the iPhone. Other shared ports stay.
+- By hand: `sudo AssetCacheManagerUtil activate` then `sudo AssetCacheTetheratorUtil enable`
+  (`disable` to undo). `AssetCacheTetheratorUtil status` lists the phone as *bridged* once it works.
+  It prints to stderr.
 
 ## Phones and computers
 
