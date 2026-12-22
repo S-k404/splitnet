@@ -1409,9 +1409,15 @@ class FakeContentCache:
     loaded from the preferences when it was activated or told to reload them. With loads_limits=False the
     cache never takes the limits up (what Apple's docs say happens when LocalSubnetsOnly stays true)."""
 
-    def __init__(self, prefs=None, active=False, tethering=False, loads_limits=True, readable=True, tether_text=None):
+    def __init__(self, prefs=None, active=False, tethering=False, loads_limits=True, readable=True, tether_text=None,
+                 fw_state=None, fw_blocked=False, fw_ignores_block=False, fw_query_fails=False):
         self.prefs = dict({"Activated": active, "AllowTetheredCaching": True} if prefs is None else prefs)
         self.active, self.tethering, self.loads_limits, self.readable = active, tethering, loads_limits, readable
+        # The Application Firewall: fw_state is `--getglobalstate`'s State (None: the command fails),
+        # fw_blocked whether AssetCache is blocked in it; fw_ignores_block makes --blockapp do nothing and
+        # fw_query_fails makes --getappblocked fail.
+        self.fw_state, self.fw_blocked = fw_state, fw_blocked
+        self.fw_ignores_block, self.fw_query_fails = fw_ignores_block, fw_query_fails
         self.tether_text = tether_text or ("Tetherator status:\n    Active: true\n    Device Roster: (1)\n"
                                            "        iPhone, serial number X1, location 0x1, paired, bridged, "
                                            "checked in (1 attempts, not pending)\n")
@@ -1462,6 +1468,24 @@ class FakeContentCache:
                 return done(err=self.tether_text if self.tethering else
                             "Tetherator status:\n    Active: false\n    Device Roster: (none)\n")
             self.tethering = cmd[1] == "enable"
+            return done()
+        if cmd[0] == sn.FW_UTIL:
+            if self.fw_state is None:
+                return done(rc=1)
+            if cmd[1] == "--getglobalstate":
+                label = "enabled" if self.fw_state in (1, 2) else "disabled"
+                return done(out=f"Firewall is {label}. (State = {self.fw_state})\n")
+            if cmd[1] == "--blockapp":
+                self.fw_blocked = self.fw_blocked or not self.fw_ignores_block
+                return done()
+            if cmd[1] == "--unblockapp":
+                self.fw_blocked = False
+                return done()
+            if cmd[1] == "--getappblocked":
+                if self.fw_query_fails:
+                    return done(err="socketfilterfw: error\n", rc=1)
+                state = "blocked" if self.fw_blocked else "permitted"
+                return done(out=f"Incoming connection to {cmd[2]} is {state}.\n")
             return done()
         return done()
 
@@ -1520,11 +1544,12 @@ class TetherSharing(Sandbox):
         plist = self.tmp / "nat.plist"
         with open(plist, "wb") as f:
             plistlib.dump({"NAT": nat or {}}, f)
-        for left_over in ("content-cache-by-splitnet", "content-cache-limits.json"):
+        for left_over in ("content-cache-by-splitnet", "content-cache-limits.json", "content-cache-firewall-by-splitnet"):
             (self.tmp / left_over).unlink(missing_ok=True)
         with mock.patch.multiple(sn, NAT_PLIST=plist, run=cache.run,
                                  CACHE_BY_SPLITNET=self.tmp / "content-cache-by-splitnet",
                                  CACHE_LIMIT_SAVED=self.tmp / "content-cache-limits.json",
+                                 CACHE_FW_BY_SPLITNET=self.tmp / "content-cache-firewall-by-splitnet",
                                  hardware_ports=lambda: [("Wi-Fi", "en0"), ("iPhone USB", "en7")],
                                  apple_phone_usb_ports=lambda: ["en10"]), \
                 mock.patch.object(sn.os, "geteuid", return_value=0), mock.patch.object(sn.os, "chown"), \
@@ -1650,6 +1675,120 @@ class TetherSharing(Sandbox):
             self.assertFalse(sn.unshare_wifi_from_phone())
             self.assertFalse(sn.limit_content_cache())
             self.assertFalse(sn.restore_content_cache_limits())
+            self.assertFalse(sn.block_content_cache_firewall())
+            self.assertFalse(sn.restore_content_cache_firewall())
+
+    def test_reverted_limit_falls_back_to_blocking_assetcache_in_firewall(self):
+        # macOS 27.3 reverts LocalSubnetsOnly/ListenRanges on reloadSettings/activate; blocking AssetCache
+        # in the enabled Application Firewall keeps campus Wi-Fi off it so Tethered Caching can run.
+        cache = FakeContentCache(self.OWNER_PREFS, active=True, loads_limits=False, fw_state=1, fw_blocked=False)
+        on, _, _ = self.share(cache, {})
+        self.assertTrue(on)
+        self.assertTrue(cache.fw_blocked)
+        self.assertEqual(cache.limit_prefs(), {"LocalSubnetsOnly": True, "ListenRangesOnly": None, "ListenRanges": None})
+        block_at = cache.ran.index([sn.FW_UTIL, "--blockapp", sn.ASSET_CACHE_BIN])
+        enable_at = cache.ran.index([sn.TETHER_UTIL, "enable"])
+        self.assertLess(block_at, enable_at)
+
+    def test_reverted_limit_with_firewall_off_still_fails_closed(self):
+        cache = FakeContentCache({"AllowTetheredCaching": True}, active=False, loads_limits=False, fw_state=0)
+        on, _, marker = self.share(cache, {})
+        self.assertFalse(on)
+        self.assertNotIn([sn.TETHER_UTIL, "enable"], cache.ran)
+        self.assertFalse(cache.active)
+        self.assertFalse(marker)
+
+    def test_honored_limit_does_not_touch_firewall(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=True, loads_limits=True, fw_state=1)
+        with self.as_root(cache):
+            self.assertTrue(sn.share_wifi_to_phone("en0"))
+            self.assertTrue(sn.unshare_wifi_from_phone())
+        self.assertFalse([c for c in cache.ran if c[0] == sn.FW_UTIL])
+
+    FW_ON = "Firewall is enabled. (State = 1)\n"  # as `socketfilterfw --getglobalstate` prints it (macOS 27.3)
+    FW_BLOCKED = "Incoming connection to /usr/libexec/AssetCache/AssetCache is blocked.\n"  # --getappblocked
+
+    def firewall_says(self, state_out, app_out, state_rc=0, app_rc=0):
+        def fake(cmd, **kw):
+            if cmd[1] == "--getglobalstate":
+                return subprocess.CompletedProcess(cmd, state_rc, state_out, "")
+            return subprocess.CompletedProcess(cmd, app_rc, app_out, "")
+        return mock.patch.object(sn, "run", side_effect=fake)
+
+    def test_firewall_regexes_read_the_real_socketfilterfw_output(self):
+        permitted = "Incoming connection to /usr/libexec/AssetCache/AssetCache is permitted.\n"
+        for state, app, enabled, blocked in (
+                (self.FW_ON, self.FW_BLOCKED, True, True),
+                ("Firewall is set to block all incoming connections. (State = 2)\n", self.FW_BLOCKED, True, True),
+                (self.FW_ON, permitted, True, False),
+                (self.FW_ON, permitted.replace("permitted", "not blocked"), True, False),
+                (self.FW_ON, "", True, False),
+                ("Firewall is disabled. (State = 0)\n", self.FW_BLOCKED, False, False),
+                ("", self.FW_BLOCKED, False, False)):
+            with self.firewall_says(state, app):
+                self.assertEqual((sn.firewall_enabled(), sn.content_cache_firewall_blocked()), (enabled, blocked),
+                                 (state, app))
+
+    def test_failing_firewall_commands_count_as_not_blocked(self):
+        with self.firewall_says(self.FW_ON, self.FW_BLOCKED, state_rc=1):
+            self.assertEqual((sn.firewall_enabled(), sn.content_cache_firewall_blocked()), (False, False))
+        with self.firewall_says(self.FW_ON, self.FW_BLOCKED, app_rc=1):
+            self.assertEqual((sn.firewall_enabled(), sn.content_cache_firewall_blocked()), (True, False))
+
+    def test_reverted_limit_with_firewall_off_blocks_nothing_and_cleans_up(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=False, loads_limits=False, fw_state=0)
+        on, _, marker = self.share(cache, {})
+        self.assertFalse(on)
+        self.assertEqual((cache.active, marker), (False, False))  # SplitNet's own activation is undone
+        self.assertEqual(cache.limit_prefs(), {"LocalSubnetsOnly": True, "ListenRangesOnly": None, "ListenRanges": None})
+        self.assertFalse([c for c in cache.ran if c[:1] == [sn.FW_UTIL] and c[1] != "--getglobalstate"])
+        self.assertFalse((self.tmp / "content-cache-firewall-by-splitnet").exists())
+
+    def test_reverted_limit_with_a_block_that_does_not_take_keeps_tethering_off(self):
+        for cache in (FakeContentCache(self.OWNER_PREFS, active=False, loads_limits=False, fw_state=1,
+                                       fw_ignores_block=True),
+                      FakeContentCache(self.OWNER_PREFS, active=False, loads_limits=False, fw_state=1,
+                                       fw_query_fails=True)):
+            on, _, marker = self.share(cache, {})
+            self.assertFalse(on)
+            self.assertNotIn([sn.TETHER_UTIL, "enable"], cache.ran)
+            self.assertEqual((cache.active, marker, cache.fw_blocked), (False, False, False))
+            self.assertIn([sn.FW_UTIL, "--unblockapp", sn.ASSET_CACHE_BIN], cache.ran)  # what it tried is undone
+            self.assertFalse((self.tmp / "content-cache-firewall-by-splitnet").exists())
+
+    def test_reverted_limit_with_an_unreadable_firewall_keeps_tethering_off(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=True, loads_limits=False, fw_state=None)
+        on, _, _ = self.share(cache, {})
+        self.assertFalse(on)
+        self.assertNotIn([sn.TETHER_UTIL, "enable"], cache.ran)
+        self.assertFalse([c for c in cache.ran if c[:2] in ([sn.FW_UTIL, "--blockapp"], [sn.FW_UTIL, "--add"])])
+
+    def test_firewall_block_needs_root(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=True, loads_limits=False, fw_state=1)
+        with mock.patch.object(sn, "run", side_effect=cache.run), mock.patch.object(sn.os, "geteuid", return_value=501):
+            self.assertFalse(sn.block_content_cache_firewall())
+            self.assertFalse(sn.restore_content_cache_firewall())
+        self.assertEqual(cache.ran, [])
+
+    def test_start_lets_assetcache_through_the_firewall_again_when_splitnet_blocked_it(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=False, loads_limits=False, fw_state=1)
+        with self.as_root(cache):
+            self.assertTrue(sn.share_wifi_to_phone("en0"))
+            self.assertTrue(cache.fw_blocked and sn.CACHE_FW_BY_SPLITNET.exists())
+            self.assertTrue(sn.unshare_wifi_from_phone())
+            self.assertFalse(sn.unshare_wifi_from_phone())  # nothing left to undo
+            self.assertFalse(sn.CACHE_FW_BY_SPLITNET.exists())
+        self.assertEqual((cache.fw_blocked, cache.tethering, cache.active), (False, False, False))
+        self.assertEqual(cache.limit_prefs(), {"LocalSubnetsOnly": True, "ListenRangesOnly": None, "ListenRanges": None})
+
+    def test_a_firewall_block_the_owner_made_is_left_alone(self):
+        cache = FakeContentCache(self.OWNER_PREFS, active=True, loads_limits=False, fw_state=1, fw_blocked=True)
+        with self.as_root(cache):
+            self.assertTrue(sn.share_wifi_to_phone("en0"))
+            self.assertFalse(sn.CACHE_FW_BY_SPLITNET.exists())
+            self.assertTrue(sn.unshare_wifi_from_phone())
+        self.assertTrue(cache.fw_blocked)
+        self.assertFalse([c for c in cache.ran if c[:1] == [sn.FW_UTIL] and c[1] in ("--add", "--blockapp", "--unblockapp")])
 
     def test_start_turns_tethering_off_and_the_cache_only_if_splitnet_turned_it_on(self):
         for by_splitnet in (True, False):

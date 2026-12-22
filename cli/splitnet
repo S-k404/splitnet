@@ -3451,6 +3451,9 @@ def fix_tether_sharing() -> list[str]:
 TETHER_UTIL = "/usr/bin/AssetCacheTetheratorUtil"
 CACHE_UTIL = "/usr/bin/AssetCacheManagerUtil"
 CACHE_PREFS = "/Library/Preferences/com.apple.AssetCache.plist"
+FW_UTIL = "/usr/libexec/ApplicationFirewall/socketfilterfw"
+ASSET_CACHE_BIN = "/usr/libexec/AssetCache/AssetCache"
+CACHE_FW_BY_SPLITNET = HELPER_STATE_DIR / "content-cache-firewall-by-splitnet"  # SplitNet blocked AssetCache in the firewall
 TETHER_RANGE = ("192.168.234.1", "192.168.234.254")  # the subnet Tethered Caching hands its devices
 CACHE_BY_SPLITNET = HELPER_STATE_DIR / "content-cache-by-splitnet"  # SplitNet turned the cache on
 # Content Caching's own "who may use me" settings. By default (LocalSubnetsOnly) it serves every device on
@@ -3590,14 +3593,65 @@ def restore_content_cache_limits() -> bool:
     return True
 
 
+def firewall_enabled() -> bool:
+    """Whether the macOS Application Firewall is on (`--getglobalstate` says "(State = 1)", or 2 when it
+    blocks everything incoming). Anything else, including a command that fails, counts as off."""
+    g = run([FW_UTIL, "--getglobalstate"], timeout=10)
+    return g.returncode == 0 and bool(re.search(r"\(State\s*=\s*[12]\)", g.stdout + g.stderr))
+
+
+def content_cache_firewall_blocked() -> bool:
+    """Whether the macOS Application Firewall is enabled and blocks incoming connections to AssetCache
+    (`--getappblocked` prints "Incoming connection to <path> is blocked." or "... is permitted.").
+    False when the firewall is off or either command fails."""
+    if not firewall_enabled():
+        return False
+    a = run([FW_UTIL, "--getappblocked", ASSET_CACHE_BIN], timeout=10)
+    return a.returncode == 0 and bool(re.search(r"\bis blocked\.?\s*$", a.stdout + a.stderr, re.M))
+
+
+def block_content_cache_firewall() -> bool:
+    """Root only. Fallback for macOS 27.3+, where AssetCache reverts LocalSubnetsOnly/ListenRanges on
+    reloadSettings/activate: block incoming connections to AssetCache in the macOS Application Firewall
+    so campus Wi-Fi clients can't pull downloads through it while Tethered Caching shares the Wi-Fi.
+    Returns whether AssetCache is now confirmed blocked in an enabled firewall. A block that was already
+    there is the owner's: it is left alone and never undone. One made here is noted in CACHE_FW_BY_SPLITNET
+    (before it is made, so a crash can't lose it) for restore_content_cache_firewall."""
+    if os.geteuid() != 0:
+        return False
+    if content_cache_firewall_blocked():
+        return True
+    if not firewall_enabled():
+        return False
+    try:
+        CACHE_FW_BY_SPLITNET.touch()
+    except OSError:
+        return False  # a block that can't be undone later isn't made
+    run([FW_UTIL, "--add", ASSET_CACHE_BIN], timeout=10)
+    run([FW_UTIL, "--blockapp", ASSET_CACHE_BIN], timeout=10)
+    return content_cache_firewall_blocked()
+
+
+def restore_content_cache_firewall() -> bool:
+    """Root only. Lets AssetCache through the Application Firewall again, but only when SplitNet blocked
+    it (CACHE_FW_BY_SPLITNET). Returns whether there was anything to undo."""
+    if os.geteuid() != 0 or not CACHE_FW_BY_SPLITNET.exists():
+        return False
+    run([FW_UTIL, "--unblockapp", ASSET_CACHE_BIN], timeout=10)
+    CACHE_FW_BY_SPLITNET.unlink(missing_ok=True)
+    return True
+
+
 def share_wifi_to_phone(wifi_dev: str) -> bool:
     """Root only. Gives the phone the Mac's internet over the cable with Tethered Caching. Content
-    Caching (which it needs) is limited to the tethered subnet first, and tethering stays off if the
-    cache doesn't confirm the limit: other devices on the campus Wi-Fi must not pull Apple downloads
-    through this Mac. Returns whether tethering is on."""
+    Caching (which it needs) is limited to the tethered subnet first, falling back to blocking
+    incoming connections to AssetCache in the macOS Application Firewall when macOS ignores/reverts
+    the plist limits (seen on macOS 27.3). Tethering stays off if neither protection is confirmed.
+    Returns whether tethering is on."""
     if os.geteuid() != 0:
         return False
     unshare_phone_ports()
+    fw_blocked = False
     limited = limit_content_cache()
     if limited:
         if not content_cache_active():
@@ -3609,24 +3663,38 @@ def share_wifi_to_phone(wifi_dev: str) -> bool:
         else:
             run([CACHE_UTIL, "reloadSettings"], timeout=30)
         limited = content_cache_limited()
-    if not limited:
+        if not limited:
+            # macOS 27.3 reverts LocalSubnetsOnly/ListenRanges on reloadSettings/activate: the limits are
+            # of no use, so put them back and block AssetCache in the Application Firewall instead.
+            restore_content_cache_limits()
+            fw_blocked = block_content_cache_firewall()
+            if fw_blocked and not content_cache_active():
+                run([CACHE_UTIL, "activate"], timeout=30)
+                try:
+                    CACHE_BY_SPLITNET.touch()
+                except OSError:
+                    pass
+    if not limited and not fw_blocked:
         restore_content_cache_limits()
+        restore_content_cache_firewall()
         if CACHE_BY_SPLITNET.exists():
             run([CACHE_UTIL, "deactivate"], timeout=30)
             CACHE_BY_SPLITNET.unlink(missing_ok=True)
-        append_splitnet_log("SplitNet is off: Content Caching could not be limited to the phone's subnet, "
-                            "so Tethered Caching was not turned on (it would serve the campus Wi-Fi)")
+        append_splitnet_log("SplitNet is off: Content Caching could not be limited to the phone's subnet "
+                            "or blocked by the macOS firewall, so Tethered Caching was not turned on "
+                            "(it would serve the campus Wi-Fi)")
         return False
     run([TETHER_UTIL, "enable"], timeout=30)
     on = tether_status()["active"]
+    via = "" if limited else " (subnet limit reverted by macOS; AssetCache blocked by firewall)"
     append_splitnet_log(f"SplitNet is off: Tethered Caching {'now gives' if on else 'did not start giving'} "
-                        f"the Wi-Fi ({wifi_dev}) to the phone over the cable")
+                        f"the Wi-Fi ({wifi_dev}) to the phone over the cable{via}")
     return on
 
 
 def unshare_wifi_from_phone() -> bool:
-    """Root only. Turns Tethered Caching off, puts Content Caching's settings back and turns it off if
-    SplitNet turned it on, so the phone's own hotspot can serve the Mac again. Returns whether tethering
+    """Root only. Turns Tethered Caching off, puts Content Caching's settings back (and AssetCache's
+    firewall block, if SplitNet made it) and turns it off if SplitNet turned it on, so the phone's own hotspot can serve the Mac again. Returns whether tethering
     was on."""
     if os.geteuid() != 0:
         return False
@@ -3634,6 +3702,7 @@ def unshare_wifi_from_phone() -> bool:
     if was_on:
         run([TETHER_UTIL, "disable"], timeout=30)
     restored = restore_content_cache_limits()
+    restored = restore_content_cache_firewall() or restored
     if CACHE_BY_SPLITNET.exists():
         run([CACHE_UTIL, "deactivate"], timeout=30)
         CACHE_BY_SPLITNET.unlink(missing_ok=True)
