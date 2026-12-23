@@ -142,6 +142,11 @@ GAME_APP_DOWNLOAD_HOST_REGEX = [
     r"(?:^|[.-])(?:cdn|hotupdate|hot-update|upres|patch|patches|download|downloads|dl|oss-resource|"
     r"resource|resources|res|assets|asset|bundle|bundles|update|updates)(?:[0-9]*)(?:[.-]|$)",
 ]
+# Servers a game asks for its version at launch, though their names look like download servers. Held
+# with the downloads while the phone is away, Reverse: 1999 stops at "Failed to obtain version
+# information! Unable to complete SSL connection" (2026-12-23), so they go the game-services way.
+# Its patch files come from upres-hw.sl916.com, which stays on the phone.
+GAME_VERSION_HOSTS = ["hotupdate-hw.sl916.com", "hotupdate-bak-hw.sl916.com"]
 
 # Steam interactive services (Store, Community, API, login/CM, Chat, Cloud saves, trailers, broadcasts):
 # routed via game-via (Proton priority #1, cellular fallback, never campus Wi-Fi).
@@ -1310,7 +1315,8 @@ def learn_game_domains(conns: list[dict], games: dict[str, str], db: dict, now: 
 
 def is_game_download(host: str, domains) -> bool:
     host = (host or "").lower().strip(".")
-    return (any(host == d or host.endswith("." + d) for d in domains)
+    return (host not in GAME_VERSION_HOSTS
+            and any(host == d or host.endswith("." + d) for d in domains)
             and any(re.search(rx, host) for rx in GAME_APP_DOWNLOAD_HOST_REGEX))
 
 
@@ -2243,6 +2249,7 @@ def build_config(
         route_rules.append({"process_path_regex": game_paths, "outbound": "game-via"})
     if game_cats:
         route_rules += [
+            {"domain": GAME_VERSION_HOSTS, "outbound": "game-via"},
             {"type": "logical", "mode": "and",
              "rules": [{"rule_set": ["game-apps"]}, {"domain_regex": GAME_APP_DOWNLOAD_HOST_REGEX}],
              "outbound": "downloads-via"},

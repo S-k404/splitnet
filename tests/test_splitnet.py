@@ -1013,6 +1013,13 @@ class BuildConfig(Sandbox):
         self.assertEqual(rules[dl + 1]["rules"][0], {"rule_set": ["game-domains"]})
         self.assertEqual(rules[dl + 1]["outbound"], "downloads-via")
         self.assertEqual(rules[dl + 2], {"rule_set": ["game-apps"], "outbound": "game-via"})
+        # Version checks go the game-services way, ahead of the download rules: they must work
+        # without the phone.
+        self.assertEqual(rules[dl - 1], {"domain": sn.GAME_VERSION_HOSTS, "outbound": "game-via"})
+        self.assertIn("hotupdate-hw.sl916.com", sn.GAME_VERSION_HOSTS)
+        self.assertNotIn("upres-hw.sl916.com", sn.GAME_VERSION_HOSTS)
+        sel = sn.plan_selectors(settings(), False, None, "wifi", warp=True)
+        self.assertEqual((sel["game-via"], sel["downloads-via"]), ("warp-out", "hold-out"))
         hosts = rules[dl]["rules"][1]["domain_regex"]
         for host, big in [("igame-cdn-first.farlightgames.com", True), ("oss-resource.farlightgames.com", True),
                           ("hotupdate-hw.sl916.com", True), ("upres-hw.sl916.com", True),
@@ -1045,6 +1052,7 @@ class BuildConfig(Sandbox):
         self.assertEqual(sorted(sn.learn_game_domains(conns, games, db, 1000.0)), ["aihelp.net.in", "sl916.com"])
         self.assertEqual(sn.learn_game_domains(conns, games, db, 1001.0), [])
         self.assertTrue(sn.is_game_download("upres-hw.sl916.com", db))
+        self.assertFalse(sn.is_game_download("hotupdate-hw.sl916.com", db))
         self.assertFalse(sn.is_game_download("account-en.sl916.com", db))
         self.assertFalse(sn.is_game_download("cdn.example.com", db))
         # A shared cloud (AFK Journey's Alibaba storage) is learned as the exact host only.

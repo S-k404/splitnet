@@ -399,7 +399,8 @@ the Wi-Fi is on that same hotspot). `splitnet ethernet-hotspot en8` names the ad
   `~/Applications`. Their traffic goes the game-services way. An iPhone game runs from a temporary
   copy, not from `/Applications`, so the rule matches the app inside its `Wrapper`. Patch and asset
   servers (host names with `cdn`, `hotupdate`, `patch`, `download`, `res`, `assets` and so on) go the
-  downloads way. A game installed later is picked up within 20 seconds without a restart: the
+  downloads way, except the servers a game only asks for its version (`GAME_VERSION_HOSTS`, Reverse: 1999's
+  `hotupdate-hw`): those go the game-services way, so the game starts without the phone. A game installed later is picked up within 20 seconds without a restart: the
   watcher rewrites `game-apps.json` and sing-box reloads it. `splitnet status` lists the games found
   (*Game apps found*), and the menu bar shows *Downloads* and *Games & sign-in* with the link each
   uses (*5G* or *WARP · Wi-Fi*).
