@@ -400,7 +400,13 @@ the Wi-Fi is on that same hotspot). `splitnet ethernet-hotspot en8` names the ad
   copy, not from `/Applications`, so the rule matches the app inside its `Wrapper`. Patch and asset
   servers (host names with `cdn`, `hotupdate`, `patch`, `download`, `res`, `assets` and so on) go the
   downloads way, except the servers a game only asks for its version (`GAME_VERSION_HOSTS`, Reverse: 1999's
-  `hotupdate-hw`): those go the game-services way, so the game starts without the phone. A game installed later is picked up within 20 seconds without a restart: the
+  `hotupdate-hw`): those go the game-services way, so the game starts without the phone. NIKKE runs in an Android emulator, where
+  SplitNet can't tell apps apart, so it goes by server name. Its sign-in and play (`GAME_ACCOUNT_DOMAINS`) stay on
+  the Wi-Fi until that network blocks them three times in a row; then they go the game-services way there. Each
+  network keeps its own verdict, and a blocked one is tried again every 15 minutes while the game runs. Its
+  downloads come from the server it asks for its version (`GAME_PATCH_DOMAINS`): with the phone or an Ethernet
+  hotspot they use that; without one, the first 30 MB go the sign-in's way so the game starts, and anything bigger
+  waits for the phone. A game installed later is picked up within 20 seconds without a restart: the
   watcher rewrites `game-apps.json` and sing-box reloads it. `splitnet status` lists the games found
   (*Game apps found*), and the menu bar shows *Downloads* and *Games & sign-in* with the link each
   uses (*5G* or *WARP · Wi-Fi*).

@@ -1003,6 +1003,31 @@ class BuildConfig(Sandbox):
                 self.assertEqual(sel["steam-via"], "cellular-out" if cell else "hold-out", (cell, via))
                 self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "hold-out", (cell, via))
 
+    def test_nikke_signs_in_on_the_wifi_until_blocked_and_downloads_on_the_phone_only(self):
+        # Kept on Wi-Fi by an older setting: the game rules still win.
+        cfg, _ = self.build(False, False, wifi_domain_suffixes=["nikke-kr.com", "intlgame.com"])
+
+        def first(host):
+            return next(r["outbound"] for r in main_rules(cfg) if any(
+                host == d or host.endswith("." + d) for d in r.get("domain_suffix", [])))
+        self.assertEqual(first("cloud.nikke-kr.com"), "game-patch-via")
+        for host in ("aws-na.intlgame.com", "li-sg.intlgame.com", "pass.levelinfinite.com",
+                     "global-lobby.nikke-kr.com"):
+            self.assertEqual(first(host), "game-auth-via", host)
+        for blocked, cell, warp, auth in ((False, False, True, "wifi-out"), (False, True, True, "wifi-out"),
+                                          (True, False, True, "warp-out"), (True, True, False, "cellular-out"),
+                                          (True, False, False, "wifi-out")):
+            with mock.patch.object(sn, "game_auth_blocked", return_value=blocked):
+                sel = sn.plan_selectors(settings(proton_scope="blocked"), cell, None, "wifi", warp=warp)
+                self.assertEqual(" gameauth=blocked" in sn.route_sig(settings()), blocked)
+            self.assertEqual(sel["game-auth-via"], auth, (blocked, cell, warp))
+            self.assertEqual(sel["downloads-via"], "cellular-out" if cell else "hold-out")
+            self.assertEqual(sel["game-patch-via"], "cellular-out" if cell else auth)
+            with mock.patch.object(sn, "game_patch_bulk", return_value=True):
+                sel = sn.plan_selectors(settings(proton_scope="blocked"), cell, None, "wifi", warp=warp)
+                self.assertIn(" gamepatch=bulk", sn.route_sig(settings()))
+            self.assertEqual(sel["game-patch-via"], "cellular-out" if cell else "hold-out")
+
     def test_big_game_downloads_use_only_the_phone_never_warp_or_the_wifi(self):
         self.make_app("AFKJourney.app", ios_genre=6014, inner="AFKJourney.app")
         cfg, meta = self.build(True, False, route_via="warp")
@@ -2205,6 +2230,9 @@ class WifiOutage(unittest.TestCase):
             "append_splitnet_log": lambda m: logs.append(m) if logs is not None else None,
             "LogTail": lambda: mock.Mock(read=lambda: b""),
             "ResolverWatch": lambda: mock.Mock(stuck=lambda: False),
+            # Never the real ones: a thread and probes that would reach the live SplitNet.
+            "GamePatchGuard": lambda port: mock.Mock(),
+            "GameAuthWatch": lambda: mock.Mock(),
             # A pass's "feed" is what the live log reader reports on that pass only.
             "PhoneNetFeed": lambda: mock.Mock(poll=lambda: state.pop("feed", None), close=lambda: None),
         }
@@ -3182,6 +3210,116 @@ class PrivateFiles(unittest.TestCase):
 
 
 @unittest.skipUnless(SING_BOX, "sing-box not installed")
+class GameSignInWatch(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        d = Path(self.dir.name)
+        self.log, self.state = d / "log", d / "state.json"
+        self.log.write_text("")
+        self.net, self.answers, self.control, self.t = "10.2.0.1", "open", "open", 1000.0
+        probe = lambda host, ip, dev, *a: self.control if ip == "1.1.1.1" else self.answers
+        for name, new in (("LOG_PATH", self.log), ("GAME_AUTH_STATE", self.state), ("tls_probe", probe),
+                          ("wifi_gateway", lambda dev: self.net), ("append_splitnet_log", lambda m: None)):
+            p = mock.patch.object(sn, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.w = sn.GameAuthWatch()
+
+    def go(self, answers, passes=1, ask="aws-na.intlgame.com"):
+        self.answers = answers
+        for _ in range(passes):
+            if ask:
+                with open(self.log, "a") as f:
+                    f.write(f"INFO dns: cached A {ask}. 293 IN A 192.0.2.1\n")
+            self.w.step("en0", now=self.t)
+            self.t += 10
+        return sn.game_auth_blocked()
+
+    def test_only_several_blocks_in_a_row_move_it(self):
+        self.assertFalse(self.go("reset", 2))
+        self.assertFalse(self.go("open"))
+        self.t += 200
+        self.assertFalse(self.go("sophos", 2))
+        self.assertTrue(self.go("sophos"))
+
+    def test_silence_counts_only_while_the_internet_works(self):
+        self.control = "error"
+        self.assertFalse(self.go("error", 6))
+        self.control = "open"
+        self.assertTrue(self.go("error", 3))
+
+    def test_each_network_keeps_its_own_verdict(self):
+        self.assertTrue(self.go("reset", 3))
+        self.net = "192.168.1.1"
+        self.assertFalse(self.go("open"))
+        self.net = "10.2.0.1"
+        self.assertTrue(self.go("reset"))
+        self.w = sn.GameAuthWatch()  # a restart remembers it too
+        self.assertTrue(self.go("reset"))
+
+    def test_comes_back_when_the_network_stops_blocking(self):
+        self.assertTrue(self.go("reset", 3))
+        self.assertTrue(self.go("open", 5))  # not before the recheck is due
+        self.t += 900
+        self.assertTrue(self.go("open"))
+        self.assertFalse(self.go("open"))
+
+    def test_no_probes_unless_a_game_asks(self):
+        self.assertFalse(self.go("reset", 6, ask=None))
+        self.assertFalse(self.go("reset", 6, ask="example.com"))
+
+
+class GamePatches(unittest.TestCase):
+    MB = 1024 * 1024
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        d = Path(self.dir.name)
+        self.log, self.selected = d / "log", []
+        self.log.write_text("")
+        for name, new in (("LOG_PATH", self.log), ("GAME_PATCH_STATE", d / "patch.json"),
+                          ("append_splitnet_log", lambda m: None),
+                          ("clash_select", lambda s, o, port=0: self.selected.append((s, o)) or True)):
+            p = mock.patch.object(sn, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.g = sn.GamePatchGuard()
+
+    def conn(self, mb, cid="a", host="cloud.nikke-kr.com", out="wifi-out"):
+        return {"id": cid, "download": int(mb * self.MB), "metadata": {"host": host}, "chains": [out, "game-patch-via"]}
+
+    def test_a_version_check_passes_and_a_download_is_held(self):
+        self.g.step([self.conn(3), self.conn(400, "b", host="example.com")], 0)
+        self.assertFalse(sn.game_patch_bulk())
+        self.g.step([self.conn(20), self.conn(11, "c", out="warp-out")], 1)
+        self.assertTrue(sn.game_patch_bulk())
+        self.assertEqual(self.selected, [("game-patch-via", "hold-out")])
+
+    def test_the_phone_carries_any_amount(self):
+        self.g.step([self.conn(900, out="cellular-out")], 0)
+        self.assertFalse(sn.game_patch_bulk())
+
+    def test_opens_again_once_the_game_stops_trying_or_the_phone_comes(self):
+        self.g.step([self.conn(40)], 0)
+        with open(self.log, "a") as f:
+            f.write("INFO dns: cached A cloud.nikke-kr.com. 9 IN A 192.0.2.7\n")
+        for t in (100, 200, 300):
+            with open(self.log, "a") as f:
+                f.write("INFO [1 1ms] outbound/direct[hold-out]: outbound connection to 192.0.2.7:443\n")
+            self.g.step([], t)
+        self.g.step([], 470)
+        self.assertTrue(sn.game_patch_bulk())
+        self.g.step([], 481)
+        self.assertFalse(sn.game_patch_bulk())
+        self.g.step([self.conn(40, "z")], 500)
+        self.assertTrue(sn.game_patch_bulk())
+        self.g.phone = True
+        self.g.step([], 501)
+        self.assertFalse(sn.game_patch_bulk())
+
+
 class LearnerSkipsListedSites(unittest.TestCase):
     """A probe is a TLS handshake over Wi-Fi: sites already on a list must never get one."""
 
@@ -5014,6 +5152,9 @@ class Warp(Sandbox):
                 for hold in (True, False):
                     sel = sn.plan_selectors(settings(proton_scope="all"), cell, proton, "wifi", proton_hold=hold)
                     for tcp, udp in sn.UDP_TWINS.items():
+                        if tcp == "game-patch-via":
+                            self.assertIn(sel[udp], ("cellular-out", "hold-out"))  # counted over TCP only
+                            continue
                         self.assertEqual(sel[tcp], sel[udp], (cell, proton, hold, tcp))
 
     def test_config_has_a_tcp_only_warp_outbound_and_udp_twins_for_every_warp_rule(self):

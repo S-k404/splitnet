@@ -134,6 +134,22 @@ GAME_DOWNLOAD_DOMAINS = [
     "lol.secure.dyn.riotcdn.net", "valorant.secure.dyn.riotcdn.net",
     "osxapps.itunes.apple.com", "iosapps.itunes.apple.com",
 ]
+# NIKKE's patches and asset packs (Android, in the Avo emulator) come from the same server it asks for its
+# version at every launch. With the phone or an Ethernet hotspot they use it, like every download. Without
+# one, the first GAME_PATCH_LIGHT_BYTES go the sign-in's way, so the game starts, and anything bigger is
+# a download and waits for the phone (asked for on 2026-12-24; see GamePatchGuard).
+GAME_PATCH_DOMAINS = ["cloud.nikke-kr.com"]
+GAME_PATCH_LIGHT_BYTES = 30 * 1024 * 1024
+# Sign-in and game servers of Android games run in an emulator: its one process carries every Android
+# app, so the game can't be recognised by its app like a Mac one. NIKKE: Level Infinite accounts
+# (intlgame.com, levelinfinite.com and the sign-in page's files) and its own servers. They follow everyday
+# traffic (the Wi-Fi), and move to the game-services way (Proton, WARP, phone) on a network that keeps
+# blocking them (asked for on 2026-12-24; see GameAuthWatch). Its downloads are in GAME_PATCH_DOMAINS,
+# matched first.
+GAME_ACCOUNT_DOMAINS = [
+    "intlgame.com", "levelinfinite.com", "nikke-kr.com",
+    "sg-gamenative001-1300342648.file.myqcloud.com",
+]
 # A game app's own download servers (patches and asset packs inside the game: AFK Journey's
 # igame-cdn-first.farlightgames.com and oss-resource..., Reverse: 1999's hotupdate-hw.sl916.com and
 # upres-hw...): host names of a game app (game-apps.json) that say what they are. Matched only for
@@ -1772,7 +1788,9 @@ def plan_routes(
 OUT_FOR = {"wifi": "wifi-out", "cellular": "cellular-out", "proton": "proton-out", "warp": "warp-out"}
 # Selectors that may point at warp-out, and the twin each one's UDP follows (WARP's proxy is TCP only).
 UDP_TWINS = {"steam-via": "steam-udp-via", "downloads-via": "downloads-udp-via", "general-via": "general-udp-via", "blocked-via": "blocked-udp-via",
-             "game-via": "game-udp-via", "engines-via": "engines-udp-via"}
+             "game-via": "game-udp-via", "engines-via": "engines-udp-via", "game-auth-via": "game-auth-udp-via",
+             # UDP only by phone: a download over QUIC would get past GamePatchGuard's count otherwise.
+             "game-patch-via": "downloads-udp-via"}
 # Kept outside the tunnel and pinned to Wi-Fi, so starting, stopping or reloading SplitNet (or
 # connecting Proton) never cuts their connections: Anthropic (Claude apps, claude.ai, the API).
 DEFAULT_WIFI_PINNED_CIDRS = ["160.79.104.0/23"]
@@ -1900,6 +1918,14 @@ def plan_selectors(settings: dict, cell_up: bool, proton_dev: str | None, dns_pa
                                        else bare["general"], "hold-out"),
         "dns-via": OUT_FOR[dns_link],
     }
+    # GAME_ACCOUNT_DOMAINS: with everyday traffic, unless this network blocks them (GameAuthWatch). With
+    # nothing else connected they keep trying there.
+    away = game_auth_blocked() and sel["game-via"] != "hold-out"
+    sel["game-auth-via"] = sel["game-via"] if away else sel["general-via"]
+    sel["game-auth-udp-via"] = sel["game-udp-via"] if away else sel["general-udp-via"]
+    # GAME_PATCH_DOMAINS: the downloads' way; without it, the sign-in's until it turns into a download.
+    sel["game-patch-via"] = (sel["downloads-via"] if sel["downloads-via"] != "hold-out" or game_patch_bulk()
+                             else sel["game-auth-via"])
     if proton_scope == "all" and proton_dev and dns_link == "wifi":
         sel["dns-via"] = "proton-out"  # everyday traffic is in Proton, so its lookups are too
 
@@ -2126,6 +2152,10 @@ def build_config(
         # All other game-related services: Proton first, then cellular, then WARP, else hold-out (never bare campus Wi-Fi).
         selector("game-via", ["proton-out", "warp-out", "cellular-out", "wifi-out", "hold-out"]),
         selector("game-udp-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
+        # Emulated games' sign-in: everyday traffic's way, or the game services' where that is blocked.
+        selector("game-auth-via", ["wifi-out", "proton-out", "warp-out", "cellular-out", "hold-out"]),
+        selector("game-auth-udp-via", ["wifi-out", "proton-out", "cellular-out", "hold-out"]),
+        selector("game-patch-via", ["cellular-out", "wifi-out", "proton-out", "warp-out", "hold-out"]),
         selector("proton-auth-via", ["cellular-out", "proton-out", "wifi-out"]),
         selector("blocked-via", ["proton-out", "warp-out", "cellular-out", "wifi-out", "hold-out"]),
         selector("blocked-udp-via", ["proton-out", "cellular-out", "wifi-out", "hold-out"]),
@@ -2189,6 +2219,7 @@ def build_config(
     route_rules.append({"domain_suffix": STEAM_DOWNLOAD_DOMAINS, "outbound": "steam-via"})
     if game_cats:
         route_rules.append({"domain_suffix": GAME_DOWNLOAD_DOMAINS, "outbound": "downloads-via"})
+        route_rules.append({"domain_suffix": GAME_PATCH_DOMAINS, "outbound": "game-patch-via"})
     # Custom user cellular rules (`splitnet add-app` / `splitnet add-domain`): stay on cellular-only.
     if extra_procs:
         route_rules.append({"process_name": extra_procs, "outbound": "steam-via"})
@@ -2200,9 +2231,11 @@ def build_config(
     # on Wi-Fi (e.g. login.live.com) never pulls a game onto campus Wi-Fi.
     if game_cats:
         dns_rules.append({"domain_suffix": XBOX_LIVE_DOMAINS, "server": "nextdns-blocked"})
+        dns_rules.append({"domain_suffix": GAME_ACCOUNT_DOMAINS, "server": general_dns})
         route_rules += [
             {"process_path_regex": GAME_ONLINE_APP_PATHS, "outbound": "game-via"},
             {"domain_suffix": XBOX_LIVE_DOMAINS, "outbound": "game-via"},
+            {"domain_suffix": GAME_ACCOUNT_DOMAINS, "outbound": "game-auth-via"},
         ]
     if wifi_forced:
         dns_rules.append({"domain_suffix": wifi_forced, "server": general_dns})
@@ -2647,7 +2680,7 @@ STALL_HANDSHAKE_SECS = 15        # when nothing moved for STALL_MOVING_GRACE, a 
 STALL_PARTIAL_HANDSHAKE_SECS = 30  # while other transfers saturate the phone, slow TLS handshakes get longer
 STALL_MOVING_GRACE = 15          # 5-14 s 5G radio jitter or Steam disk-staging pauses are not a full stall
 STALL_MIN_BYTES = 1 << 20        # 1 MB: any download or upload this big counts as a transfer
-STALL_BULK_SELECTORS = ("steam-via", "downloads-via")  # routes whose idle big sockets are stalled downloads
+STALL_BULK_SELECTORS = ("steam-via", "downloads-via", "game-patch-via")  # routes whose idle big sockets are stalled downloads
 STALL_UNREPLIED_MIN_UP = 128     # ignore tiny HTTP/2 WINDOW_UPDATE/SETTINGS ACK or TLS close_notify frames
 STALL_UNREPLIED_MAX_UP = 16 << 10  # 16 KB: small unreplied RPCs/heartbeats (never an active bulk upload)
 STALL_GAP = 60                   # full-stall closes at most this often, so a dead phone isn't hammered
@@ -3959,6 +3992,7 @@ class SophosLearner:
             STEAM_DOWNLOAD_DOMAINS,
             STEAM_INTERACTIVE_DOMAINS,
             XBOX_LIVE_DOMAINS,
+            GAME_ACCOUNT_DOMAINS,
             ENGINE_DOMAINS,
             PROTON_AUTH_DOMAINS,
             CAPTIVE_DOMAINS,
@@ -4032,6 +4066,212 @@ class SophosLearner:
         if items:
             _save_json(PROBE_CACHE, self.cache, 0o600)  # only root reads it
         return learned
+
+
+GAME_AUTH_STATE = RUNTIME_DIR / "game-auth.json"
+
+
+def game_auth_blocked() -> bool:
+    """Does the network the Mac is on block GAME_ACCOUNT_DOMAINS? (GameAuthWatch's last verdict.)"""
+    return bool(_load_json(GAME_AUTH_STATE).get("blocked"))
+
+
+class GameAuthWatch:
+    """Keeps emulated games' sign-in on the Wi-Fi until the Wi-Fi blocks it several times in a row.
+
+    While a game looks up its sign-in servers, a TLS handshake to them is tried over the Wi-Fi.
+    NEEDED blocked rounds in a row (reset, the firewall's certificate, or silence while the rest of the
+    internet answers) move them to the game-services way; one good round starts the count again. The
+    verdict is kept per network (its router), so the campus starts off the Wi-Fi next time and home
+    never leaves it. A blocked network is tried again every RECHECK seconds while the game is in use,
+    and OPEN_NEEDED good rounds in a row bring the sign-in back. SophosLearner isn't used for this: it
+    keeps an "open" for days, wants the phone or Proton to confirm a reset, and never unlearns."""
+    NEEDED, OPEN_NEEDED = 3, 2
+    TICK, RETRY, OPEN_EVERY, RECHECK = 10.0, 10.0, 120.0, 900.0
+    LINE_RE = re.compile(r"dns: \w+ A ([A-Za-z0-9._-]+?)\.? \d+ IN A (\d+\.\d+\.\d+\.\d+)")
+
+    def __init__(self) -> None:
+        self.offset = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+        state = _load_json(GAME_AUTH_STATE)
+        self.nets = state.get("nets") if isinstance(state.get("nets"), dict) else {}
+        self.blocked = bool(state.get("blocked"))
+        self.net: str | None = None
+        self.hosts: dict[str, str] = {}
+        self.bad = self.good = 0
+        self.next_tick = self.next_probe = 0.0
+
+    def lookups(self) -> dict[str, str]:
+        """Sign-in hosts sing-box answered since last time, from its log: {host: ip}."""
+        try:
+            size = LOG_PATH.stat().st_size
+            if size < self.offset:
+                self.offset = 0  # log was rotated
+            with open(LOG_PATH, "rb") as f:
+                f.seek(max(self.offset, size - 4 * 1024 * 1024))
+                chunk = f.read()
+                self.offset = f.tell()
+        except OSError:
+            return {}
+        out = {}
+        for m in self.LINE_RE.finditer(chunk.decode("utf-8", "replace")):
+            host = m.group(1).lower()
+            if any(host == d or host.endswith("." + d) for d in GAME_ACCOUNT_DOMAINS + GAME_PATCH_DOMAINS):
+                out[host] = m.group(2)
+        return out
+
+    def round(self, wifi_dev: str) -> str | None:
+        """'open', 'blocked', or None when it can't be told (the Wi-Fi itself is down)."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            got = list(pool.map(lambda hi: tls_probe(hi[0], hi[1], wifi_dev), list(self.hosts.items())[-3:]))
+        if any(v in ("reset", "sophos") for v in got):
+            return "blocked"
+        if "open" in got:
+            return "open"
+        return "blocked" if tls_probe("one.one.one.one", "1.1.1.1", wifi_dev) == "open" else None
+
+    def save(self) -> None:
+        self.nets[self.net] = self.blocked
+        _save_json(GAME_AUTH_STATE, {"blocked": self.blocked, "nets": self.nets})
+
+    def step(self, wifi_dev: str, now: float | None = None) -> bool:
+        """One pass. True when the verdict changed; route_sig then makes the watcher switch the route."""
+        now = time.monotonic() if now is None else now
+        if now < self.next_tick:
+            return False
+        self.next_tick = now + self.TICK
+        before = self.blocked
+        fresh = self.lookups()
+        net = wifi_gateway(wifi_dev)
+        if not net:
+            return False
+        if net != self.net:
+            self.net, self.bad, self.good, self.next_probe = net, 0, 0, 0.0
+            self.hosts = {}
+            self.blocked = bool(self.nets.get(net))
+            if self.blocked:
+                self.next_probe = now + self.RECHECK
+            if self.blocked != before:
+                self.save()
+                append_splitnet_log(f"Game sign-in on this network: {'blocked before, off the Wi-Fi' if self.blocked else 'on the Wi-Fi'}")
+        self.hosts.update(fresh)
+        # Asked for since the last probe, or in the middle of counting.
+        if not self.hosts or now < self.next_probe:
+            return self.blocked != before
+        verdict = self.round(wifi_dev)
+        if verdict == "blocked":
+            self.bad, self.good = self.bad + 1, 0
+        elif verdict == "open":
+            self.bad, self.good = 0, self.good + 1
+        if not self.blocked and self.bad >= self.NEEDED:
+            self.blocked, self.good = True, 0
+            self.save()
+            append_splitnet_log(f"Game sign-in blocked {self.bad} times on this Wi-Fi ({', '.join(sorted(self.hosts))}): "
+                                "it goes through Proton, WARP or the phone here now")
+        elif self.blocked and self.good >= self.OPEN_NEEDED:
+            self.blocked, self.bad = False, 0
+            self.save()
+            append_splitnet_log("Game sign-in works on this Wi-Fi again: back on it")
+        counting = verdict is None or (self.good > 0 if self.blocked else self.bad > 0)
+        self.next_probe = now + (self.RETRY if counting else self.RECHECK if self.blocked else self.OPEN_EVERY)
+        if not counting:
+            self.hosts = {}  # wait for the game to ask again
+        return self.blocked != before
+
+
+GAME_PATCH_STATE = RUNTIME_DIR / "game-patch.json"
+
+
+def game_patch_bulk() -> bool:
+    """Is a game downloading from GAME_PATCH_DOMAINS, rather than asking for its version?"""
+    return bool(_load_json(GAME_PATCH_STATE).get("bulk"))
+
+
+class GamePatchGuard(threading.Thread):
+    """Lets a game start without the phone, but not download: counts what GAME_PATCH_DOMAINS send over
+    the Wi-Fi, WARP or Proton, and past GAME_PATCH_LIGHT_BYTES within WINDOW seconds holds them until the
+    phone is there. A thread of its own, once a second: the watcher's pass can take many seconds, and a
+    download brings 10 MB in each. After QUIET seconds without a held attempt the game has stopped
+    trying, so the next launch can ask for its version again."""
+    WINDOW, QUIET = 600.0, 180.0
+    IP_RE = re.compile(r"dns: \w+ A ([A-Za-z0-9._-]+?)\.? \d+ IN A (\d+\.\d+\.\d+\.\d+)")
+    HELD_RE = re.compile(r"\[hold-out\]: outbound connection to (\d+\.\d+\.\d+\.\d+):")
+
+    def __init__(self, port: int = 9090) -> None:
+        super().__init__(name="game-patch-guard", daemon=True)
+        self.port = port
+        self.phone = False  # set by the watcher: the phone (or its hotspot) carries downloads
+        self.offset = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+        self.seen: dict[str, int] = {}
+        self.grew: list[tuple[float, int]] = []
+        self.ips: set[str] = set()
+        self.last_try = time.monotonic()
+        self.failed = False
+        self.pause = threading.Event()  # never set: a sleep of the thread's own
+
+    def run(self) -> None:
+        while True:
+            try:
+                self.step((clash_get("/connections", port=self.port) or {}).get("connections") or [], time.monotonic())
+                self.failed = False
+            except Exception as e:
+                if not self.failed:
+                    append_splitnet_log(f"watch: guarding game downloads failed: {e}")
+                self.failed = True
+            self.pause.wait(1)
+
+    def held_attempt(self) -> bool:
+        """Did a game try a held GAME_PATCH_DOMAINS address since the last look at sing-box's log?"""
+        try:
+            size = LOG_PATH.stat().st_size
+            if size < self.offset:
+                self.offset = 0  # log was rotated
+            with open(LOG_PATH, "rb") as f:
+                f.seek(max(self.offset, size - 4 * 1024 * 1024))
+                text = f.read().decode("utf-8", "replace")
+                self.offset = f.tell()
+        except OSError:
+            return False
+        for host, ip in self.IP_RE.findall(text):
+            if any(host.lower() == d or host.lower().endswith("." + d) for d in GAME_PATCH_DOMAINS):
+                self.ips.add(ip)
+        return any(ip in self.ips for ip in self.HELD_RE.findall(text))
+
+    def step(self, conns: list[dict], now: float) -> None:
+        seen = {}
+        for c in conns:
+            host = ((c.get("metadata") or {}).get("host") or "").lower().strip(".")
+            if (not any(host == d or host.endswith("." + d) for d in GAME_PATCH_DOMAINS)
+                    or not {"wifi-out", "warp-out", "proton-out"} & set(c.get("chains") or [])):
+                continue
+            down = int(c.get("download") or 0)
+            seen[c.get("id")] = down
+            if down > self.seen.get(c.get("id"), 0):
+                self.grew.append((now, down - self.seen.get(c.get("id"), 0)))
+        self.seen = seen
+        self.grew = [g for g in self.grew if now - g[0] < self.WINDOW]
+        tried = self.held_attempt()
+        if self.phone:
+            self.grew = []
+            if game_patch_bulk():
+                _save_json(GAME_PATCH_STATE, {"bulk": False})
+            return
+        if game_patch_bulk():
+            if seen:  # the watcher was switching routes just as the download was noticed
+                clash_select("game-patch-via", "hold-out", port=self.port)
+            if tried or seen:
+                self.last_try = now
+            elif now - self.last_try >= self.QUIET:
+                self.grew = []
+                _save_json(GAME_PATCH_STATE, {"bulk": False})
+                append_splitnet_log("Game download: the game stopped trying; its version check may pass again")
+            return
+        total = sum(n for _, n in self.grew)
+        if total >= GAME_PATCH_LIGHT_BYTES:
+            _save_json(GAME_PATCH_STATE, {"bulk": True})
+            clash_select("game-patch-via", "hold-out", port=self.port)
+            self.last_try = now
+            append_splitnet_log(f"Game download noticed ({total / 1048576:.0f} MB so far): it waits for the phone "
+                                "or an Ethernet hotspot")
 
 
 def wifi_doh_ok(settings: dict, wifi_dev: str) -> bool:
@@ -4273,14 +4513,17 @@ def link_sig(cell_dev: str | None, proton_dev: str | None, dns_path: str, wifi_p
             + prefs)
 
 
-ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp")
+ROUTE_SIG_TOKENS = (" via=warp", " via=splitnet", " steam=warp", " gameauth=blocked", " gamepatch=bulk")
 
 
 def route_sig(settings: dict) -> str:
-    """Route Through and Steam-via-WARP, as tokens for link_sig (nothing at all for the defaults)."""
+    """Route Through, Steam-via-WARP and blocked game sign-in, as tokens for link_sig (nothing at all
+    for the defaults)."""
     via = settings.get("route_via", "auto")
     return ((f" via={via}" if via in ("warp", "splitnet") else "")
-            + (" steam=warp" if settings.get("steam_via_warp") else ""))
+            + (" steam=warp" if settings.get("steam_via_warp") else "")
+            + (" gameauth=blocked" if game_auth_blocked() else "")
+            + (" gamepatch=bulk" if game_patch_bulk() else ""))
 
 
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
@@ -4362,6 +4605,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         return dns_fallback(bool(wifi_ip and get_dhcp_dns(wifi_dev)), cell_up, proton_dev, alt_ok)
 
     learner = None
+    auth_watch: GameAuthWatch | None = None
+    patch_guard: GamePatchGuard | None = None
     known_games: set[str] | None = None
     game_regexes: dict[str, str] = {}
     game_db: dict | None = None
@@ -4807,6 +5052,22 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     learner.step(settings, wifi_dev, alts)
             except Exception as e:
                 append_splitnet_log(f"watch: learning step failed: {e}")
+
+        if "games" in enabled_categories(settings):
+            if patch_guard is None:
+                patch_guard = GamePatchGuard(port)
+                patch_guard.phone = bool(cell_up or wifi_phone)
+                patch_guard.start()
+            patch_guard.phone = bool(cell_up or wifi_phone)
+        # Emulated games' sign-in. Not while everyday traffic uses Proton (it isn't on the Wi-Fi then) or
+        # the Wi-Fi is the phone's hotspot.
+        if proton_scope != "all" and not wifi_phone and "games" in enabled_categories(settings):
+            try:
+                if auth_watch is None:
+                    auth_watch = GameAuthWatch()
+                auth_watch.step(wifi_dev)
+            except Exception as e:
+                append_splitnet_log(f"watch: checking game sign-in failed: {e}")
 
         auth_cell = cell_dev if (cell_alive and not cell_up) else None
         want = link_sig(cell_dev if cell_up else None, proton_dev, dns_path, wifi_phone, no_data, not_5g,
