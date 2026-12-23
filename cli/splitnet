@@ -601,17 +601,29 @@ def iface_table() -> dict[str, dict]:
 IPHONE_HOTSPOT_ROUTER = "172.20.10.1"  # every iPhone's Personal Hotspot network is 172.20.10.0/28
 
 
+def _phone_marks(dev: str) -> tuple[bool, bool]:
+    """(macOS or the DHCP reply says it's a phone's link, its router is an iPhone hotspot's)."""
+    out = run(["ipconfig", "getsummary", dev], timeout=3).stdout or ""
+    phone = bool(re.search(r"^\s*IsExpensive\s*:\s*TRUE\b", out, re.M | re.I) or "ANDROID_METERED" in out)
+    router = bool(re.search(r"^\s*Router\s*:\s*" + re.escape(IPHONE_HOTSPOT_ROUTER) + r"\s*$", out, re.M))
+    return phone, router
+
+
 def iface_is_metered(dev: str) -> bool:
     """Does macOS treat this link as a phone's? It marks a link "expensive" when it is an iPhone's
     (USB, Bluetooth, or Personal Hotspot over Wi-Fi) or an Android hotspot (whose DHCP says
     ANDROID_METERED). A campus Wi-Fi, a wired network, or an adapter Internet Sharing shares to a
     Raspberry Pi never is."""
-    out = run(["ipconfig", "getsummary", dev], timeout=3).stdout or ""
-    return bool(
-        re.search(r"^\s*IsExpensive\s*:\s*TRUE\b", out, re.M | re.I)
-        or "ANDROID_METERED" in out
-        or re.search(r"^\s*Router\s*:\s*" + re.escape(IPHONE_HOTSPOT_ROUTER) + r"\s*$", out, re.M)
-    )
+    phone, router = _phone_marks(dev)
+    return phone or router
+
+
+def iface_is_bridged_iphone_hotspot(dev: str) -> bool:
+    """Metered only because its router is the iPhone hotspot's (172.20.10.1), with no "expensive"
+    or ANDROID_METERED mark: an iPhone's Personal Hotspot passed through a travel router in
+    client/bridge mode, so the Mac's Ethernet gets its address straight from the phone."""
+    phone, router = _phone_marks(dev)
+    return router and not phone
 
 
 def wifi_is_phone(wifi_dev: str, ipv4: str | None = None) -> bool:
@@ -626,7 +638,9 @@ def pick_phone_link(ports: list[tuple[str, str]], wifi_dev: str, table: dict[str
                     settings: dict | None = None) -> tuple[str | None, str]:
     """The phone's own link to the Mac, however it is plugged in. In order:
       0. a 4G/5G router on Ethernet (ethernet_is_hotspot; only with settings given): it is there
-         for exactly this, and leaves the phone free;
+         for exactly this, and leaves the phone free. That includes a travel router that passes the
+         iPhone's hotspot through (the Mac gets 172.20.10.x, which looks metered; see
+         iface_is_bridged_iphone_hotspot) and any adapter named in the ethernet_hotspot setting;
       1. a port macOS names after the phone: iPhone USB, an Android phone's USB tethering (shown
          under the phone's name, or as RNDIS/NCM), an iPad;
       2. any other adapter macOS treats as a phone's (iface_is_metered): a tether under a generic
@@ -652,8 +666,17 @@ def pick_phone_link(ports: list[tuple[str, str]], wifi_dev: str, table: dict[str
         return bool(info.get("active") and info.get("ipv4"))
 
     if settings is not None:
+        chosen = settings.get("ethernet_hotspot", "auto")
         for name, dev in generic:
-            if up(dev) and not iface_is_metered(dev) and ethernet_is_hotspot(dev, wifi_dev, settings):
+            if not up(dev):
+                continue
+            # Not a phone's tether when: the owner named it; macOS doesn't call it metered; or it is
+            # metered only by the iPhone hotspot's router address (a travel router in bridge mode;
+            # with the Wi-Fi on that same hotspot ethernet_is_hotspot says no, as it wants a router
+            # of its own). A real tether under a generic name (IsExpensive, ANDROID_METERED) stays one.
+            not_a_tether = (chosen == dev or not iface_is_metered(dev)
+                            or (chosen == "auto" and iface_is_bridged_iphone_hotspot(dev)))
+            if not_a_tether and ethernet_is_hotspot(dev, wifi_dev, settings):
                 return dev, name + HOTSPOT_ROUTER_SUFFIX
     for name, dev in named:
         if up(dev):

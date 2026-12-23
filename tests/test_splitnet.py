@@ -5460,6 +5460,97 @@ class EthernetHotspot(unittest.TestCase):
             self.assertIsNone(sn.keep_wifi_ahead("en7", "en0"))  # Wi-Fi is already ahead of en7
         self.assertEqual([c for c in calls if "-ordernetworkservices" in c], [])
 
+    # A travel router in client/bridge mode passes the iPhone's Personal Hotspot through (2026-12-22):
+    # the Mac's Ethernet then gets 172.20.10.x from the phone itself, which looks "metered".
+    LABEL = "USB 10/100/1G/2.5G LAN"
+    BRIDGED = "  InterfaceType : Ethernet\n      Router : 172.20.10.1\n"
+
+    def summaries(self, **text):
+        """`ipconfig getsummary <dev>` answers by device (a dict key like en8); nothing else runs."""
+        def fake(cmd, timeout=None, **kw):
+            self.assertEqual(cmd[:2], ["ipconfig", "getsummary"])
+            return subprocess.CompletedProcess(cmd, 0, text.get(cmd[2], ""), "")
+        return mock.patch.object(sn, "run", fake)
+
+    def test_a_bridged_iphone_hotspot_on_ethernet_is_a_router(self):
+        table = self.table("en0", "en8")
+        with self.summaries(en8=self.BRIDGED), \
+                mock.patch.object(sn, "ethernet_is_hotspot", lambda d, w, s: d == "en8"):
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table, settings()),
+                             ("en8", self.LABEL + sn.HOTSPOT_ROUTER_SUFFIX))
+            # With the detection turned off it stays what it was: the phone's link.
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table, settings(ethernet_hotspot="off")),
+                             ("en8", self.LABEL))
+            # Older callers (no settings) see no change either.
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table), ("en8", self.LABEL))
+
+    def test_the_marks_in_the_summary(self):
+        with self.summaries(en8=self.BRIDGED, en9="  IsExpensive : TRUE\n      Router : 172.20.10.1\n",
+                            en10="  IsExpensive : TRUE\n", en11="      Router : 192.168.0.1\n"):
+            self.assertTrue(sn.iface_is_bridged_iphone_hotspot("en8"))
+            self.assertFalse(sn.iface_is_bridged_iphone_hotspot("en9"))   # macOS calls it a phone's too
+            self.assertFalse(sn.iface_is_bridged_iphone_hotspot("en10"))
+            self.assertFalse(sn.iface_is_bridged_iphone_hotspot("en11"))  # a router's own network
+            self.assertTrue(all(sn.iface_is_metered(d) for d in ("en8", "en9", "en10")))
+            self.assertFalse(sn.iface_is_metered("en11"))
+
+    def test_a_named_adapter_is_a_router_even_when_metered(self):
+        asked = []
+        marks = {"en8": (True, False)}  # IsExpensive TRUE, router not the iPhone's: a real tether
+
+        def metered(d):
+            asked.append(d)
+            return marks.get(d, (False, False))[0]
+
+        with mock.patch.object(sn, "iface_is_metered", metered), \
+                mock.patch.object(sn, "iface_is_bridged_iphone_hotspot", lambda d: False), \
+                mock.patch.object(sn, "ethernet_is_hotspot", REAL_ETH_IS_HOTSPOT):
+            table = self.table("en0", "en8")
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table, settings(ethernet_hotspot="en8")),
+                             ("en8", self.LABEL + sn.HOTSPOT_ROUTER_SUFFIX))
+            self.assertEqual(asked, [])  # named, so macOS's opinion isn't needed
+            # Naming another adapter leaves this one the phone's tether it looks like.
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table, settings(ethernet_hotspot="en9")),
+                             ("en8", self.LABEL))
+
+    def test_wifi_on_the_same_iphone_hotspot_is_not_a_second_router(self):
+        sn._eth_hotspot_cache.clear()
+        table = self.table("en0", "en8")
+        fakes = {"ethernet_is_hotspot": REAL_ETH_IS_HOTSPOT,
+                 "iface_router": lambda d: "172.20.10.1",  # the Wi-Fi and the Ethernet share the phone
+                 "iface_info": lambda d: {"ipv4": "172.20.10.5"},
+                 "get_dhcp_domain": lambda d: None,
+                 "curl_check": mock.Mock(side_effect=AssertionError("same router: nothing to fetch"))}
+        with self.summaries(en8=self.BRIDGED), mock.patch.multiple(sn, **fakes):
+            self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table, settings()), ("en8", self.LABEL))
+
+    def test_a_real_tether_under_a_generic_name_stays_the_phone(self):
+        asked = []
+        table = self.table("en0", "en8")
+        tethers = {"en8": "  InterfaceType : Ethernet\n  IsExpensive : TRUE\n      Router : 192.168.42.129\n"}
+        # (also when its router happens to be the iPhone's: the "expensive" mark settles it)
+        iphone = {"en8": "  IsExpensive : TRUE\n      Router : 172.20.10.1\n"}
+        for text in (tethers, iphone):
+            with self.summaries(**text), mock.patch.object(
+                    sn, "ethernet_is_hotspot", lambda d, w, s: asked.append(d) or True):
+                self.assertEqual(sn.pick_phone_link(self.PORTS, "en0", table, settings()), ("en8", self.LABEL))
+        self.assertEqual(asked, [])
+
+    def test_the_watcher_keeps_wifi_ahead_of_a_bridged_iphone_hotspot(self):
+        ahead = []
+        table = self.table("en0", "en8")
+        fakes = {
+            "detect_interfaces": lambda s: ("en0", *sn.pick_phone_link(self.PORTS, "en0", table, s)),
+            "iface_is_metered": lambda d: d == "en8",
+            "iface_is_bridged_iphone_hotspot": lambda d: d == "en8",
+            "ethernet_is_hotspot": lambda d, w, s: d == "en8",
+            "keep_wifi_ahead": lambda dev, wifi: ahead.append((dev, wifi)),
+            "AS_ROOT": True,
+        }
+        up = {"ip": "10.2.3.4", "nextdns": True, "alt": False, "phone": True}
+        WifiOutage.run_passes(self, [up] * 4, start_sig="cell=en8 proton=- dns=wifi", extra_fakes=fakes)
+        self.assertEqual(ahead, [("en8", "en0")])  # once per plug-in, not every pass
+
 
 
 class GamesNeverTakeTheCampusWifi(unittest.TestCase):

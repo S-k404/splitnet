@@ -353,8 +353,12 @@ router (not the Wi-Fi's), a different DHCP domain from the Wi-Fi (so the campus'
 network doesn't count), and reaches the internet from a different public address than the Wi-Fi.
 SplitNet then sets it up: it moves the Wi-Fi above it in macOS's service order (so only what
 SplitNet sends there uses its data, not the whole Mac) and keeps it out of Internet Sharing.
-`steam_5g_only` doesn't apply to it. `splitnet ethernet-hotspot en8` names the adapter yourself,
-and `splitnet ethernet-hotspot off` turns this off.
+`steam_5g_only` doesn't apply to it (SplitNet can't see which network type the router is on).
+Both kinds of travel router work: one in router mode (the Mac gets an address on the router's own
+network, e.g. 192.168.0.x) and one in client/bridge mode that passes the iPhone's Personal Hotspot
+through (the Mac gets 172.20.10.x from the phone itself; it counts like any other router unless
+the Wi-Fi is on that same hotspot). `splitnet ethernet-hotspot en8` names the adapter yourself
+(even when macOS marks it as a phone's), and `splitnet ethernet-hotspot off` turns this off.
 
 ### 4. Optional: Proton VPN and NextDNS
 
