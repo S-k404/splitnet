@@ -25,3 +25,6 @@ config.json
 *.bak*
 custom-apps.json
 !config/custom-apps.example.json
+
+# Local working notes
+progress/

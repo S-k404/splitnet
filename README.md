@@ -1,11 +1,15 @@
 # SplitNet
 
+Mac version 1.3.0 (24 December 2026). What changed: [CHANGELOG.md](CHANGELOG.md).
+
 Use Wi-Fi and your phone's mobile data at the same time on a Mac, a Windows PC or a Linux machine,
 with an iPhone or an Android phone.
 
-Everyday traffic stays on Wi-Fi. Steam's game downloads go out through the phone (or a 4G/5G
-router on Ethernet), and only there: without it they wait, offline, never on Proton or the Wi-Fi. A
-game download over the Wi-Fi, even inside Proton, can get the computer thrown off a campus network.
+On the Mac, everyday traffic goes through Proton VPN while it's connected, then Cloudflare WARP, then
+the Wi-Fi (`splitnet set general wifi` keeps it on the Wi-Fi). Windows and Linux keep it on the Wi-Fi.
+Steam's game downloads go out through the phone (or a 4G/5G router on Ethernet), and only there:
+without it they wait, offline, never on Proton or the Wi-Fi. A game download over the Wi-Fi, even
+inside Proton, can get the computer thrown off a campus network.
 The rest of Steam and the game stores (sign-in, store, community, market), anything the Wi-Fi
 network blocks (gambling, streaming and torrent sites and apps), and game engines (Unity, Godot) go
 through Proton VPN while it's connected. On the Mac, Cloudflare WARP stands in for Proton while it
@@ -142,13 +146,16 @@ On the Mac, by default (each column is which links are up; the first one that is
 | Game engines: Unity (Unity Hub, its editors, sign-in, licensing, docs) and Godot | Proton → WARP → phone | offline |
 | Other sites and apps the Wi-Fi blocks | Proton → WARP → phone | Wi-Fi |
 | GitHub when a game, launcher, Wine runner or engine fetches it (mods, runtimes, export templates) | phone or hotspot router only | offline |
-| Everything else, plus LAN, printers, the captive portal, Microsoft's download servers, and GitHub for other apps (app updates such as Bridgeplay's) | Wi-Fi | Wi-Fi |
+| Everything else, including Microsoft's download servers and GitHub for other apps (app updates such as Bridgeplay's) | Proton → WARP → Wi-Fi | Wi-Fi |
+| LAN, printers and the captive portal | Wi-Fi | Wi-Fi |
 
-With `"proton_scope": "all"` (`splitnet set general proton`), everything else goes Proton → WARP →
-Wi-Fi as well. Lookups always go to NextDNS, encrypted, whatever link the traffic takes. WARP is
+`splitnet set general wifi` (`"proton_scope": "blocked"`) keeps everything else on the Wi-Fi.
+Lookups always go to NextDNS, encrypted, whatever link the traffic takes. WARP is
 used only in its *Local proxy* mode, and only for TCP: UDP takes the route it would have without
 WARP. Game traffic of any kind (servers, sign-in, voice, matchmaking, engines, downloads) never
-takes the bare campus Wi-Fi: with WARP as the only link, games' UDP waits for the phone. If WARP stops getting through (or the network blocks it), SplitNet notices within about 20
+takes the bare campus Wi-Fi: with WARP as the only link, games' UDP waits for the phone. NIKKE is the one
+exception: its sign-in and play follow everyday traffic, and without the phone so does the start of a
+download (see [Game downloads and game apps](#game-downloads-and-game-apps)). If WARP stops getting through (or the network blocks it), SplitNet notices within about 20
 seconds and goes on to the next link. Windows and Linux have no WARP, and keep all of Steam and
 the game stores on the phone (see [What each version can do](#what-each-version-can-do)).
 
@@ -169,17 +176,20 @@ on the dead link, so it reconnects by itself instead of needing a restart. Only 
 for going quiet; a game's own connection over the phone is closed only when it gets no reply at all,
 so a game that has loaded and sits idle isn't dropped.
 
-`splitnet restart` (and Restart in the menu bar) keeps the running SplitNet routing while the new one
+`splitnet restart` (and Restart in the menu bar, and SplitNet's own restarts while sing-box is healthy) keeps the running SplitNet routing while the new one
 checks the phone, Proton and WARP, and swaps it out only once those checks are done, so there is
-about a second with nothing routing rather than up to 20. Stopping SplitNet (`splitnet stop`) puts
+about a second with nothing routing rather than up to 20. If one of SplitNet's own restarts fails those
+checks, the old one keeps running and it tries again, after 15 seconds at first and then less often (up
+to every 5 minutes). A `splitnet restart` you ask for stops SplitNet instead. Stopping SplitNet (`splitnet stop`) puts
 everything, games included, back on the plain Wi-Fi.
 
 Some addresses always stay on Wi-Fi, outside the tunnel, so they survive SplitNet starting, stopping
 and switching: Anthropic's API (`160.79.104.0/23`, so Claude sessions don't drop), plus anything you
 add to `wifi_pinned_cidrs`.
 
-To send *everything* through Proton when it's connected (Steam and games still stay on the phone), set
-`"proton_scope": "all"` in your settings, or run `splitnet set general proton`.
+Everyday traffic uses Proton while it's connected by default (`"proton_scope": "all"`); Steam's
+downloads still use the phone. To keep everyday traffic on the Wi-Fi, set `"proton_scope": "blocked"`
+in your settings, or run `splitnet set general wifi`.
 
 ### How it decides what's blocked
 
@@ -393,7 +403,7 @@ the Wi-Fi is on that same hotspot). `splitnet ethernet-hotspot en8` names the ad
 - <a id="game-downloads-and-game-apps"></a>**Game downloads and game apps:** big downloads go over the
   phone's 5G, and sign-in and play over Proton or WARP. Besides Steam's, that covers other
   launchers' download servers (Epic, GOG, Battle.net, EA, Ubisoft, Riot) and the App Store's app files
-  (`GAME_DOWNLOAD_DOMAINS`). Those use the phone first, then WARP while the phone has no data, and never
+  (`GAME_DOWNLOAD_DOMAINS`). Those use the phone only: without its data they wait, never taking WARP or
   the campus Wi-Fi. Games installed as apps are found by themselves: iPhone/iPad games from the App
   Store (filed under Games) and Mac apps whose category is games, in `/Applications` and
   `~/Applications`. Their traffic goes the game-services way. An iPhone game runs from a temporary
@@ -401,12 +411,15 @@ the Wi-Fi is on that same hotspot). `splitnet ethernet-hotspot en8` names the ad
   servers (host names with `cdn`, `hotupdate`, `patch`, `download`, `res`, `assets` and so on) go the
   downloads way, except the servers a game only asks for its version (`GAME_VERSION_HOSTS`, Reverse: 1999's
   `hotupdate-hw`): those go the game-services way, so the game starts without the phone. NIKKE runs in an Android emulator, where
-  SplitNet can't tell apps apart, so it goes by server name. Its sign-in and play (`GAME_ACCOUNT_DOMAINS`) stay on
-  the Wi-Fi until that network blocks them three times in a row; then they go the game-services way there. Each
+  SplitNet can't tell apps apart, so it goes by server name. Its sign-in and play (`GAME_ACCOUNT_DOMAINS`) follow
+  everyday traffic. With that set to Wi-Fi (`splitnet set general wifi`), they stay on the Wi-Fi until that
+  network blocks them three times in a row; then they go the game-services way there. Each
   network keeps its own verdict, and a blocked one is tried again every 15 minutes while the game runs. Its
   downloads come from the server it asks for its version (`GAME_PATCH_DOMAINS`): with the phone or an Ethernet
   hotspot they use that; without one, the first 30 MB go the sign-in's way so the game starts, and anything bigger
-  waits for the phone. A game installed later is picked up within 20 seconds without a restart: the
+  waits for the phone. So does a download that had already moved 30 MB over the phone when it is unplugged or its data stops.
+  The 30 MB is a soft limit: more can get out before the hold takes, another 30 MB is allowed once the game
+  has stopped trying for three minutes, and less than 30 MB in 10 minutes is never held. A game installed later is picked up within 20 seconds without a restart: the
   watcher rewrites `game-apps.json` and sing-box reloads it. `splitnet status` lists the games found
   (*Game apps found*), and the menu bar shows *Downloads* and *Games & sign-in* with the link each
   uses (*5G* or *WARP · Wi-Fi*).
@@ -508,6 +521,8 @@ Your settings stay in `~/.config/sing-box/custom-apps.json`; delete it too if yo
 | `splitnet refresh-rules` | Download the category lists now. |
 | `splitnet sync` | Rebuild and check the sing-box config from your settings. |
 | `splitnet install-helper` / `uninstall-helper` | Install or remove the root helper. |
+| `splitnet update` | Install the checkout's CLI, root helper and menu bar app in one step, then restart. The first time, run `./cli/splitnet update` from the checkout. The DNS helper is built by `./install.sh`. |
+| `splitnet version` | Which build is installed, and whether the root helper matches it. |
 
 `set`, `steam-5g-only`, `steam-via-warp` and `route-via` take effect within a few seconds while SplitNet runs. After the other rule
 commands, or after editing the settings file by hand, run `splitnet restart` to apply them.
@@ -528,7 +543,7 @@ commands, or after editing the settings file by hand, run `splitnet restart` to 
 | `steam_via_warp` | `false` | Steam downloads go through WARP while it is up (the phone otherwise). `route_via: "warp"` does not: big downloads keep the phone. |
 | `warp_port` | `40000` | The port of WARP's local proxy (`warp-cli proxy port`). |
 | `ethernet_hotspot` | `"auto"` | A 4G/5G router on Ethernet used like the phone: `"auto"` finds one, `"off"` never, or an adapter name (`"en8"`). |
-| `proton_scope` | `"blocked"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected. |
+| `proton_scope` | `"all"` | `"all"` sends everything except Steam and the game stores through Proton when it's connected; `"blocked"` keeps everyday traffic on the Wi-Fi. |
 | `fallback_dns` | `"cloudflare"` | Encrypted DNS used over Wi-Fi when NextDNS can't be reached there and neither the phone nor Proton is connected: `"cloudflare"`, `"quad9"`, or `"off"` to go straight to the Wi-Fi's own DNS. |
 | `wifi_interface`, `cellular_interface` | `"auto"` | Force the Wi-Fi or phone adapter by its BSD name (`en0`, `en7`…), when SplitNet picks the wrong one. `networksetup -listallhardwareports` lists them. |
 | `extra_process_names`, `extra_process_path_regex`, `extra_domain_suffixes` | `[]` | More apps and sites for the phone. |

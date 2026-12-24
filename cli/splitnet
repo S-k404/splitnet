@@ -37,7 +37,7 @@ else:
     os.environ["PATH"] = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:" + SYSTEM_PATH + ":" + os.environ.get("PATH", "")
 
 DEFAULT_OWNER = ""
-SPLITNET_BUILD = "2026-12-07-phone-dns-standby-v28"
+SPLITNET_BUILD = "2026-12-24-nikke-safe-restart-v29"
 HELPER_CTL_PATH = Path("/usr/local/libexec/splitnet-ctl")
 HELPER_DNS_PATH = Path("/usr/local/libexec/splitnet-dns")
 # Root's own copy of sing-box, made by install-helper. Still named "sing-box", so it shows up as that.
@@ -74,6 +74,7 @@ SECRET_PATH = CONFIG_DIR / "api-secret"
 PID_PATH = RUNTIME_DIR / "sing-box.pid"
 DNS_PID_PATH = RUNTIME_DIR / "dns-keeper.pid"
 WATCH_PID_PATH = RUNTIME_DIR / "cell-watch.pid"
+DNS_SWAP_PATH = RUNTIME_DIR / "dns-swap.json"  # when a watcher last replaced SplitNet because DNS failed
 MODE_PATH = RUNTIME_DIR / "mode"
 LOG_PATH = RUNTIME_DIR / "splitnet.log"
 RESTORE_NEXTDNS_PATH = RUNTIME_DIR / "restore_nextdns"
@@ -1375,8 +1376,6 @@ def write_source_ruleset(path: Path, suffixes: list[str]) -> None:
 def detect_proton() -> str | None:
     """Proton VPN's WireGuard runs as a system extension and, while connected, owns a utun interface
     with an IPv4 address (10.2.0.2 on every Proton server). Returns that interface, or None."""
-    if run(["pgrep", "-f", "ch.protonvpn.mac.WireGuard-Extension|ProtonVPN"]).returncode != 0:
-        return None
     res = run(["ifconfig"])
     cands: list[tuple[str, str]] = []
     cur = None
@@ -1390,6 +1389,10 @@ def detect_proton() -> str | None:
             if ip.startswith("192.0.2.") or ip.startswith("172.19."):
                 continue  # NextDNS.app's resolver tunnel, SplitNet itself
             cands.append((cur, ip))
+    # Asked last, and only with a tunnel Proton could own: pgrep costs far more than ifconfig, and the
+    # watcher comes here every few seconds.
+    if not cands or run(["pgrep", "-f", "ch.protonvpn.mac.WireGuard-Extension|ProtonVPN"]).returncode != 0:
+        return None
     for dev, ip in cands:
         if ip == "10.2.0.2":
             return dev
@@ -2506,6 +2509,14 @@ def is_our_process(pid: int, kind: str) -> bool:
     if kind == "dns-keeper":
         return re.match(r"\S*/splitnet-dns \d+ ", args) is not None
     return False
+
+
+def watcher_pid() -> int | None:
+    for d in state_dirs():
+        pid = read_pid(d / "cell-watch.pid")
+        if pid and is_our_process(pid, "cell-watch"):
+            return pid
+    return None
 
 
 def singbox_pid() -> int | None:
@@ -4069,6 +4080,8 @@ class SophosLearner:
 
 
 GAME_AUTH_STATE = RUNTIME_DIR / "game-auth.json"
+# Any answer sing-box gave a client, from its cache too (DNS_LINE_RE takes only fresh ones).
+DNS_ANSWER_RE = re.compile(r"dns: \w+ A ([A-Za-z0-9._-]+?)\.? \d+ IN A (\d+\.\d+\.\d+\.\d+)")
 
 
 def game_auth_blocked() -> bool:
@@ -4088,10 +4101,9 @@ class GameAuthWatch:
     keeps an "open" for days, wants the phone or Proton to confirm a reset, and never unlearns."""
     NEEDED, OPEN_NEEDED = 3, 2
     TICK, RETRY, OPEN_EVERY, RECHECK = 10.0, 10.0, 120.0, 900.0
-    LINE_RE = re.compile(r"dns: \w+ A ([A-Za-z0-9._-]+?)\.? \d+ IN A (\d+\.\d+\.\d+\.\d+)")
 
     def __init__(self) -> None:
-        self.offset = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+        self.tail = LogTail()
         state = _load_json(GAME_AUTH_STATE)
         self.nets = state.get("nets") if isinstance(state.get("nets"), dict) else {}
         self.blocked = bool(state.get("blocked"))
@@ -4102,20 +4114,10 @@ class GameAuthWatch:
 
     def lookups(self) -> dict[str, str]:
         """Sign-in hosts sing-box answered since last time, from its log: {host: ip}."""
-        try:
-            size = LOG_PATH.stat().st_size
-            if size < self.offset:
-                self.offset = 0  # log was rotated
-            with open(LOG_PATH, "rb") as f:
-                f.seek(max(self.offset, size - 4 * 1024 * 1024))
-                chunk = f.read()
-                self.offset = f.tell()
-        except OSError:
-            return {}
         out = {}
-        for m in self.LINE_RE.finditer(chunk.decode("utf-8", "replace")):
+        for m in DNS_ANSWER_RE.finditer(self.tail.read().decode("utf-8", "replace")):
             host = m.group(1).lower()
-            if any(host == d or host.endswith("." + d) for d in GAME_ACCOUNT_DOMAINS + GAME_PATCH_DOMAINS):
+            if _host_matches(host, GAME_ACCOUNT_DOMAINS + GAME_PATCH_DOMAINS):
                 out[host] = m.group(2)
         return out
 
@@ -4191,16 +4193,17 @@ class GamePatchGuard(threading.Thread):
     the Wi-Fi, WARP or Proton, and past GAME_PATCH_LIGHT_BYTES within WINDOW seconds holds them until the
     phone is there. A thread of its own, once a second: the watcher's pass can take many seconds, and a
     download brings 10 MB in each. After QUIET seconds without a held attempt the game has stopped
-    trying, so the next launch can ask for its version again."""
-    WINDOW, QUIET = 600.0, 180.0
-    IP_RE = re.compile(r"dns: \w+ A ([A-Za-z0-9._-]+?)\.? \d+ IN A (\d+\.\d+\.\d+\.\d+)")
+    trying, so the next launch can ask for its version again. A download the phone was carrying when
+    it goes is held too (see set_phone)."""
+    WINDOW, QUIET, RUNNING, GAP = 600.0, 180.0, 60.0, 20.0
     HELD_RE = re.compile(r"\[hold-out\]: outbound connection to (\d+\.\d+\.\d+\.\d+):")
 
     def __init__(self, port: int = 9090) -> None:
         super().__init__(name="game-patch-guard", daemon=True)
         self.port = port
-        self.phone = False  # set by the watcher: the phone (or its hotspot) carries downloads
-        self.offset = LOG_PATH.stat().st_size if LOG_PATH.exists() else 0
+        self.phone = False  # the watcher's last set_phone: the phone (or its hotspot) carries downloads
+        self.tail = LogTail()
+        self.lock = threading.Lock()  # step (this thread) against set_phone (the watcher's)
         self.seen: dict[str, int] = {}
         self.grew: list[tuple[float, int]] = []
         self.ips: set[str] = set()
@@ -4211,7 +4214,9 @@ class GamePatchGuard(threading.Thread):
     def run(self) -> None:
         while True:
             try:
-                self.step((clash_get("/connections", port=self.port) or {}).get("connections") or [], time.monotonic())
+                conns = (clash_get("/connections", port=self.port) or {}).get("connections") or []
+                with self.lock:
+                    self.step(conns, time.monotonic())
                 self.failed = False
             except Exception as e:
                 if not self.failed:
@@ -4219,29 +4224,47 @@ class GamePatchGuard(threading.Thread):
                 self.failed = True
             self.pause.wait(1)
 
+    def set_phone(self, phone: bool, now: float | None = None) -> None:
+        """The watcher's word on whether the phone carries downloads, given before it picks routes. A
+        download the phone was carrying when it went stays held: otherwise the route fell back to the
+        sign-in's, and the next GAME_PATCH_LIGHT_BYTES of it went over the campus Wi-Fi."""
+        now = time.monotonic() if now is None else now
+        with self.lock:
+            lost, self.phone = self.phone and not phone, phone
+            if not lost:
+                return
+            # The download running now, not one that finished earlier: what grew without a GAP-long
+            # pause, last within RUNNING (a phone whose data died stalls it well before the watcher
+            # gives up on the phone).
+            current, since = 0, None
+            for t, n in reversed(self.grew):
+                if (now - t >= self.RUNNING) if since is None else (since - t >= self.GAP):
+                    break
+                current, since = current + n, t
+            self.grew = []  # what the phone carried doesn't count against the Wi-Fi's allowance
+            if current >= GAME_PATCH_LIGHT_BYTES:
+                self.last_try = now
+                try:
+                    _save_json(GAME_PATCH_STATE, {"bulk": True})
+                    append_splitnet_log("The phone went during a game download: the download waits for it")
+                except OSError as e:
+                    append_splitnet_log(f"watch: could not hold the game download: {e}")
+
     def held_attempt(self) -> bool:
         """Did a game try a held GAME_PATCH_DOMAINS address since the last look at sing-box's log?"""
-        try:
-            size = LOG_PATH.stat().st_size
-            if size < self.offset:
-                self.offset = 0  # log was rotated
-            with open(LOG_PATH, "rb") as f:
-                f.seek(max(self.offset, size - 4 * 1024 * 1024))
-                text = f.read().decode("utf-8", "replace")
-                self.offset = f.tell()
-        except OSError:
-            return False
-        for host, ip in self.IP_RE.findall(text):
-            if any(host.lower() == d or host.lower().endswith("." + d) for d in GAME_PATCH_DOMAINS):
+        text = self.tail.read().decode("utf-8", "replace")
+        for host, ip in DNS_ANSWER_RE.findall(text):
+            if _host_matches(host, GAME_PATCH_DOMAINS):
                 self.ips.add(ip)
         return any(ip in self.ips for ip in self.HELD_RE.findall(text))
 
     def step(self, conns: list[dict], now: float) -> None:
         seen = {}
+        # What the phone carries is counted too, only so set_phone knows a download was running.
+        links = {"wifi-out", "warp-out", "proton-out"} | ({"cellular-out"} if self.phone else set())
         for c in conns:
-            host = ((c.get("metadata") or {}).get("host") or "").lower().strip(".")
-            if (not any(host == d or host.endswith("." + d) for d in GAME_PATCH_DOMAINS)
-                    or not {"wifi-out", "warp-out", "proton-out"} & set(c.get("chains") or [])):
+            host = (c.get("metadata") or {}).get("host") or ""
+            if not _host_matches(host, GAME_PATCH_DOMAINS) or not links & set(c.get("chains") or []):
                 continue
             down = int(c.get("download") or 0)
             seen[c.get("id")] = down
@@ -4251,7 +4274,6 @@ class GamePatchGuard(threading.Thread):
         self.grew = [g for g in self.grew if now - g[0] < self.WINDOW]
         tried = self.held_attempt()
         if self.phone:
-            self.grew = []
             if game_patch_bulk():
                 _save_json(GAME_PATCH_STATE, {"bulk": False})
             return
@@ -4481,14 +4503,14 @@ class LogTail:
     def read(self, cap: int = 4 * 1024 * 1024) -> bytes:
         try:
             size = LOG_PATH.stat().st_size
+            if size < self.offset:
+                self.offset = 0  # rotated
+            start = max(self.offset, size - cap)
+            with open(LOG_PATH, "rb") as f:
+                f.seek(start)
+                chunk = f.read(size - start)
         except OSError:
             return b""
-        if size < self.offset:
-            self.offset = 0  # rotated
-        start = max(self.offset, size - cap)
-        with open(LOG_PATH, "rb") as f:
-            f.seek(start)
-            chunk = f.read(size - start)
         self.offset = size
         return chunk
 
@@ -4526,11 +4548,47 @@ def route_sig(settings: dict) -> str:
             + (" gamepatch=bulk" if game_patch_bulk() else ""))
 
 
+DNS_BROKEN = "DNS through SplitNet stopped working"
+DNS_SWAP_EVERY = 900.0  # a new SplitNet didn't cure the DNS: each swap cuts connections, so not again and again
+
+
+def dns_swap_due() -> bool:
+    """Whether DNS may be a reason to replace SplitNet again. Kept in a file: every swap brings a new watcher."""
+    last = _load_json(DNS_SWAP_PATH).get("at")
+    return not isinstance(last, (int, float)) or not 0 <= time.time() - last < DNS_SWAP_EVERY
+SWAP_RETRY = 15.0  # s after a failed swap_in_new, longer each time it fails again (up to 5 minutes)
+
+
+def singbox_hung(port: int = 9090, tries: int = 3) -> bool:
+    """No answer from sing-box's API, several times over: one late reply on a busy Mac isn't a hang."""
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(1)
+        if clash_get("/version", port=port, timeout=2.0) is not None:
+            return False
+    return True
+
+
+def swap_in_new(reason: str) -> bool:
+    """For a watcher whose sing-box is healthy but needs a new config. Its own reload (SIGHUP) dies with
+    "bind 127.0.0.1:9090: address already in use" (every time on 2026-12-07, 14:48 and 17:31), so a new
+    one takes its place: `restart --from-watcher` keeps the old one routing through start's checks, and
+    leaves it (and the watcher that asked) alone if they fail. True once the new SplitNet is in.
+    Stopping first left nothing routing for up to ~20 s, and Steam and games reconnecting then went out
+    over the campus Wi-Fi."""
+    append_splitnet_log(f"{reason}; restarting SplitNet (the old one routes until the new one is ready)")
+    res = run(self_command() + ["restart", "--from-watcher"], timeout=120)
+    if res.returncode == 0 and singbox_pid() is not None:
+        append_splitnet_log("restarted")
+        return True
+    append_splitnet_log(f"restart failed: {(res.stdout or res.stderr or '').strip()[-300:]}")
+    return False
+
+
 def supervise_restart(reason: str, unexpected: bool = True) -> None:
     """Clean up and start SplitNet again, retrying for a while (Wi-Fi may be down right now). Used
-    when sing-box died or hung while nobody asked it to stop (`stop` ends this watcher first), and
-    when it must load new interfaces: its own reload (SIGHUP) dies with "bind 127.0.0.1:9090: address
-    already in use" (every time on 2026-12-07, 14:48 and 17:31), so a full restart is the reliable way."""
+    when sing-box died or hung while nobody asked it to stop (`stop` ends this watcher first); a
+    healthy one is replaced by swap_in_new instead."""
     append_splitnet_log(f"sing-box {reason}; restarting SplitNet" if unexpected else f"{reason}; restarting SplitNet")
     for attempt in range(40):
         try:
@@ -4539,13 +4597,12 @@ def supervise_restart(reason: str, unexpected: bool = True) -> None:
         except FileNotFoundError:
             if attempt:
                 return  # `stop` ran meanwhile
-        WATCH_PID_PATH.unlink(missing_ok=True)  # so the cleanup doesn't SIGTERM this process
+            WATCH_PID_PATH.write_text(f"{os.getpid()}\n")
         try:
-            _stop_internal(keep_pins=True)
+            _stop_internal(keep_pins=True)  # (leaves this process and its PID file: `stop` finds it by that)
         except Exception as e:
             append_splitnet_log(f"watch: cleanup before restart failed: {e}")
-        WATCH_PID_PATH.write_text(f"{os.getpid()}\n")
-        res = run(self_command() + ["start"], timeout=120)
+        res = run(self_command() + ["start", "--from-watcher"], timeout=120)
         if res.returncode == 0 and singbox_pid() is not None:
             append_splitnet_log("restarted after sing-box stopped unexpectedly" if unexpected else "restarted")
             return
@@ -4568,8 +4625,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
       - Wi-Fi joined to the phone's hotspot -> Steam and games use the Wi-Fi (it is the phone)
     Route changes switch selector outbounds live through the Clash API, so connections on other
     routes (Claude, browsers, Mail) are left alone. Only a new interface for a link (the phone moving
-    from USB to Bluetooth, say) needs sing-box to load a new config, and then SplitNet restarts (see
-    supervise_restart). If sing-box dies or stops answering, SplitNet is restarted too."""
+    from USB to Bluetooth, say) needs sing-box to load a new config, and then a new SplitNet takes the
+    old one's place (see swap_in_new). If sing-box dies or stops answering, SplitNet is restarted."""
     pid = int(args.pid)
     current = read_mode() or {}
     applied = current.get("sig", "")
@@ -4630,12 +4687,15 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             net_feed.close()
         sys.exit(0)
 
-    def hand_over(reason: str, unexpected: bool) -> int:  # this watcher ends; `start` runs a new one
+    def wind_down() -> None:  # this watcher is about to end: stop the log readers, keep what it probed
         resolver.close()
         if net_feed is not None:
             net_feed.close()
         if learner is not None:
             _save_json(PROBE_CACHE, learner.cache, 0o600)
+
+    def hand_over(reason: str, unexpected: bool) -> int:  # this watcher ends; `start` runs a new one
+        wind_down()
         supervise_restart(reason, unexpected=unexpected)
         return 0
 
@@ -4644,6 +4704,8 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
     wifi_ip: str | None = None
     force_reload = False
     first_pass = True
+    swap_why = ""  # set while a new config waits for a new sing-box (the running one routes meanwhile)
+    swap_fails, next_swap = 0, 0.0
     while True:
         if not pid_alive(pid):
             return hand_over("stopped unexpectedly", unexpected=True)
@@ -4872,6 +4934,20 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         if not_5g:
             cell_up = wifi_phone = False
 
+        # NIKKE's download guard hears of the phone before any route is picked, or SplitNet restarted,
+        # for these links (see GamePatchGuard.set_phone). A phone link counts only once the routes in
+        # use have it: a new one hasn't passed the full check below, and must not end a hold.
+        if "games" in enabled_categories(settings):
+            try:
+                new_guard = patch_guard is None
+                if new_guard:
+                    patch_guard = GamePatchGuard(port)
+                patch_guard.set_phone(bool(wifi_phone or (cell_up and f"cell={cell_dev}" in applied)))
+                if new_guard:
+                    patch_guard.start()
+            except Exception as e:
+                append_splitnet_log(f"watch: guarding game downloads failed: {e}")
+
         # While the phone is live:
         # 1. If its IPv4 address or carrier IPv6 prefix changed, every connection on the old one is
         #    dead even though the link never went down: close them so Steam reconnects at once.
@@ -4958,8 +5034,10 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 tunnel_dns_fail = 0
             else:
                 tunnel_dns_fail += 1
-            if tunnel_dns_fail >= 3:
-                return hand_over("DNS through SplitNet stopped working", unexpected=False)
+            if tunnel_dns_fail >= 3 and (swap_why or dns_swap_due()):
+                swap_why = swap_why or DNS_BROKEN  # it still routes: replaced below, not stopped first
+            elif tunnel_dns_fail == 0 and swap_why == DNS_BROKEN:
+                swap_why = ""  # it came back by itself
 
         # NextDNS over Wi-Fi: two failures in a row switch general DNS to a fallback (see
         # dns_fallback), two successes switch it back. Checked every ~15 s. A Wi-Fi with no address
@@ -5021,7 +5099,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                 append_splitnet_log(f"watch: looking for games failed: {e}")
         if "games" in enabled_categories(settings) and game_regexes:
             try:
-                conns = (clash_get("/connections") or {}).get("connections") or []
+                conns = (clash_get("/connections", port=port) or {}).get("connections") or []
                 if game_db is None:
                     game_db = load_game_domains()
                     write_source_ruleset(rules_dir() / "game-domains.json", sorted(game_db))
@@ -5034,7 +5112,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                     time.sleep(1)  # let sing-box pick the file up before old downloads reconnect
                 stale = misrouted_game_downloads(conns, game_db)
                 if stale:
-                    closed = sum(clash_close(cid) for cid in stale)
+                    closed = sum(clash_close(cid, port=port) for cid in stale)
                     append_splitnet_log(f"Restarted {closed} game download(s) that were on the wrong way")
             except Exception as e:
                 append_splitnet_log(f"watch: learning game domains failed: {e}")
@@ -5053,12 +5131,6 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             except Exception as e:
                 append_splitnet_log(f"watch: learning step failed: {e}")
 
-        if "games" in enabled_categories(settings):
-            if patch_guard is None:
-                patch_guard = GamePatchGuard(port)
-                patch_guard.phone = bool(cell_up or wifi_phone)
-                patch_guard.start()
-            patch_guard.phone = bool(cell_up or wifi_phone)
         # Emulated games' sign-in. Not while everyday traffic uses Proton (it isn't on the Wi-Fi then) or
         # the Wi-Fi is the phone's hotspot.
         if proton_scope != "all" and not wifi_phone and "games" in enabled_categories(settings):
@@ -5074,7 +5146,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
                         auth_cell_dev=auth_cell, proton_scope=proton_scope, proton_no_data=proton_no_data,
                         proton_hold=proton_hold, warp=warp_ok, proton_slow=proton_slow,
                         prefs=route_sig(settings))
-        if want == applied and not force_reload:
+        if want == applied and not force_reload and not swap_why:
             pending, seen = None, 0
             time.sleep(3)
             continue
@@ -5094,7 +5166,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
         else:
             seen += 1
         if (seen < 2 and not lost and not back_on_5g and not scope_changed and not hold_changed
-                and not prefs_changed and not proton_switched and not force_reload):
+                and not prefs_changed and not proton_switched and not force_reload and not swap_why):
             time.sleep(3)
             continue
         c_ip = "-"
@@ -5161,7 +5233,7 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             force_reload = False
             how = "same config, not reloaded"
         cell_came_up = bool(cell_up and cell_dev and f"cell={cell_dev}" not in applied)
-        if cell_came_up and not force_reload and meta["shape"] == shape:
+        if cell_came_up and not force_reload and not swap_why and meta["shape"] == shape:
             # Flush any leftover cellular-out connections right before opening steam-via back onto
             # the phone, so no stale socket survives and no brand-new Steam socket is raced. When
             # returning from LTE on the same live link (auth=<dev>), spare active Proton auth sockets.
@@ -5170,18 +5242,44 @@ def cmd_cell_watch(args: argparse.Namespace) -> int:
             if n:
                 append_splitnet_log(f"Closed {n} leftover connections on the phone, so Steam reconnects on its own")
         proton_came_up = bool(proton_dev and f"proton={proton_dev}" not in applied)
-        if proton_came_up and not force_reload and meta["shape"] == shape:
+        if proton_came_up and not force_reload and not swap_why and meta["shape"] == shape:
             # If Proton switched servers/utun between ticks (e.g. utun13 -> utun14) with the same
             # 10.2.0.2 address, selectors still point at proton-out so sing-box won't interrupt stale
             # sockets on its own: close them so apps reconnect over the new tunnel immediately.
             n = close_proton_connections(port)
             if n:
                 append_splitnet_log(f"Closed {n} leftover connections on Proton, so apps reconnect cleanly")
-        if force_reload or meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
-            why = ("Wi-Fi's address changed and the config with it" if force_reload
-                   else f"links changed [{want}] onto new interfaces ({shape} -> {meta['shape']})"
-                   if meta["shape"] != shape else "sing-box didn't take the new routes")
-            return hand_over(why, unexpected=False)
+        if swap_why or force_reload or meta["shape"] != shape or not apply_selectors(meta["selectors"], port=port):
+            why = swap_why or ("Wi-Fi's address changed and the config with it" if force_reload
+                               else f"links changed [{want}] onto new interfaces ({shape} -> {meta['shape']})"
+                               if meta["shape"] != shape else "sing-box didn't take the new routes")
+            if not pid_alive(pid) or singbox_hung(port):
+                return hand_over(why, unexpected=False)  # dead or hung: nothing worth keeping
+            # Healthy: it takes what it can of the new routes now, and routes until the new one is ready.
+            swap_why = why
+            apply_selectors(meta["selectors"], port=port)
+            if time.monotonic() >= next_swap:
+                if learner is not None:
+                    _save_json(PROBE_CACHE, learner.cache, 0o600)  # for the new watcher
+                if why == DNS_BROKEN:
+                    _save_json(DNS_SWAP_PATH, {"at": time.time()})
+                if swap_in_new(why):
+                    wind_down()
+                    return 0
+                if read_pid(WATCH_PID_PATH) != os.getpid():
+                    # The new SplitNet got as far as its own watcher, which looks after it from here;
+                    # or `stop` ended that one, and then nothing may start again.
+                    wind_down()
+                    return 0
+                if why == DNS_BROKEN:
+                    DNS_SWAP_PATH.unlink(missing_ok=True)  # nothing was replaced, so it doesn't count
+                swap_fails += 1
+                next_swap = time.monotonic() + min(SWAP_RETRY * swap_fails, 300.0)
+                if not pid_alive(pid):  # it failed after the old one was stopped: nothing is routing
+                    return hand_over(why, unexpected=False)
+            pending, seen = None, 0
+            time.sleep(3)
+            continue
         shape = meta["shape"]
         proton_bind = meta.get("proton_bind", proton_bind)
         dns_flush_due = True  # lookups in flight on the old link were cut
@@ -5265,9 +5363,13 @@ def wifi_preflight(wifi_dev: str, attempts: int = 3, pause: float = 1.5) -> tupl
     return ok, detail
 
 
-def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
+def cmd_start(args: argparse.Namespace, replace: bool = False, keep_if_unverified: bool = False) -> int:
     """replace (root, from `restart`): a running SplitNet keeps routing until the new one is ready to
-    launch, so the gap with no routing is only the swap itself (about a second), not the checks."""
+    launch, so the gap with no routing is only the swap itself (about a second), not the checks.
+    keep_if_unverified (the watcher's swap): a new one that fails the check after starting stays."""
+    # Started by a watcher: `stop` ends that watcher and removes its PID file, and then nothing may start.
+    asker = os.getppid() if keep_if_unverified or getattr(args, "from_watcher", None) is True else None
+
     if replace:
         # Its watcher goes first, so it can't rewrite the config or restart sing-box itself while this
         # start is checking the links; the old sing-box keeps routing meanwhile.
@@ -5301,6 +5403,9 @@ def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
     wifi_hotspot_ready = bool(meta.get("wifi_phone"))
 
     w_ok, w_ip = wifi_preflight(wifi_dev)
+    if not w_ok and keep_if_unverified and tcp_connects(wifi_dev, timeout=3.0, http_check=True):
+        # The running SplitNet's DNS may be the very thing that broke: ask by address, not by name.
+        w_ok, w_ip = True, "reachable by address (names don't resolve)"
     if not w_ok:
         print(c(f"Pre-flight Wi-Fi ({wifi_dev}) check failed: {w_ip}", RED))
         return 1
@@ -5446,6 +5551,9 @@ def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
     # written about why SplitNet stopped or restarted (2026-12-07 19:44).
     rotate_log_if_big(limit=5 * 1024 * 1024)
 
+    if asker is not None and read_pid(WATCH_PID_PATH) != asker:
+        append_splitnet_log("Not starting: SplitNet was stopped meanwhile")
+        return 1
     with open(LOG_PATH, "a") as logf:
         proc = subprocess.Popen(
             [SING_BOX_BIN, "run", "-c", str(CONFIG_PATH)],
@@ -5537,6 +5645,10 @@ def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
         warp=bool(meta.get("warp")),
         prefs=route_sig(settings),
     )
+    if asker is not None and read_pid(WATCH_PID_PATH) != asker:  # (a stop that found no sing-box yet, or that has just ended this one)
+        append_splitnet_log("SplitNet was stopped while it started")
+        _stop_internal()
+        return 1
     write_mode(state_record(meta, sig))
     with open(LOG_PATH, "a") as logf:
         watch_proc = subprocess.Popen(
@@ -5548,6 +5660,10 @@ def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
         )
     WATCH_PID_PATH.write_text(f"{watch_proc.pid}\n")
     WATCH_PID_PATH.chmod(0o644)
+    if read_pid(PID_PATH) != proc.pid:  # `stop` came between: the new watcher must not bring it back
+        append_splitnet_log("SplitNet was stopped while it started")
+        _stop_internal()
+        return 1
 
     # Post-start safety verification: Wi-Fi & NextDNS MUST still work!
     # When kill-switch is actively holding everyday traffic (general == "none"), unbound HTTP goes
@@ -5573,6 +5689,11 @@ def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
     if not post_ip_ok or not nd_test.get("ok"):
         err_line = f"Post-start DNS/Wi-Fi check failed: ip={post_ip_ok}:{post_ip} nextdns={nd_test}"
         append_splitnet_log(err_line)
+        if keep_if_unverified:
+            # The old one is gone: rolling back would put Steam and games on the campus Wi-Fi. The new
+            # watcher goes on checking this one, and restarts it if it stays broken.
+            append_splitnet_log("Keeping SplitNet up despite that check")
+            return 0
         print(c("Post-start DNS/Wi-Fi check FAILED! Automatically rolling back so Wi-Fi stays working...", RED))
         print(f"  {err_line}")
         _stop_internal()
@@ -5615,15 +5736,20 @@ def cmd_start(args: argparse.Namespace, replace: bool = False) -> int:
 
 
 def signal_ours(pid_path: Path, kind: str) -> None:
-    """SIGTERM the process a PID file names, if it is really SplitNet's, and remove the file."""
+    """SIGTERM the process a PID file names, if it is really SplitNet's, and remove the file. A watcher
+    running this very command is left alone, file and all: it waits for the result, and ending it
+    would kill this start with it."""
     pid = read_pid(pid_path)
+    if kind == "cell-watch" and pid in (os.getppid(), os.getpid()):
+        return
     if pid and is_our_process(pid, kind):
         try:
             os.kill(pid, signal.SIGTERM)
         except Exception:
             pass
     try:
-        pid_path.unlink()
+        if read_pid(pid_path) in (pid, None):  # not one that a start wrote just now
+            pid_path.unlink()
     except Exception:
         pass
 
@@ -5676,6 +5802,11 @@ def _stop_internal(keep_pins: bool = False) -> bool:
             ppath.unlink()
         except Exception:
             pass
+    # Again, now that sing-box's PID file is gone: a start that was under way may have added its watcher
+    # meanwhile. One that adds it after this sees that the file is gone, and ends it itself.
+    # (Not for a watcher cleaning up before it tries again: that start may be yours.)
+    for d in state_dirs() if not keep_pins else ():
+        signal_ours(d / "cell-watch.pid", "cell-watch")
     need_restore = False
     for rpath in active_restore_paths():
         if rpath.exists():
@@ -5717,7 +5848,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
     settings = load_settings()
     share = bool(settings.get("share_to_phone_when_stopped"))
     pid = singbox_pid()
-    if pid is None and not any(p.exists() for p in active_restore_paths()):
+    # A watcher without a sing-box is about to start one (a swap, or after a crash): it has to go too.
+    if pid is None and watcher_pid() is None and not any(p.exists() for p in active_restore_paths()):
         print("SplitNet is already stopped.")
         # Stopped some other way (before an update, a crash, a restart of the Mac): the phone still
         # gets the Wi-Fi, unless Tethered Caching is already giving it.
@@ -7318,9 +7450,11 @@ def main() -> int:
     steam_help = "Also check whether Wi-Fi still blocks Steam (asks store.steampowered.com over Wi-Fi)"
     p_stat.add_argument("--steam-wifi", action="store_true", help=steam_help)
     sub.add_parser("watch", help="Live 1s terminal monitor for bandwidth and active apps")
-    sub.add_parser("start", help="Start SplitNet split router")
+    p_start = sub.add_parser("start", help="Start SplitNet split router")
+    p_start.add_argument("--from-watcher", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("stop", help="Stop SplitNet and restore normal NextDNS")
-    sub.add_parser("restart", help="Restart SplitNet")
+    p_restart = sub.add_parser("restart", help="Restart SplitNet")
+    p_restart.add_argument("--from-watcher", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("sync", help="Regenerate and validate sing-box config")
     sub.add_parser("apps", help="List apps/domains routed to cellular")
     sub.add_parser("install-helper", help="One-time install of root helper so Start/Stop needs no password")
@@ -7387,6 +7521,8 @@ def main() -> int:
     if cmd == "restart":
         if not AS_ROOT:
             require_sudo(["restart"])
+        if args.from_watcher:  # swap_in_new: a failed start must leave the running one routing
+            return cmd_start(args, replace=True, keep_if_unverified=True)
         if singbox_pid() is not None:  # the watcher's own restarts log why (supervise_restart)
             append_splitnet_log("Restarting (asked from the menu bar or `splitnet restart`)")
             # The old routing stays up through start's checks of the phone, Proton and WARP (up to

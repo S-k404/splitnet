@@ -1869,6 +1869,7 @@ class TetherSharing(Sandbox):
             after = mock.Mock()
             out = io.StringIO()
             with mock.patch.multiple(sn, singbox_pid=lambda: None, active_restore_paths=lambda: [],
+                                     watcher_pid=lambda: None, _stop_internal=mock.Mock(side_effect=AssertionError),
                                      AS_ROOT=True, require_sudo=mock.Mock(side_effect=AssertionError),
                                      load_settings=lambda: settings(share_to_phone_when_stopped=share_on),
                                      tether_status=lambda: {"active": already_sharing, "devices": []},
@@ -1879,6 +1880,20 @@ class TetherSharing(Sandbox):
         self.assertEqual(run(already_sharing=False), 1)
         self.assertEqual(run(already_sharing=True), 0)
         self.assertEqual(run(already_sharing=False, share_on=False), 0)
+
+    def test_stop_ends_a_watcher_that_is_about_to_start_singbox(self):
+        # In the gap of a swap (or after a crash) there is no sing-box, but its watcher brings one back.
+        for root in (False, True):
+            stopped, sudo = mock.Mock(return_value=True), mock.Mock()
+            with mock.patch.multiple(sn, singbox_pid=lambda: None, active_restore_paths=lambda: [],
+                                     watcher_pid=lambda: 4242, _stop_internal=stopped, AS_ROOT=root, require_sudo=sudo,
+                                     append_splitnet_log=lambda m: None, curl_check=lambda *a, **k: (True, "203.0.113.9"),
+                                     load_settings=lambda: settings(share_to_phone_when_stopped=False)), \
+                    mock.patch.object(sn.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(sn.cmd_stop(mock.Mock()), 0)
+            stopped.assert_called_once()
+            self.assertEqual(sudo.call_count, 0 if root else 1)
+            self.assertNotIn("already stopped", out.getvalue())
 
     def test_start_takes_the_phone_back_and_reawakens_its_link(self):
         # Starting SplitNet pulls the phone out of Internet Sharing (fix_tether_sharing) and turns its
@@ -2143,6 +2158,10 @@ class WifiOutage(unittest.TestCase):
         config's arguments to `configs`, log lines to `logs`. config_changed, when given, is what each written config reports
         (default: changed); `shape` is the shape it reports. Returns (restarts, dns_path written)."""
 
+        swaps_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(swaps_dir.cleanup)
+        dns_swaps = Path(swaps_dir.name)
+
         class Done(BaseException):
             pass
 
@@ -2188,7 +2207,7 @@ class WifiOutage(unittest.TestCase):
                 selected.append(sel)
             return True
 
-        restarts = mock.Mock()
+        restarts, swaps = mock.Mock(), mock.Mock(return_value=True)
         fakes = {
             "read_mode": lambda: {"sig": start_sig, "shape": "S", "dns": "wifi"},
             "load_settings": lambda: settings(learn_blocked=False, steam_5g_only=five_g_only),
@@ -2224,6 +2243,9 @@ class WifiOutage(unittest.TestCase):
             "write_and_check_config": write_config,
             "apply_selectors": apply_selectors,
             "supervise_restart": restarts,
+            "read_pid": lambda path: os.getpid(),  # this watcher is the one on file
+            "DNS_SWAP_PATH": dns_swaps / "dns-swap.json",
+            "swap_in_new": swaps,  # the real one runs `splitnet restart`
             "wifi_is_phone": lambda dev, ipv4=None: bool(state.get("hotspot")),
             "write_mode": lambda m: None,
             "refresh_resolver": lambda: True,
@@ -2238,6 +2260,7 @@ class WifiOutage(unittest.TestCase):
         }
         if extra_fakes:
             fakes.update(extra_fakes)
+        ends = (fakes["supervise_restart"], fakes["swap_in_new"])
         with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep", side_effect=next_pass), \
                 mock.patch.object(sn.signal, "signal"):
             try:
@@ -2245,8 +2268,152 @@ class WifiOutage(unittest.TestCase):
             except Done:
                 pass
             else:  # the watcher only ends by handing over to a restarted SplitNet
-                self.assertEqual(restarts.call_count, 1)
-        return restarts.call_count, written
+                self.assertGreaterEqual(sum(m.call_count for m in ends), 1)
+        return sum(m.call_count for m in ends), written
+
+    def test_the_download_guard_hears_the_phone_is_gone_before_routes_are_picked(self):
+        order = []
+        guard = mock.Mock(set_phone=lambda up: order.append(("phone", up)))
+        base = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}
+
+        def write(settings_, **kw):
+            order.append(("config", kw["cell_up"]))
+            return True, "OK", {"shape": "S", "selectors": {}, "routes": {"steam": "wifi", "blocked": "wifi"}}
+        self.run_passes([base] * 3 + [dict(base, phone=False)] * 3, start_sig="cell=en7 proton=- dns=wifi",
+                        extra_fakes={"GamePatchGuard": lambda port: guard, "write_and_check_config": write})
+        self.assertLess(order.index(("phone", False)), order.index(("config", False)), order)
+
+    def test_the_download_guard_is_not_told_of_a_phone_link_that_hasnt_passed_its_check(self):
+        events = []
+        guard = mock.Mock(set_phone=lambda up: events.append(("phone", up)))
+        base = {"ip": self.IP, "nextdns": True, "alt": False, "phone": True}
+
+        def write(settings_, **kw):
+            events.append(("config", kw["cell_up"]))
+            return True, "OK", {"shape": "S", "selectors": {}, "routes": {"steam": "wifi", "blocked": "wifi"}}
+        fakes = {"GamePatchGuard": lambda port: guard, "write_and_check_config": write}
+        # Plugged in with dead data: saying "phone" here would end a hold on a download, for nothing.
+        self.run_passes([dict(base, data=False, fetch=False)] * 4, extra_fakes=fakes)
+        self.assertNotIn(("phone", True), events)
+        self.assertIn(("config", False), events)
+        events.clear()
+        self.run_passes([base] * 4, extra_fakes=fakes)  # one that works, once the routes use it
+        self.assertLess(events.index(("config", True)), events.index(("phone", True)), events)
+
+    def moved_to_new_interfaces(self, passes=8, **fakes):
+        """A watcher whose links move onto new interfaces; returns (selectors applied, restart mocks)."""
+        base = {"ip": self.IP, "nextdns": True, "alt": False}
+        full, swap, selected = mock.Mock(), mock.Mock(return_value=True), []
+        extra = {"supervise_restart": full, "swap_in_new": swap, **fakes}
+        self.run_passes([base] * 3 + [dict(base, hotspot=True)] * passes, shape="new interfaces",
+                        selected=selected, extra_fakes=extra)
+        return selected, full, extra["swap_in_new"]
+
+    def test_a_healthy_singbox_takes_the_new_routes_and_routes_until_the_new_one_is_ready(self):
+        order = []
+        swap = mock.Mock(side_effect=lambda why: order.append("swap") or True)
+        _, full, _ = self.moved_to_new_interfaces(
+            swap_in_new=swap, apply_selectors=lambda sel, port=9090: order.append("selectors") or True)
+        self.assertEqual(order, ["selectors", "swap"])
+        full.assert_not_called()  # nothing was stopped first
+
+    def test_a_failed_swap_leaves_the_old_one_routing_and_is_tried_again(self):
+        selected, full, swap = self.moved_to_new_interfaces(
+            swap_in_new=mock.Mock(side_effect=[False, False, True]), SWAP_RETRY=0.0)
+        self.assertEqual(swap.call_count, 3)
+        self.assertEqual(len(selected), 3)  # kept in step with the links between tries
+        full.assert_not_called()
+        _, full, swap = self.moved_to_new_interfaces(swap_in_new=mock.Mock(return_value=False))
+        self.assertEqual(swap.call_count, 1)  # not on every pass
+        full.assert_not_called()
+
+    def test_a_dead_or_hung_singbox_is_stopped_and_started(self):
+        _, full, swap = self.moved_to_new_interfaces(clash_get=lambda *a, **k: None)  # hung
+        swap.assert_not_called()
+        full.assert_called_once()
+        alive = [True]  # the swap stopped the old one, then the new one failed to launch
+        _, full, swap = self.moved_to_new_interfaces(
+            swap_in_new=mock.Mock(side_effect=lambda why: alive.clear() or False),
+            pid_alive=lambda pid: bool(alive))
+        full.assert_called_once()
+
+    def test_one_missed_answer_is_not_a_hang(self):
+        answers = iter([None, None])
+        _, full, swap = self.moved_to_new_interfaces(
+            clash_get=lambda *a, **k: next(answers, {"version": "1.14"}))
+        full.assert_not_called()
+        swap.assert_called_once()
+
+    def test_broken_dns_is_replaced_while_the_old_one_routes(self):
+        base = {"ip": self.IP, "nextdns": True, "alt": False}
+        full, swap = mock.Mock(), mock.Mock(return_value=True)
+        self.run_passes([base] * 40, extra_fakes={
+            "dns_through_tunnel_ok": lambda: False, "supervise_restart": full, "swap_in_new": swap})
+        swap.assert_called_once_with(sn.DNS_BROKEN)
+        full.assert_not_called()
+
+    def test_a_dns_swap_that_replaced_nothing_does_not_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dns-swap.json"
+            swap = mock.Mock(side_effect=lambda why: self.assertTrue(path.exists()))  # (and returns None: it failed)
+            self.run_passes([{"ip": self.IP, "nextdns": True, "alt": False}] * 40, extra_fakes={
+                "dns_through_tunnel_ok": lambda: False, "supervise_restart": mock.Mock(),
+                "swap_in_new": swap, "DNS_SWAP_PATH": path})
+            swap.assert_called()
+            self.assertFalse(path.exists())
+
+    def test_dns_a_new_splitnet_did_not_cure_is_not_a_reason_again_at_once(self):
+        # Every swap brings a new watcher, so what the last one did is read from a file.
+        base = {"ip": self.IP, "nextdns": True, "alt": False}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dns-swap.json"
+            swaps = []
+            for ago in (None, 60, sn.DNS_SWAP_EVERY + 60, -3600):  # never, just now, long ago, a clock set back
+                path.unlink(missing_ok=True)
+                if ago is not None:
+                    path.write_text(json.dumps({"at": sn.time.time() - ago}))
+                swap = mock.Mock(return_value=True)
+                self.run_passes([base] * 40, extra_fakes={
+                    "dns_through_tunnel_ok": lambda: False, "supervise_restart": mock.Mock(),
+                    "swap_in_new": swap, "DNS_SWAP_PATH": path})
+                swaps.append(swap.call_count)
+                self.assertLess(abs(sn.time.time() - json.loads(path.read_text())["at"]), 120)
+        self.assertEqual(swaps, [1, 0, 1, 1])
+
+    def test_dns_that_comes_back_ends_the_wait_for_a_new_singbox(self):
+        base = {"ip": self.IP, "nextdns": True, "alt": False}
+        full, swap = mock.Mock(), mock.Mock(return_value=False)
+        lookups = iter([False] * 3)
+        self.run_passes([base] * 60, extra_fakes={
+            "dns_through_tunnel_ok": lambda: next(lookups, True), "supervise_restart": full,
+            "swap_in_new": swap, "SWAP_RETRY": 0.0})
+        self.assertLessEqual(swap.call_count, 11)  # only until the next lookup, ten passes later
+        full.assert_not_called()
+
+    def test_stop_during_a_swap_is_not_undone(self):
+        # The new sing-box and its watcher were up and `stop` ended both while the swap still checked them:
+        # no sing-box, and the old watcher isn't the one on file.
+        for on_file in (None, 999999):
+            alive = [True]
+            _, full, swap = self.moved_to_new_interfaces(
+                swap_in_new=mock.Mock(side_effect=lambda why: alive.clear() or False),
+                pid_alive=lambda pid: bool(alive), read_pid=lambda path: on_file)
+            swap.assert_called_once()
+            full.assert_not_called()
+
+    def test_game_domain_learning_uses_the_configured_api_port(self):
+        ports = []
+        base = {"ip": self.IP, "nextdns": True, "alt": False}
+        self.run_passes([base] * 2, extra_fakes={
+            "load_settings": lambda: {**settings(learn_blocked=False), "clash_api_port": 9191},
+            "find_game_apps": lambda: {"Game": "^game$"}, "write_game_apps_ruleset": lambda path, games: False,
+            "load_game_domains": lambda: {}, "write_source_ruleset": lambda path, names: None,
+            "learn_game_domains": lambda *a: [], "misrouted_game_downloads": lambda conns, db: ["c1"],
+            "clash_get": lambda path, port=9090, **k: ports.append(("get", port)) or {"connections": []},
+            "clash_close": lambda cid, port=9090: ports.append(("close", port)) or True,
+        })
+        self.assertIn(("close", 9191), ports)
+        self.assertEqual({port for _, port in ports}, {9191}, ports)
 
     def test_joining_the_phones_hotspot_switches_steam_live(self):
         configs, selected = [], []
@@ -3209,7 +3376,25 @@ class PrivateFiles(unittest.TestCase):
         self.assertIn("secure_state_dir()", install)
 
 
-@unittest.skipUnless(SING_BOX, "sing-box not installed")
+class DetectProton(unittest.TestCase):
+    def detect(self, ifconfig, proton_running=True):
+        ran = []
+
+        def run(cmd, timeout=5.0):
+            ran.append(cmd[0])
+            out, code = (ifconfig, 0) if cmd[0] == "ifconfig" else ("", 0 if proton_running else 1)
+            return subprocess.CompletedProcess(cmd, code, out, "")
+        with mock.patch.object(sn, "run", run):
+            return sn.detect_proton(), ran
+
+    def test_pgrep_runs_only_when_there_is_a_tunnel_proton_could_own(self):
+        lo = "lo0: flags=8049<UP>\n\tinet 127.0.0.1 netmask 0xff000000\n"
+        tun = "utun5: flags=8051<UP>\n\tinet 10.2.0.2 --> 10.2.0.2 netmask 0xffffffff\n"
+        self.assertEqual(self.detect(lo), (None, ["ifconfig"]))
+        self.assertEqual(self.detect(lo + tun), ("utun5", ["ifconfig", "pgrep"]))
+        self.assertEqual(self.detect(lo + tun, proton_running=False)[0], None)
+
+
 class GameSignInWatch(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -3319,7 +3504,39 @@ class GamePatches(unittest.TestCase):
         self.g.step([], 501)
         self.assertFalse(sn.game_patch_bulk())
 
+    def test_a_download_the_phone_was_carrying_waits_when_the_phone_goes(self):
+        self.g.set_phone(True, now=0)
+        self.g.step([self.conn(400, out="cellular-out")], 10)
+        self.assertFalse(sn.game_patch_bulk())
+        self.g.set_phone(False, now=50)  # its data died 40 s ago, or it was just unplugged
+        self.assertTrue(sn.game_patch_bulk())
+        self.g.step([], 50 + self.g.QUIET)  # nothing kept trying: the version check may pass again
+        self.assertFalse(sn.game_patch_bulk())
 
+    def test_only_the_download_running_when_the_phone_goes_counts(self):
+        self.g.set_phone(True, now=0)
+        self.g.step([self.conn(400, out="cellular-out")], 10)  # finished long ago...
+        self.g.step([self.conn(1, "v", out="cellular-out")], 300)  # ...then only a version check
+        self.g.set_phone(False, now=310)
+        self.assertFalse(sn.game_patch_bulk())
+        self.g.set_phone(True, now=320)
+        for i, t in enumerate(range(330, 334)):  # one download, noticed a second at a time
+            self.g.step([self.conn(10 * (i + 1), "d", out="cellular-out")], t)
+        self.g.set_phone(False, now=340)
+        self.assertTrue(sn.game_patch_bulk())
+
+    def test_the_phone_going_after_a_download_or_a_version_check_holds_nothing(self):
+        for mb, gone_at in ((400, 100), (3, 12)):  # finished over a minute ago, or only a version check
+            self.g.set_phone(True, now=0)
+            self.g.step([self.conn(mb, f"c{mb}", out="cellular-out")], 10)
+            self.g.set_phone(False, now=gone_at)
+            self.assertFalse(sn.game_patch_bulk(), (mb, gone_at))
+            # ...and what the phone carried doesn't count against the Wi-Fi's 30 MB.
+            self.g.step([self.conn(20, f"w{mb}")], gone_at + 1)
+            self.assertFalse(sn.game_patch_bulk(), (mb, gone_at))
+
+
+@unittest.skipUnless(SING_BOX, "sing-box not installed")
 class LearnerSkipsListedSites(unittest.TestCase):
     """A probe is a TLS handshake over Wi-Fi: sites already on a list must never get one."""
 
@@ -5775,7 +5992,8 @@ class RestartKeepsRouting(unittest.TestCase):
     before the new sing-box runs: stopping first left ~20 s with nothing routing, and Steam and games
     reconnecting then went straight out over the campus Wi-Fi (2026-12-19)."""
 
-    def test_old_instance_is_stopped_after_the_checks_and_right_before_the_new_one(self):
+    def replace_running(self, keep_if_unverified=False, stop_at=None, **overrides):
+        """cmd_start(replace=True) over a running SplitNet, everything faked. Returns (code, events, output)."""
         events = []
         running = {"pid": 4242}
         with tempfile.TemporaryDirectory() as tmp:
@@ -5805,6 +6023,8 @@ class RestartKeepsRouting(unittest.TestCase):
             def fake_popen(cmd, **kw):
                 if str(cmd[0]) == str(singbox_bin):
                     events.append("sing-box")
+                elif "cell-watch" in cmd:
+                    events.append("watcher")
                 return FakeProc()
 
             fakes = {
@@ -5813,6 +6033,7 @@ class RestartKeepsRouting(unittest.TestCase):
                 "wait_for_warp": lambda s: False,
                 "fix_warp_mode": lambda s: None,
                 "wifi_preflight": lambda dev: (events.append("preflight") or (True, "203.0.113.9")),
+                "tcp_connects": lambda dev, **kw: False,
                 "iface_info": lambda dev: ({"exists": True, "active": True, "ipv4": "192.0.2.5", "ipv6": []}
                                            if dev == "en0" else {"exists": True, "active": False, "ipv4": None, "ipv6": []}),
                 "has_ifscope_default": lambda dev: False,
@@ -5844,7 +6065,19 @@ class RestartKeepsRouting(unittest.TestCase):
                 "run": lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
                 "curl_check": mock.Mock(return_value=(True, "203.0.113.9")),
                 "test_nextdns_live": lambda timeout=5: {"ok": True, "data": {"protocol": "DOH", "server": "test"}},
+                **overrides,
             }
+            watch_file = td / "cell-watch.pid"
+            watch_file.write_text(f"{os.getppid()}\n")  # the watcher that asks (as this process's parent)
+            if stop_at:  # `stop`, at one of the steps: it ends that watcher, and a sing-box if there is one
+                def stopping(real):
+                    def step(*a, **k):
+                        result = real(*a, **k)
+                        watch_file.unlink(missing_ok=True)
+                        (td / "sing-box.pid").unlink(missing_ok=True)
+                        return result
+                    return step
+                fakes[stop_at] = stopping(fakes[stop_at])
             with mock.patch.multiple(sn, **fakes), mock.patch.object(sn.time, "sleep"), \
                     mock.patch.object(sn.os, "geteuid", return_value=0), \
                     mock.patch.object(sn.os, "execv", side_effect=AssertionError("exec in a test")), \
@@ -5852,9 +6085,31 @@ class RestartKeepsRouting(unittest.TestCase):
                     mock.patch.object(sn.subprocess, "run",
                                       side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", "")), \
                     contextlib.redirect_stdout(io.StringIO()) as out:
-                code = sn.cmd_start(mock.Mock(), replace=True)
-        self.assertEqual(code, 0, out.getvalue())
-        self.assertNotIn("already running", out.getvalue())
+                code = sn.cmd_start(mock.Mock(from_watcher=keep_if_unverified), replace=True,
+                                    keep_if_unverified=keep_if_unverified)
+        return code, events, out.getvalue()
+
+    def test_stop_wins_at_every_step_of_a_watchers_restart(self):
+        for step, launched in (("write_and_check_config", []), ("_stop_internal", []),
+                               ("clash_get", ["sing-box"]), ("write_mode", ["sing-box", "watcher"])):
+            with self.subTest(step):
+                code, events, _ = self.replace_running(keep_if_unverified=True, stop_at=step)
+                self.assertEqual(code, 1)
+                self.assertEqual([e for e in events if e in ("sing-box", "watcher")], launched)
+                if launched:
+                    self.assertEqual(events[-1], ("stop", False))  # and what was launched is ended
+
+    def test_a_restart_you_asked_for_does_not_look_for_a_watcher(self):
+        code, events, _ = self.replace_running(
+            _stop_internal=lambda keep_pins=False: True, singbox_pid=lambda: 4242,
+            read_pid=lambda path: 41001 if path.name == "sing-box.pid" else None)
+        self.assertEqual(code, 0)
+        self.assertIn("watcher", events)
+
+    def test_old_instance_is_stopped_after_the_checks_and_right_before_the_new_one(self):
+        code, events, out = self.replace_running()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("already running", out)
         # The old watcher first (it can't restart sing-box under us), the old sing-box only after every
         # check, and the new one right after it.
         self.assertEqual(events[0], ("signal", "cell-watch"))
@@ -5862,6 +6117,109 @@ class RestartKeepsRouting(unittest.TestCase):
         self.assertLess(events.index("preflight"), stop_at)
         self.assertLess(max(i for i, e in enumerate(events) if e == "config"), stop_at)
         self.assertEqual(events[stop_at + 1], "sing-box")
+
+    def stops(self, events):
+        return [e for e in events if isinstance(e, tuple) and e[0] == "stop"]
+
+    def test_a_start_that_fails_its_checks_leaves_the_old_instance_up(self):
+        for broken in ({"wifi_preflight": lambda dev: (False, "timed out")},
+                       {"write_and_check_config": lambda s, **kw: (False, "bad", {})}):
+            code, events, out = self.replace_running(keep_if_unverified=True, **broken)
+            self.assertEqual(code, 1, out)
+            self.assertEqual(self.stops(events), [], broken)
+
+    def test_the_watchers_swap_goes_ahead_when_only_names_fail(self):
+        no_names = {"wifi_preflight": lambda dev: (False, "curl: (6) Could not resolve host")}
+        for by_address, asked_by_watcher, want in ((True, True, 0), (False, True, 1), (True, False, 1)):
+            code, _events, out = self.replace_running(
+                keep_if_unverified=asked_by_watcher, tcp_connects=lambda dev, **kw: by_address, **no_names)
+            self.assertEqual(code, want, out)
+
+    def test_the_watchers_swap_keeps_a_new_instance_that_fails_the_check_after_starting(self):
+        failing = {"curl_check": lambda *a, **k: (False, "timed out")}
+        code, events, out = self.replace_running(keep_if_unverified=True, **failing)
+        self.assertEqual((code, self.stops(events)), (0, [("stop", True)]), out)  # only the swap itself
+        code, events, out = self.replace_running(**failing)  # asked by the owner: rolled back as before
+        self.assertEqual((code, self.stops(events)), (1, [("stop", True), ("stop", False)]), out)
+
+    def test_the_watchers_restart_never_stops_a_running_splitnet_first_or_after_a_failure(self):
+        for code_from_start in (0, 1):
+            calls = []
+            with mock.patch.object(sn, "AS_ROOT", True), mock.patch.object(sn, "IS_ROOT_HELPER", True), \
+                    mock.patch.object(sn, "HELPER_CTL_PATH", Path("/nonexistent/splitnet-ctl")), \
+                    mock.patch.object(sn.os, "execv", side_effect=AssertionError("exec in a test")), \
+                    mock.patch.object(sn.subprocess, "call", side_effect=AssertionError("subprocess in a test")), \
+                    mock.patch.object(sn, "singbox_pid", return_value=4242), \
+                    mock.patch.object(sn, "cmd_start", side_effect=lambda a, **kw: calls.append(kw) or code_from_start), \
+                    mock.patch.object(sn, "_stop_internal", side_effect=lambda **kw: calls.append("stop")), \
+                    mock.patch("sys.argv", ["splitnet", "restart", "--from-watcher"]):
+                self.assertEqual(sn.main(), code_from_start)
+            self.assertEqual(calls, [{"replace": True, "keep_if_unverified": True}])
+
+    def test_swap_in_new_asks_for_a_replacing_restart_and_stops_nothing_itself(self):
+        for rc, pid, want in ((0, 4242, True), (1, 4242, False), (0, None, False)):
+            ran = []
+            with mock.patch.object(sn, "run", lambda cmd, timeout=5: ran.append(cmd)
+                                   or subprocess.CompletedProcess(cmd, rc, "", "")), \
+                    mock.patch.object(sn, "self_command", lambda: ["splitnet-ctl"]), \
+                    mock.patch.object(sn, "singbox_pid", return_value=pid), \
+                    mock.patch.object(sn, "append_splitnet_log"), \
+                    mock.patch.object(sn, "_stop_internal", side_effect=AssertionError("stopped first")):
+                self.assertIs(sn.swap_in_new("links changed"), want)
+            self.assertEqual(ran, [["splitnet-ctl", "restart", "--from-watcher"]])
+
+    def test_the_watcher_that_asked_is_not_signalled_by_the_start_it_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "cell-watch.pid"
+            with mock.patch.object(sn, "is_our_process", return_value=True), \
+                    mock.patch.object(sn.os, "getppid", return_value=4321), \
+                    mock.patch.object(sn.os, "kill") as kill:
+                pid_file.write_text("4321\n")
+                sn.signal_ours(pid_file, "cell-watch")
+                kill.assert_not_called()
+                self.assertTrue(pid_file.exists())  # `stop` can still end it
+                pid_file.write_text("999\n")
+                sn.signal_ours(pid_file, "cell-watch")
+                kill.assert_called_once_with(999, signal.SIGTERM)
+                self.assertFalse(pid_file.exists())
+
+    def stopping(self, td, during_scutil=lambda: None, **kw):
+        """Runs the real _stop_internal on a temporary state folder; returns the pids it signalled."""
+        def scutil(cmd, **_):
+            during_scutil()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.multiple(sn, state_dirs=lambda: [td], singbox_pid=lambda: None, is_our_process=lambda p, k: True,
+                                 active_restore_paths=lambda: [], unpin_wifi_routes=mock.Mock(),
+                                 load_settings=lambda: settings(), run_as_owner=mock.Mock(side_effect=AssertionError),
+                                 flush_system_dns=lambda: None), \
+                mock.patch.object(sn.subprocess, "run", side_effect=scutil), \
+                mock.patch.object(sn.os, "kill") as kill:
+            sn._stop_internal(**kw)
+        return [c.args[0] for c in kill.call_args_list]
+
+    def test_stop_also_ends_a_watcher_that_a_start_adds_meanwhile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            watch = td / "cell-watch.pid"
+            watch.write_text("999001\n")
+            (td / "sing-box.pid").write_text("999002\n")
+            self.assertEqual(self.stopping(td, lambda: watch.write_text("999003\n")), [999001, 999003])
+            self.assertEqual([p.name for p in td.iterdir()], [])
+
+    def test_a_watcher_that_tries_again_leaves_the_one_of_your_own_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = Path(tmp) / "cell-watch.pid"
+            self.assertEqual(self.stopping(Path(tmp), lambda: watch.write_text("999003\n"), keep_pins=True), [])
+            self.assertEqual(sn.read_pid(watch), 999003)
+
+    def test_a_pid_file_written_while_the_old_one_is_ended_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            watch = Path(tmp) / "cell-watch.pid"
+            watch.write_text("999001\n")
+            with mock.patch.object(sn, "is_our_process", return_value=True), \
+                    mock.patch.object(sn.os, "kill", side_effect=lambda *a: watch.write_text("999003\n")):
+                sn.signal_ours(watch, "cell-watch")
+            self.assertEqual(sn.read_pid(watch), 999003)  # for the second look in _stop_internal
 
     def test_restart_swaps_a_running_splitnet_and_stops_it_if_the_new_one_fails(self):
         for code_from_start, want_stop in ((0, False), (1, True)):
